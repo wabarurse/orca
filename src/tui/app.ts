@@ -15,7 +15,7 @@ import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type
 import { readInputHistory, recordInput, remember } from "../core/input-history";
 import { pending } from "../core/inbox";
 import { enabledNames } from "../core/plugins/enable";
-import { availablePlugins } from "../core/plugins/loader";
+import { availablePlugins, forgetPluginModules } from "../core/plugins/loader";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
@@ -61,6 +61,7 @@ type Opened = {
   folds: Map<string, Fold>;
   foldsFrom: PluginUi[];
   view: BlockView;
+  pluginSet: string | null;
 };
 
 export type AppDeps = {
@@ -215,7 +216,7 @@ export class App {
 
   private chatFor(id: string): Opened {
     const chat = this.chats.get(id) ?? { transcript: openTranscript(paths.transcript(id, "orchestrator")), cache: new ItemCache(), stale: true, head: null, cleared: null, blocks: [], start: null, items: [],
-      lastText: "", recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, view: noBlockView() };
+      lastText: "", recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, view: noBlockView(), pluginSet: null };
     this.chats.delete(id);
     this.chats.set(id, chat);
     for (const oldest of this.chats.keys()) {
@@ -355,6 +356,8 @@ export class App {
     const status = await readStatus(id);
     if (left()) return;
     this.status = status;
+    await this.followPlugins(id, chat);
+    if (left()) return;
     const turnError = this.status?.error ?? null;
     if (turnError !== null && turnError !== this.shownError) this.flash(`last turn failed: ${turnError}`, true);
     this.shownError = turnError;
@@ -382,6 +385,21 @@ export class App {
       await this.slow(pid);
     }
     this.draw();
+  }
+
+  private async followPlugins(id: string, chat: Opened): Promise<void> {
+    const status = this.status;
+    if (status === null || status.state === "stopped") return;
+    const set = JSON.stringify(Object.entries(status.plugins).sort(([a], [b]) => a.localeCompare(b)));
+    const seen = chat.pluginSet;
+    chat.pluginSet = set;
+    if (seen === null || seen === set) return;
+    await forgetPluginModules();
+    const loaded = await loadUis(id);
+    if (this.current?.chat !== chat) return;
+    this.plugged(chat, loaded);
+    this.render();
+    this.flash(loaded.problems.length > 0 ? `plugins reloaded; ${loaded.problems.join("; ")}` : "plugins reloaded");
   }
 
   private async slow(pid: number | null): Promise<void> {
