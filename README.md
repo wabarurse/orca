@@ -42,10 +42,10 @@ Open `/gemini` if Google asks you to verify your account.
 orca login openrouter work         # sign in to OpenRouter in the browser
 orca login openrouter work --key   # or paste an OpenRouter API key
 orca login openai work --key
-orca login anthropic work --key
+orca login anthropic --key         # the name is optional and defaults to "default"
 ```
 
-`orca login openrouter <name>` opens OpenRouter in the browser and saves the key it issues (labelled
+`orca login openrouter [name]` opens OpenRouter in the browser and saves the key it issues (labelled
 `orca (<name>)` in your OpenRouter keys). With `--key`, Orca asks for the key without showing it and checks it
 once with the provider. Keys are saved under `~/.orca` (only your user can read them). In the TUI, `/login` lists
 these choices next to the subscription sign-ins. Signing in or picking the account with `/accounts openrouter:work`

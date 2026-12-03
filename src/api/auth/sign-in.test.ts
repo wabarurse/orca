@@ -33,13 +33,21 @@ describe("/login arguments", () => {
     [["anthropic", "work", "--key"], { provider: "anthropic", profile: "work", apiKey: true }],
     [["openrouter", "work"], { provider: "openrouter", profile: "work", imported: false }],
     [["openrouter", "work", "--key"], { provider: "openrouter", profile: "work", apiKey: true }],
+    [["openrouter"], { provider: "openrouter", profile: "default", imported: false }],
+    [["openrouter", "--key"], { provider: "openrouter", profile: "default", apiKey: true }],
+    [["openai"], { provider: "openai", profile: "default", imported: false }],
+    [["openai", "--import"], { provider: "openai", profile: "default", imported: true }],
+    [["openai", "--key"], { provider: "openai", profile: "default", apiKey: true }],
+    [["anthropic"], { provider: "anthropic", profile: "default", imported: false }],
+    [["anthropic", "--import"], { provider: "anthropic", profile: "default", imported: true }],
+    [["anthropic", "--key"], { provider: "anthropic", profile: "default", apiKey: true }],
   ];
-  const refused = [[], ["google", "work"], ["openai"], ["anthropic"],
-    ["gemini"], ["gemini", "work", "--import"], ["antigravity", "work"], ["claude", "work"], ["codex", "work"],
-    ["openai", "--import"], ["anthropic", "work", "--from-claude-code"], ["openai", "a", "b"], ["gemini", "../work"],
-    ["openrouter"], ["openrouter", "work", "--import"], ["gemini", "work", "--key"], ["openai", "work", "--key", "sk-x"], ["openrouter", "../work"]];
+  const refused = [[], ["google", "work"],
+    ["gemini"], ["gemini", "--key"], ["gemini", "work", "--import"], ["antigravity", "work"], ["claude", "work"], ["codex", "work"],
+    ["anthropic", "work", "--from-claude-code"], ["openai", "--from-claude-code"], ["openai", "a", "b"], ["openai", "--key", "work"], ["openai", "--key", "--import"], ["gemini", "../work"],
+    ["openrouter", "--import"], ["openrouter", "work", "--import"], ["gemini", "work", "--key"], ["openai", "work", "--key", "sk-x"], ["openrouter", "../work"], ["openai", "env"], ["anthropic", "../work", "--key"]];
 
-  test.each(accepted)("parseLogin accepts a named account: %p", (args, data) => {
+  test.each(accepted)("parseLogin accepts a named or default account: %p", (args, data) => {
     expect(parseLogin(args)).toEqual({ ok: true, data });
   });
 

@@ -24,7 +24,7 @@ import type { NewEntry } from "../core/types";
 import { App } from "./app";
 import { toolLabel } from "../core/toolview";
 import { keyLogRedacted, type Key, type screens, selectionMarks, type Terminal } from "./components";
-import { pickHint, pickKey, pickRows, pickStart, type PickState } from "./pick";
+import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { renderWork } from "./work";
 
 describe("the app", () => {
@@ -362,6 +362,118 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
         rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
         await saveConfig({ openrouterAccount: "" });
       }
+    });
+
+    test("/login openrouter --key without a name saves openrouter:default; in the /login picker a blank account name means default too", async () => {
+      const directory = mkdtempSync(join(home.path(), "login-default-"));
+      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
+          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [{ id: "anthropic/claude-sonnet-4.5", context_length: 200000, supported_parameters: ["tools"] }] });
+          return new Response("unexpected", { status: 500 });
+        }, { preconnect: fetch.preconnect },
+      ));
+      try {
+        const t = await app(directory);
+        await t.command("/login openrouter --key");
+        expect(await t.shows("API key for openrouter:default")).toContain("API key for openrouter:default");
+        await t.press({ name: "paste", text: "sk-or-one" }, { name: "enter" });
+        expect(await t.shows("the model changed")).toContain("using openrouter:default");
+        expect(t.header()).toContain("openrouter:default · anthropic/claude-sonnet-4.5");
+        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "openrouter", "default.json"), "utf8")).toContain("sk-or-one");
+
+        await t.command("/login");
+        expect(await t.shows("sign in   (/login <provider> [name])")).toContain("❯ anthropic");
+        await t.type("openrouter api");
+        await t.press({ name: "enter" });
+        expect(await t.shows("Account name for openrouter (API key) [default]:")).toContain("Account name for openrouter (API key) [default]:");
+        await t.press({ name: "enter" });
+        expect(await t.shows("API key for openrouter:default")).toContain("API key for openrouter:default");
+        await t.press({ name: "paste", text: "sk-or-two" }, { name: "enter" });
+        expect(await t.shows("using openrouter:default")).toContain("using openrouter:default");
+        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "openrouter", "default.json"), "utf8")).toContain("sk-or-two");
+        t.app.stop();
+      } finally {
+        mock.mockRestore();
+        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
+        await saveConfig({ openrouterAccount: "" });
+      }
+    });
+
+    test("a chat picker turns the composer into a / search bar: typing filters the options live, arrows move through the matches, Enter picks the original option and the › prompt returns", async () => {
+      const directory = mkdtempSync(join(home.path(), "picker-search-"));
+      const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-opus-4.5", "openai/gpt-5", "openai/gpt-5-mini", "google/gemini-2.5-pro", "meta/llama-4", "jkl/kimi-k2", "qwen/qwen3-coder", "x/grok-4", "mistral/devstral"];
+      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
+          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: models.map(id => ({ id, context_length: 200000, supported_parameters: ["tools"] })) });
+          return new Response("unexpected", { status: 500 });
+        }, { preconnect: fetch.preconnect },
+      ));
+      const composer = (t: Awaited<ReturnType<typeof app>>): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.filter(line => line.includes("│")).join("\n")) : ""; };
+      const options = (t: Awaited<ReturnType<typeof app>>): string[] => { const screen = t.screen(); return screen?.kind === "chat" ? screen.footer.map(line => Bun.stripANSI(line)).filter(line => /^(❯| ) /.test(line)).map(line => line.trimEnd()) : []; };
+      try {
+        const t = await app(directory);
+        await t.command("/login openrouter work --key");
+        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
+        await t.press({ name: "paste", text: "sk-or-ui" }, { name: "enter" });
+        expect(await t.shows("the model changed")).toContain("openrouter:work");
+        expect(composer(t)).toContain("› ");
+
+        await t.command("/model");
+        expect(await t.shows("openai/gpt-5-mini")).toContain("↑↓ enter   esc cancels");
+        expect(composer(t)).toContain("/ type to filter");
+        expect(composer(t)).not.toContain("› ");
+        await t.type("CLAUDE 4.5");
+        expect(options(t)).toEqual(["❯ ● anthropic/claude-sonnet-4.5  openrouter", "    anthropic/claude-opus-4.5  openrouter"]);
+        expect(composer(t)).toContain("/ CLAUDE 4.5");
+        expect(t.text()).toContain("2 of 10 matches");
+        await t.press({ name: "down" }, { name: "down" });
+        expect(options(t)).toEqual(["  ● anthropic/claude-sonnet-4.5  openrouter", "❯   anthropic/claude-opus-4.5  openrouter"]);
+        await t.press({ name: "u", ctrl: true });
+        expect(options(t).length).toBeGreaterThan(2);
+        expect(options(t)).toContain("❯   anthropic/claude-opus-4.5  openrouter");
+        await t.type("jk");
+        expect(options(t)).toEqual(["❯   jkl/kimi-k2  openrouter"]);
+        await t.type("zz");
+        expect(options(t)).toEqual(["  no matches"]);
+        await t.press({ name: "enter" });
+        expect(composer(t)).toContain("/ jkzz");
+        await t.press({ name: "backspace" }, { name: "backspace" }, { name: "enter" });
+        expect(await t.shows("model jkl/kimi-k2")).toContain("model jkl/kimi-k2");
+        expect(composer(t)).toContain("› ");
+        expect(composer(t)).not.toContain("/ jk");
+        expect(t.header()).toContain("openrouter:work · jkl/kimi-k2");
+        t.app.stop();
+      } finally {
+        mock.mockRestore();
+        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
+        await saveConfig({ openrouterAccount: "" });
+      }
+    });
+
+    test("searching a chat picker leaves the draft alone: Esc cancels it and the › prompt comes back with the draft", async () => {
+      const t = await app(mkdtempSync(join(home.path(), "picker-draft-")));
+      const composer = (): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.filter(line => line.includes("│")).join("\n")) : ""; };
+      await t.type("my draft");
+      const cancelled = t.app["ask"]({ kind: "pick", title: "version", options: ["gpt-4.1", "gpt-5", "claude-4.5"], opts: undefined });
+      await t.type("4.");
+      expect(composer()).toContain("/ 4.");
+      expect(composer()).not.toContain("my draft");
+      expect(t.text()).toContain("❯ gpt-4.1");
+      expect(t.text()).not.toContain("gpt-5");
+      await t.press({ name: "escape" });
+      expect(await cancelled).toBeNull();
+      expect(composer()).toContain("› my draft");
+      const picked = t.app["ask"]({ kind: "pick", title: "version", options: ["gpt-4.1", "gpt-5", "claude-4.5"], opts: { current: 1, digits: true } });
+      await t.type("5");
+      expect(t.text()).toContain("❯ ● gpt-5");
+      await t.press({ name: "down" }, { name: "enter" });
+      expect(await picked).toBe(2);
+      expect(composer()).toContain("› my draft");
+      t.app.stop();
     });
 
     test("Google sign-in updates the header after confirmation and restores the model across restarts", async () => {
@@ -1253,6 +1365,42 @@ describe("the picker", () => {
       const state = moved(pickStart("t", Array.from({ length: 12 }, (_, i) => `o${i}`), undefined), ...Array.from({ length: 9 }, () => char("j")));
       const rows = plain(pickRows(state, 40, 5));
       expect(rows).toEqual(["  o6", "  o7", "  o8", "❯ o9", "10 of 12"]);
+    });
+
+    test("search filters by every word of the query, case-insensitively, against the plain text of each option", () => {
+      const options = ["anthropic/claude-sonnet-5.5", "\x1b[1mopenai/gpt-5\x1b[0m", "google/gemini-3"];
+      const cases: [string, number[]][] = [["", [0, 1, 2]], ["  ", [0, 1, 2]], ["claude 5", [0]], ["SONNET", [0]], ["5", [0, 1]], ["gpt-5", [1]], ["[1m", []], ["o g", [1, 2]], ["nope", []]];
+      for (const [query, expected] of cases) expect(pickMatches(options, query)).toEqual(expected);
+    });
+
+    test("filtering keeps the highlighted option while it matches, else the first match; Enter sends the original index and does nothing with no matches; clearing shows every option", () => {
+      const start = pickStart("model", ["alpha", "beta", "gamma", "delta"], { current: 2, digits: false });
+      const typed = pickFilter(start, "ta");
+      expect(typed.index).toBe(1);
+      expect(plain(pickRows(typed, 40, 10))).toEqual(["❯   beta", "    delta"]);
+      const down = searchKey(typed, { name: "down" });
+      const moved = down.kind === "move" ? down.state : typed;
+      expect(moved.index).toBe(3);
+      expect(searchKey(moved, { name: "down" })).toEqual({ kind: "move", state: moved });
+      expect(searchKey(moved, { name: "enter" })).toEqual({ kind: "done", index: 3 });
+      expect(searchKey(moved, { name: "escape" })).toEqual({ kind: "done", index: null });
+      expect(searchKey(moved, { name: "char", text: "j" })).toEqual({ kind: "ignored" });
+      expect(pickFilter(moved, "delt").index).toBe(3);
+      const none = pickFilter(moved, "zzz");
+      expect(plain(pickRows(none, 40, 10))).toEqual(["  no matches"]);
+      expect(searchKey(none, { name: "enter" })).toEqual({ kind: "move", state: none });
+      expect(searchHint(none)).toBe("model   0 of 4 matches   ↑↓ enter   esc cancels");
+      const cleared = pickFilter(moved, "");
+      expect(cleared.index).toBe(3);
+      expect(plain(pickRows(cleared, 40, 10)).length).toBe(4);
+      expect(searchHint(cleared)).toBe("model   ↑↓ enter   esc cancels");
+    });
+
+    test("a filtered list longer than the room scrolls through the matches and counts them", () => {
+      const state = pickFilter(pickStart("t", Array.from({ length: 30 }, (_, i) => `o${i}`), undefined), "o1");
+      const end = searchKey(state, { name: "pagedown" });
+      const rows = plain(pickRows(end.kind === "move" ? end.state : state, 40, 5));
+      expect(rows).toEqual(["  o14", "  o15", "  o16", "❯ o17", "9 of 11"]);
     });
 
     test("the work page shows the picker in its detail pane in place of the details", () => {
