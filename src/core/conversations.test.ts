@@ -1,11 +1,12 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Account } from "../api/auth/accounts";
+import { saveApiKey } from "../api/auth";
 import { selectAntigravityProfile } from "../api/auth/antigravity-profiles";
-import { fail, ok, paths, saveConfig } from "../config";
+import { defaults, fail, ok, paths, saveConfig } from "../config";
 import { tempHome } from "../test/home";
 import { ensureBubble, ensureDataDirs, pluginData, writeNode } from "./bubbles";
 import { cleanStorage } from "./clean";
@@ -17,10 +18,11 @@ import { removeConversation } from "./lifecycle";
 import { definePlugin, noHooks, registerBuiltins } from "./plugins";
 import { archiveDue, purgeExpired } from "./retention";
 import { isRepository, pruneWorktrees } from "./runner/worktree";
-import { requestSettings } from "./session";
+import { requestSettings, resolveModel } from "./session";
 import { effortChoices, fastChoices, recentModels, selectedAccount, selectSubscription, setEffort, setFast, setModel, useAccount } from "./settings";
 import { archiveItems, restoreItems, shelfEntry } from "./shelf";
 import { setTrust, trustState } from "./trust";
+import type { Role } from "./types";
 
 describe("conversation records", () => {
   test("a chat saved before effort and fast existed still loads, with neither set", async () => {
@@ -35,6 +37,39 @@ describe("conversation records", () => {
 
 describe("a chat's model, effort and fast mode", () => {
   const home = tempHome("settings");
+
+  test("workers use the configured worker model without the chat's effort and fast mode, and an explicit model still wins", async () => {
+    const catalog = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+      async () => Response.json({ error: "offline" }, { status: 503 }),
+      { preconnect: fetch.preconnect },
+    ));
+    try {
+      const accepted = async (): Promise<Response> => Response.json({ data: [] });
+      expect(await saveApiKey("anthropic", "work", "sk-ant-test", accepted, null)).toEqual(ok(null));
+      expect(await saveApiKey("openrouter", "work", "sk-or-test", accepted, null)).toEqual(ok(null));
+      await saveConfig({ account: "work", openrouterAccount: "work", workerModel: " anthropic/claude-sonnet-4.5 " });
+      const chat = await createConversation(home.path(), null);
+      const effort = await setEffort({ ...chat, model: "claude-opus-5-5" }, "xhigh");
+      if (!effort.ok) throw new Error(effort.error);
+      const tuned = await setFast(effort.data, true);
+      if (!tuned.ok) throw new Error(tuned.error);
+      const chosen = await setModel(tuned.data, "claude-opus-5-5");
+      if (!chosen.ok) throw new Error(chosen.error);
+      const resolved = async (override: string | null, role: Role) => {
+        const result = await resolveModel(chat.id, override, role);
+        if (!result.ok) throw new Error(result.error);
+        return { model: result.data.model, account: result.data.provider.account, settings: result.data.settings };
+      };
+      expect(await resolved(null, "orchestrator")).toEqual({ model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "xhigh", fast: true } });
+      expect(await resolved(null, "worker")).toEqual({ model: "anthropic/claude-sonnet-4.5", account: "openrouter:work", settings: null });
+      expect((await resolved("claude-opus-5-5", "worker")).model).toBe("claude-opus-5-5");
+      await saveConfig({ workerModel: "" });
+      expect(await resolved(null, "worker")).toEqual({ model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "xhigh", fast: true } });
+    } finally {
+      catalog.mockRestore();
+      await saveConfig({ account: defaults.account, openrouterAccount: defaults.openrouterAccount, workerModel: defaults.workerModel });
+    }
+  });
 
   test("choices mark the chat's current value, default when nothing is saved", () => {
     expect(effortChoices("claude-opus-5-5", null).filter(c => c.current).map(c => c.value)).toEqual(["default"]);

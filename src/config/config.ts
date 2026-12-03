@@ -10,6 +10,7 @@ export type Runner = "plain" | string;
 
 export type Config = {
   model: string;
+  workerModel: string;
   account: string;
   openaiAccount: string;
   openrouterAccount: string;
@@ -28,6 +29,7 @@ export type Config = {
 
 export const defaults: Config = {
   model: "claude-sonnet-5-5",
+  workerModel: "",
   account: "",
   openaiAccount: "",
   openrouterAccount: "",
@@ -56,6 +58,7 @@ const flag = (value: unknown, fallback: boolean): boolean => typeof value === "b
 export function parseConfig(raw: Record<string, unknown>): Config {
   return {
     model: text(raw.model, defaults.model),
+    workerModel: text(raw.workerModel, defaults.workerModel).trim(),
     account: text(raw.account, defaults.account),
     openaiAccount: text(raw.openaiAccount, defaults.openaiAccount),
     openrouterAccount: text(raw.openrouterAccount, defaults.openrouterAccount),
