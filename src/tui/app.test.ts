@@ -364,6 +364,43 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       }
     });
 
+    test("/login openrouter --key without a name saves openrouter:default; in the /login picker a blank account name means default too", async () => {
+      const directory = mkdtempSync(join(home.path(), "login-default-"));
+      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
+          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [{ id: "anthropic/claude-sonnet-4.5", context_length: 200000, supported_parameters: ["tools"] }] });
+          return new Response("unexpected", { status: 500 });
+        }, { preconnect: fetch.preconnect },
+      ));
+      try {
+        const t = await app(directory);
+        await t.command("/login openrouter --key");
+        expect(await t.shows("API key for openrouter:default")).toContain("API key for openrouter:default");
+        await t.press({ name: "paste", text: "sk-or-one" }, { name: "enter" });
+        expect(await t.shows("the model changed")).toContain("using openrouter:default");
+        expect(t.header()).toContain("openrouter:default · anthropic/claude-sonnet-4.5");
+        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "openrouter", "default.json"), "utf8")).toContain("sk-or-one");
+
+        await t.command("/login");
+        expect(await t.shows("sign in   (/login <provider> [name])")).toContain("❯ anthropic");
+        await t.type("openrouter api");
+        await t.press({ name: "enter" });
+        expect(await t.shows("Account name for openrouter (API key) [default]:")).toContain("Account name for openrouter (API key) [default]:");
+        await t.press({ name: "enter" });
+        expect(await t.shows("API key for openrouter:default")).toContain("API key for openrouter:default");
+        await t.press({ name: "paste", text: "sk-or-two" }, { name: "enter" });
+        expect(await t.shows("using openrouter:default")).toContain("using openrouter:default");
+        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "openrouter", "default.json"), "utf8")).toContain("sk-or-two");
+        t.app.stop();
+      } finally {
+        mock.mockRestore();
+        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
+        await saveConfig({ openrouterAccount: "" });
+      }
+    });
+
     test("a chat picker turns the composer into a / search bar: typing filters the options live, arrows move through the matches, Enter picks the original option and the › prompt returns", async () => {
       const directory = mkdtempSync(join(home.path(), "picker-search-"));
       const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-opus-4.5", "openai/gpt-5", "openai/gpt-5-mini", "google/gemini-2.5-pro", "meta/llama-4", "jkl/kimi-k2", "qwen/qwen3-coder", "x/grok-4", "mistral/devstral"];

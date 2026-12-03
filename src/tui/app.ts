@@ -4,7 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
-import { configuredProfile } from "../api/auth";
+import { configuredProfile, DEFAULT_PROFILE } from "../api/auth";
 import { contextWindow, providerFor } from "../api/model";
 import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
 import { createConversation, deleting, listConversations, markDeleting, readConversation, type Conversation } from "../core/conversations";
@@ -902,9 +902,10 @@ export class App {
         args = [picked];
         if (c.name === "login") {
           const [provider = picked, ...flags] = picked.split(" ");
-          const name = await this.ask({ kind: "input", prompt: `Account name for ${provider}${flags.length > 0 ? " (API key)" : ""}: `, initial: "", secret: false });
+          const optional = provider !== "gemini";
+          const name = await this.ask({ kind: "input", prompt: `Account name for ${provider}${flags.length > 0 ? " (API key)" : ""}${optional ? ` [${DEFAULT_PROFILE}]` : ""}: `, initial: "", secret: false });
           if (name === null) return;
-          args = [provider, name.trim(), ...flags];
+          args = [provider, optional && name.trim().length === 0 ? DEFAULT_PROFILE : name.trim(), ...flags];
         }
       }
     }

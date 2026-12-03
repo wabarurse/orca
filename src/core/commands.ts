@@ -228,8 +228,8 @@ export const COMMANDS: CoreCommand[] = [
       if (listed.length === 0) return fail("no accounts; login signs in");
       return ok({ title: "accounts: enter selects an account", choices: listed });
     }) },
-  { name: "login", args: "gemini <name> | openai|anthropic <name> [--import|--key] | openrouter <name> [--key]", description: "sign in to Anthropic, OpenAI, Google or OpenRouter, or save an Anthropic, OpenAI or OpenRouter API key", scoped: true, run: loginCommand,
-    ask: pick(async () => ok({ title: "sign in   (/login <provider> <name>)", choices: [
+  { name: "login", args: "gemini <name> | openai|anthropic [name] [--import|--key] | openrouter [name] [--key]", description: "sign in to Anthropic, OpenAI, Google or OpenRouter, or save an Anthropic, OpenAI or OpenRouter API key", scoped: true, run: loginCommand,
+    ask: pick(async () => ok({ title: "sign in   (/login <provider> [name])", choices: [
       { value: "anthropic", label: "anthropic ", detail: "claude subscription", current: false },
       { value: "openai", label: "openai    ", detail: "chatgpt / codex subscription", current: false },
       { value: "gemini", label: "gemini    ", detail: "Google account for Gemini", current: false },

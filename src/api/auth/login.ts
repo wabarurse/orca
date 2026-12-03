@@ -4,7 +4,8 @@ import { importCodex, loginCodex } from "./codex";
 import { loginOpenRouter } from "./api-keys";
 import { parseProfile, type LoginOptions } from "./oauth";
 
-export const LOGIN_USAGE = "usage: login gemini <name> | login openai|anthropic <name> [--import|--key] | login openrouter <name> [--key]";
+export const LOGIN_USAGE = "usage: login gemini <name> | login openai|anthropic [name] [--import|--key] | login openrouter [name] [--key]";
+export const DEFAULT_PROFILE = "default";
 
 type ProfileLogin = { provider: "anthropic" | "openai" | "openrouter"; profile: string; imported: boolean };
 export type KeyLogin = { provider: "anthropic" | "openai" | "openrouter"; profile: string; apiKey: true };
@@ -18,10 +19,14 @@ function parseFlag(provider: LoginRequest["provider"], flag: string | undefined)
 }
 
 export function parseLogin(args: string[]): Result<LoginRequest> {
-  const [provider, name, flag] = args;
+  const [provider, first, ...after] = args;
   if (provider !== "gemini" && provider !== "openai" && provider !== "anthropic" && provider !== "openrouter") return fail(LOGIN_USAGE);
-  const method = parseFlag(provider, flag);
-  if (name === undefined || args.length > 3 || method === null) return fail(LOGIN_USAGE);
+  const named = first !== undefined && !first.startsWith("--");
+  if (provider === "gemini" && !named) return fail(LOGIN_USAGE);
+  const name = named ? first : DEFAULT_PROFILE;
+  const flags = named ? after : args.slice(1);
+  const method = parseFlag(provider, flags[0]);
+  if (flags.length > 1 || method === null) return fail(LOGIN_USAGE);
   const profile = parseProfile(name);
   if (!profile.ok) return profile;
   if (provider === "gemini") return ok({ provider, profile: name });
