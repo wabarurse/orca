@@ -1,10 +1,10 @@
-# orca
+# Orca
 
 ## What it is
 
-orca is an everything agent. You talk to an orchestrator that manages subagents for you. It shares context across your chats and makes plugins for the specific work you're doing.
+Orca is a multi-agent harness focused on managing scope. You talk to an orchestrator that manages subagents for you. It shares context across your chats and makes plugins for the specific work you're doing.
 
-## Why orca
+## Ideas
 
 - **Shared memory (bubbles):** chats share a memory tree of decisions, how things work and open questions, plus a notebook and your saved preferences, so a new chat already knows your project and how you like to work.
 - **A light orchestrator:** it delegates the real work and compacts its own history in the background, keeping tasks and preferences intact, so long sessions don't run out of room.
@@ -35,6 +35,25 @@ Gemini handles text turns and keeps its own conversation history. In chats with 
 orchestrator’s Orca tools, so shell commands go through the same checks and environment setup as other
 providers. Plugins that need to change the model request itself still require an Orca-managed provider.
 Open `/gemini` if Google asks you to verify your account.
+
+### OpenRouter and API keys
+
+```sh
+orca login openrouter work         # sign in to OpenRouter in the browser
+orca login openrouter work --key   # or paste an OpenRouter API key
+orca login openai work --key
+orca login anthropic work --key
+```
+
+`orca login openrouter <name>` opens OpenRouter in the browser and saves the key it issues (labelled
+`orca (<name>)` in your OpenRouter keys). With `--key`, Orca asks for the key without showing it and checks it
+once with the provider. Keys are saved under `~/.orca` (only your user can read them). In the TUI, `/login` lists
+these choices next to the subscription sign-ins. Signing in or picking the account with `/accounts openrouter:work`
+switches the chat to that account and one of its models; `/model <id>` picks another (OpenRouter models look like
+`anthropic/claude-sonnet-4.5`). `/logout openrouter work` removes a saved key. OpenRouter accounts have no reasoning effort, fast mode or
+web search; an OpenAI key has no web search.
+
+Set `workerModel` in `~/.orca/config.toml` to give worker agents their own model (for example `workerModel = "anthropic/claude-sonnet-4.5"`); without it, workers use the chat's model.
 
 ## Then
 
