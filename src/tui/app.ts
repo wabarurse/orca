@@ -34,14 +34,14 @@ import { loadUis, type BoundUi, type ToolViews } from "./plugins";
 import { blocks, composerRows, CORE_FOLDS, earlierItem, ItemCache, noBlockView, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, type WorkTab } from "./work";
-import { pickHint, pickKey, pickRows, pickStart, type PickState } from "./pick";
+import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { learnModel, type Choice } from "../core/settings";
 import { Alerts, gistOf, type Notice } from "./alerts";
 
 type Modal =
   | { kind: "confirm"; question: string; resolve: (yes: boolean) => void }
   | { kind: "input"; prompt: string; input: TextInput; secret: boolean; resolve: (text: string | null) => void }
-  | { kind: "pick"; state: PickState; resolve: (index: number | null) => void };
+  | { kind: "pick"; state: PickState; search: TextInput | null; resolve: (index: number | null) => void };
 
 type Page = { tab: number; index: number; detailTop: number; rows: Row[]; details: Section[]; error: string | null; status: string; archiveOpen: boolean };
 
@@ -547,7 +547,11 @@ export class App {
         const input = new TextInput({ multiline: false, clipboard: this.clipboard(), secret, onSubmit: text => { done(text); }, onNote: (text, error) => { this.flash(text, error); } }, modal.initial);
         this.modal = { kind: "input", prompt: modal.prompt, input, secret, resolve: done };
       }
-      else this.modal = { kind: "pick", state: pickStart(modal.title, modal.options, modal.opts), resolve: index => { this.modal = null; resolve(index); this.draw(); } };
+      else {
+        const state = pickStart(modal.title, modal.options, modal.opts);
+        const search = this.page === null ? new TextInput({ multiline: false, placeholder: "type to filter", clipboard: this.clipboard(), onNote: (text, error) => { this.flash(text, error); } }) : null;
+        this.modal = { kind: "pick", state: search === null ? state : { ...state, digits: false }, search, resolve: index => { this.modal = null; resolve(index); this.draw(); } };
+      }
       this.draw();
     });
   }
@@ -630,7 +634,8 @@ export class App {
   }
 
   private focusComposer(): void {
-    if (this.modal?.kind === "input") { this.input.blur(); this.modal.input.focus(); return; }
+    const typing = this.typing();
+    if (typing !== null) { this.input.blur(); typing.focus(); return; }
     if (this.modal !== null || this.page !== null) this.input.blur(); else this.input.focus();
   }
 
@@ -645,14 +650,19 @@ export class App {
     return true;
   }
 
+  private typing(): TextInput | null {
+    if (this.modal?.kind === "input") return this.modal.input;
+    return this.modal?.kind === "pick" ? this.modal.search : null;
+  }
+
   private inputMouse(phase: "down" | "drag" | "up", row: number, col: number): void {
     const at = this.box;
     if (at === null || this.page !== null) return;
     const bodyRow = row - at.top - at.box.bodyTop;
     const inside = bodyRow >= 0 && bodyRow < at.box.bodyRows && col >= at.box.bodyLeft - 2;
     if (phase === "down" && !inside) return;
-    const target = this.modal?.kind === "input" ? this.modal.input : this.input;
-    if (phase === "down" && this.modal !== null && this.modal.kind !== "input") {
+    const target = this.typing() ?? this.input;
+    if (phase === "down" && this.modal !== null && target === this.input) {
       if (this.modal.kind === "confirm") this.modal.resolve(false); else this.modal.resolve(null);
     }
     target.mouse(phase, bodyRow, col - at.box.bodyLeft, this.deps.now());
@@ -662,7 +672,7 @@ export class App {
   private inputWheel(dir: -1 | 1, row: number): void {
     const at = this.box;
     const bodyRow = at === null ? -1 : row - at.top - at.box.bodyTop;
-    const target = this.modal?.kind === "input" ? this.modal.input : this.input;
+    const target = this.typing() ?? this.input;
     const inside = at !== null && this.page === null && bodyRow >= 0 && bodyRow < at.box.bodyRows;
     if (!inside || !target.scroll(dir)) this.deps.terminal.scroll(dir === -1 ? "up" : "down");
     this.draw();
@@ -679,6 +689,18 @@ export class App {
     if (modal.kind === "confirm") {
       if (key.name === "char" && (key.text === "y" || key.text === "Y")) modal.resolve(true);
       else if ((key.name === "char" && (key.text === "n" || key.text === "N")) || key.name === "escape") modal.resolve(false);
+      return;
+    }
+    if (modal.kind === "pick" && modal.search !== null) {
+      const step = searchKey(modal.state, key);
+      if (step.kind === "done") { modal.resolve(step.index); return; }
+      if (step.kind === "move") modal.state = step.state;
+      else {
+        modal.search.focus();
+        await modal.search.key(key);
+        if (modal.search.value !== modal.state.query) modal.state = pickFilter(modal.state, modal.search.value);
+      }
+      if (this.modal === modal) this.draw();
       return;
     }
     if (modal.kind === "pick") {
@@ -1172,7 +1194,8 @@ export class App {
       footer.push(fit(this.modalLine(this.modal), cols));
       if (this.modal.kind === "pick") footer.push(...pickRows(this.modal.state, cols, PICK_ROWS + 1));
     }
-    const composing = this.modal?.kind === "input" ? { prompt: this.modal.prompt, input: this.modal.input } : { prompt: "› ", input: this.input };
+    const composing = this.modal?.kind === "input" ? { prompt: this.modal.prompt, input: this.modal.input }
+      : this.modal?.kind === "pick" && this.modal.search !== null ? { prompt: "/ ", input: this.modal.search } : { prompt: "› ", input: this.input };
     const chat = this.opened;
     const plugins = chat.plugins === null ? "plugins · Ctrl+P" : `${this.activePlugins.length} plugin${this.activePlugins.length === 1 ? "" : "s"} · Ctrl+P`;
     const box = composerRows(composing, this.counts, plugins, cols, Math.max(1, Math.floor(t.rows / 3)));
@@ -1189,7 +1212,7 @@ export class App {
 
   private modalLine(modal: Modal): string {
     if (modal.kind === "confirm") return `${modal.question}  y yes · n/esc no`;
-    if (modal.kind === "pick") return dim(pickHint(modal.state));
+    if (modal.kind === "pick") return dim(modal.search === null ? pickHint(modal.state) : searchHint(modal.state));
     return `${modal.prompt}${modal.secret ? "•".repeat(modal.input.value.length) : modal.input.value}`;
   }
 }
