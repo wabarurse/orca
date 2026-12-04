@@ -32,6 +32,7 @@ export function cliContext(given: string | null, cwd: string, out: Out): Command
       return ok(await Bun.spawn(argv, { cwd: conversation?.directory ?? cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit", ...(ctx.signal === null ? {} : { signal: ctx.signal }) }).exited);
     },
     secret: prompt => readSecret(prompt, ctx.signal),
+    input: async (question, initial) => ok(process.stdin.isTTY === true ? prompt(question.trimEnd(), initial) ?? initial : initial),
     signal: null,
   };
   return ctx;

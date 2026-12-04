@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { parseJson, paths } from "../../config";
@@ -78,6 +78,12 @@ export async function listRuns(conversation: string): Promise<RunRecord[]> {
   const names = (await readdir(paths.runs(conversation)).catch((): string[] => [])).filter(name => name.endsWith(".json"));
   const runs = await Promise.all(names.map(name => readRun(conversation, name.slice(0, -5))));
   return runs.filter((r): r is RunRecord => r !== null).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+}
+
+export function agentNames(conversation: string): ReadonlySet<string> {
+  let names: string[];
+  try { names = readdirSync(paths.runs(conversation)); } catch { return new Set(); }
+  return new Set(names.filter(name => name.endsWith(".json")).map(name => name.slice(0, -5)).filter(name => name !== "orchestrator"));
 }
 
 const active = (record: RunRecord): boolean => record.state === "starting" || record.state === "running" || record.state === "reported";

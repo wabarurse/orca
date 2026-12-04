@@ -3,6 +3,7 @@ import type { ChatCompletionContentPart, ChatCompletionCreateParamsStreaming, Ch
 import type { ImageBlockParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
 import { fail, ok, type Result } from "../config";
+import type { ProviderName } from "./auth";
 import { OPENROUTER_BASE_URL } from "./auth/api-keys";
 import { providerRequest, type RecoveryPolicy, type RetryOptions } from "./errors";
 import { validatedBase64 } from "./images";
@@ -58,7 +59,7 @@ export function chatMessages(request: Pick<CompleteRequest, "system" | "messages
 }
 
 const toolDelta = z.object({
-  index: z.number().int().nonnegative(),
+  index: z.number().int().nonnegative().nullish(),
   id: z.string().nullish(),
   function: z.object({ name: z.string().nullish(), arguments: z.string().nullish() }).nullish(),
 });
@@ -82,37 +83,37 @@ type Call = { id: string; name: string; args: string };
 const failed = (content: Turn["content"], completion: string, usage: Turn["usage"]): Turn =>
   ({ content, stop: "error", completion, ...(usage !== undefined ? { usage, inputTokens: usage.input } : {}) });
 
-function toolUses(calls: Map<number, Call>): Result<Turn["content"]> {
+function toolUses(label: string, calls: Map<number, Call>): Result<Turn["content"]> {
   const seen = new Set<string>();
   const blocks: Turn["content"] = [];
   for (const [, call] of [...calls].sort(([a], [b]) => a - b)) {
-    if (call.id === "" || call.name === "" || seen.has(call.id)) return fail("openrouter returned a tool call without a unique id and name; no tools were run.");
+    if (call.id === "" || call.name === "" || seen.has(call.id)) return fail(`${label} returned a tool call without a unique id and name; no tools were run.`);
     seen.add(call.id);
     let parsed: unknown;
     try { parsed = call.args.trim() === "" ? {} : JSON.parse(call.args); }
-    catch { return fail(`openrouter returned invalid arguments for ${call.name}; no tools were run.`); }
+    catch { return fail(`${label} returned invalid arguments for ${call.name}; no tools were run.`); }
     const input = toolInput.safeParse(parsed);
-    if (!input.success || Array.isArray(parsed)) return fail(`openrouter returned invalid arguments for ${call.name}; no tools were run.`);
+    if (!input.success || Array.isArray(parsed)) return fail(`${label} returned invalid arguments for ${call.name}; no tools were run.`);
     blocks.push({ type: "tool_use", id: call.id, name: call.name, input: input.data, caller: { type: "direct" } });
   }
   return ok(blocks);
 }
 
-export async function readChatStream(stream: AsyncIterable<unknown>, onText: (text: string) => void, started: () => void): Promise<Turn> {
+export async function readChatStream(label: string, stream: AsyncIterable<unknown>, onText: (text: string) => void, started: () => void): Promise<Turn> {
   const calls = new Map<number, Call>();
   let text = "", refusal = "", finish: string | null = null, problem: string | null = null;
   let usage: Turn["usage"];
   for await (const raw of stream) {
     started();
     const chunk = chunkShape.safeParse(raw);
-    if (!chunk.success) { problem = "openrouter sent an unreadable stream chunk; no tools were run."; break; }
+    if (!chunk.success) { problem = `${label} sent an unreadable stream chunk; no tools were run.`; break; }
     const { choices, usage: reported, error } = chunk.data;
     if (reported !== null && reported !== undefined) {
       usage = { input: reported.prompt_tokens, output: reported.completion_tokens,
         cachedInput: reported.prompt_tokens_details?.cached_tokens ?? undefined,
         reasoning: reported.completion_tokens_details?.reasoning_tokens ?? undefined };
     }
-    if (error !== null && error !== undefined) { problem = `openrouter: ${error.message}`; break; }
+    if (error !== null && error !== undefined) { problem = `${label}: ${error.message}`; break; }
     const choice = choices?.[0];
     if (choice === undefined) continue;
     if (choice.finish_reason !== null && choice.finish_reason !== undefined) finish = choice.finish_reason;
@@ -120,13 +121,14 @@ export async function readChatStream(stream: AsyncIterable<unknown>, onText: (te
     if (delta === null || delta === undefined) continue;
     if (typeof delta.content === "string" && delta.content !== "") { text += delta.content; onText(delta.content); }
     if (typeof delta.refusal === "string" && delta.refusal !== "") { refusal += delta.refusal; onText(delta.refusal); }
-    for (const update of delta.tool_calls ?? []) {
-      const call = calls.get(update.index) ?? { id: "", name: "", args: "" };
+    for (const [position, update] of (delta.tool_calls ?? []).entries()) {
+      const index = update.index ?? position;
+      const call = calls.get(index) ?? { id: "", name: "", args: "" };
       const id = update.id ?? "", name = update.function?.name ?? "";
       if (call.id === "" && id !== "") call.id = id;
       if (call.name === "" && name !== "") call.name = name;
       call.args += update.function?.arguments ?? "";
-      calls.set(update.index, call);
+      calls.set(index, call);
     }
   }
   const content: Turn["content"] = [];
@@ -137,12 +139,12 @@ export async function readChatStream(stream: AsyncIterable<unknown>, onText: (te
   if (refusal !== "" || finish === "content_filter") return { content, stop: "refusal", completion: finish ?? "refusal", ...withUsage };
   if (finish === "length") return { content, stop: "limit", completion: "length", ...withUsage };
   if (calls.size > 0 && (finish === null || finish === "tool_calls" || finish === "stop")) {
-    const tools = toolUses(calls);
+    const tools = toolUses(label, calls);
     if (!tools.ok) return failed(content, tools.error, usage);
     return { content: [...content, ...tools.data], stop: "tool_use", completion: finish ?? "tool_calls", ...withUsage };
   }
   if (finish === "stop" && calls.size === 0) return { content, stop: "end", completion: "completed", ...withUsage };
-  return failed(content, finish === null ? "openrouter stream ended without a finish reason" : `openrouter finished with ${finish}`, usage);
+  return failed(content, finish === null ? `${label} stream ended without a finish reason` : `${label} finished with ${finish}`, usage);
 }
 
 const modelList = z.object({
@@ -156,11 +158,14 @@ const modelList = z.object({
 
 const outputLimits = new Map<string, number>();
 
-export function openrouter(key: string, options: { recovery: RecoveryPolicy; retry: Pick<RetryOptions, "backoffMs"> | null }): Provider {
-  const client = new OpenAI({ apiKey: key, baseURL: OPENROUTER_BASE_URL, adminAPIKey: null, organization: null, project: null,
+type Options = { recovery: RecoveryPolicy; retry: Pick<RetryOptions, "backoffMs"> | null };
+export type ChatEndpoint = { name: ProviderName; baseURL: string; apiKey: string; wireModel: (model: string) => string; models: (client: OpenAI) => Promise<string[]> };
+
+export function chatCompletions(endpoint: ChatEndpoint, options: Options): Provider {
+  const client = new OpenAI({ apiKey: endpoint.apiKey, baseURL: endpoint.baseURL, adminAPIKey: null, organization: null, project: null,
     maxRetries: 0, fetchOptions: { redirect: "error" }, defaultHeaders: { "x-api-key": null, "api-key": null, "X-Title": "orca" } });
   return {
-    name: "openrouter",
+    name: endpoint.name,
     async complete(req) {
       const messages = chatMessages(req);
       if (!messages.ok) return failed([], messages.error, undefined);
@@ -170,7 +175,7 @@ export function openrouter(key: string, options: { recovery: RecoveryPolicy; ret
           ...(tool.description !== undefined ? { description: tool.description } : {}) },
       }));
       const body: ChatCompletionCreateParamsStreaming = {
-        model: req.model, messages: messages.data, stream: true, stream_options: { include_usage: true },
+        model: endpoint.wireModel(req.model), messages: messages.data, stream: true, stream_options: { include_usage: true },
         max_tokens: cap !== undefined && cap > 0 ? Math.min(req.maxTokens, cap) : req.maxTokens,
         ...(tools.length > 0 ? { tools } : {}),
       };
@@ -178,20 +183,24 @@ export function openrouter(key: string, options: { recovery: RecoveryPolicy; ret
         const active = scope === undefined ? client
           : client.withOptions({ fetch: (url, init) => scope.fetch(url, { ...init, signal: scope.signal }), maxRetries: 0, logLevel: "off" });
         const stream = await active.chat.completions.create(body, { signal: scope?.signal ?? req.signal, maxRetries: 0 });
-        return readChatStream(stream, req.onText, started);
-      }, { signal: req.signal, what: "openrouter", model: req.model, notice: req.onNotice, ...(options.retry ?? {}) });
+        return readChatStream(endpoint.name, stream, req.onText, started);
+      }, { signal: req.signal, what: endpoint.name, model: req.model, notice: req.onNotice, ...(options.retry ?? {}) });
     },
-    async models() {
-      const response = await client.get<unknown>("/models", { query: { supported_parameters: "tools" }, signal: AbortSignal.timeout(15_000) });
-      const listed = modelList.safeParse(response);
-      if (!listed.success) throw new Error("openrouter returned an invalid model list.");
-      const models = listed.data.data.filter(model => model.supported_parameters === null || model.supported_parameters === undefined || model.supported_parameters.includes("tools"));
-      rememberCatalogLimits(models.map(model => [model.id, model.context_length]));
-      for (const model of models) {
-        const most = model.top_provider?.max_completion_tokens;
-        if (typeof most === "number" && Number.isSafeInteger(most) && most > 0) outputLimits.set(model.id, most);
-      }
-      return models.map(model => model.id);
-    },
+    models: () => endpoint.models(client),
   };
+}
+
+export function openrouter(key: string, options: Options): Provider {
+  return chatCompletions({ name: "openrouter", baseURL: OPENROUTER_BASE_URL, apiKey: key, wireModel: model => model, async models(client) {
+    const response = await client.get<unknown>("/models", { query: { supported_parameters: "tools" }, signal: AbortSignal.timeout(15_000) });
+    const listed = modelList.safeParse(response);
+    if (!listed.success) throw new Error("openrouter returned an invalid model list.");
+    const models = listed.data.data.filter(model => model.supported_parameters === null || model.supported_parameters === undefined || model.supported_parameters.includes("tools"));
+    rememberCatalogLimits(models.map(model => [model.id, model.context_length]));
+    for (const model of models) {
+      const most = model.top_provider?.max_completion_tokens;
+      if (typeof most === "number" && Number.isSafeInteger(most) && most > 0) outputLimits.set(model.id, most);
+    }
+    return models.map(model => model.id);
+  } }, options);
 }

@@ -34,9 +34,11 @@ export async function readApiKey(provider: ProviderName, profile: string): Promi
   return parsed.success ? parsed.data.apiKey : null;
 }
 
-const LABEL: Record<ProviderName, string> = { anthropic: "Anthropic", openai: "OpenAI", openrouter: "OpenRouter" };
+export type KeyProvider = Exclude<ProviderName, "ollama">;
 
-function keyCheck(provider: ProviderName, key: string): { url: string; headers: Record<string, string> } {
+const LABEL: Record<KeyProvider, string> = { anthropic: "Anthropic", openai: "OpenAI", openrouter: "OpenRouter" };
+
+function keyCheck(provider: KeyProvider, key: string): { url: string; headers: Record<string, string> } {
   switch (provider) {
     case "anthropic": return { url: `${ANTHROPIC_API_BASE_URL}/v1/models?limit=1`, headers: { "x-api-key": key, "anthropic-version": "2023-06-01" } };
     case "openai": return { url: `${OPENAI_API_BASE_URL}/models`, headers: { authorization: `Bearer ${key}` } };
@@ -44,7 +46,7 @@ function keyCheck(provider: ProviderName, key: string): { url: string; headers: 
   }
 }
 
-async function checkKey(provider: ProviderName, key: string, fetcher: Fetch, signal: AbortSignal | null): Promise<Result<null>> {
+async function checkKey(provider: KeyProvider, key: string, fetcher: Fetch, signal: AbortSignal | null): Promise<Result<null>> {
   const label = LABEL[provider];
   const check = keyCheck(provider, key);
   const timeout = AbortSignal.timeout(15_000);
@@ -62,7 +64,7 @@ async function checkKey(provider: ProviderName, key: string, fetcher: Fetch, sig
   return ok(null);
 }
 
-export async function saveApiKey(provider: ProviderName, profile: string, key: string, fetcher: Fetch, signal: AbortSignal | null): Promise<Result<null>> {
+export async function saveApiKey(provider: KeyProvider, profile: string, key: string, fetcher: Fetch, signal: AbortSignal | null): Promise<Result<null>> {
   const named = parseProfile(profile);
   if (!named.ok) return named;
   const parsed = apiKey.safeParse(key);
@@ -79,9 +81,10 @@ export async function forgetApiKey(provider: ProviderName, profile: string): Pro
   const named = parseProfile(profile);
   if (!named.ok) return named;
   const path = apiKeyPath(provider, named.data);
-  if (!existsSync(path)) return fail(`no API-key account ${provider}:${named.data}`);
+  const kind = provider === "ollama" ? "Ollama account" : "API-key account";
+  if (!existsSync(path)) return fail(`no ${kind} ${provider}:${named.data}`);
   await withCredentialLock(path, () => rm(path, { force: true }));
-  return ok(`removed API-key account ${provider}:${named.data}`);
+  return ok(`removed ${kind} ${provider}:${named.data}`);
 }
 
 const mintedKey = z.object({ key: apiKey });
