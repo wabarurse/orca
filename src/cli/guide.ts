@@ -57,6 +57,8 @@ const GUIDANCE = `How to use it as an agent:
 - orca login openrouter [name] signs in to OpenRouter in the browser and saves the key it issues. orca login
   openrouter|openai|anthropic [name] --key saves an API key typed on the terminal, so only the user runs it. The name
   defaults to default. Select either with orca accounts <provider>:<name>.
+- orca login ollama [name] [--url <address>] adds the Ollama server on this device (default http://localhost:11434;
+  plain http only for localhost). orca accounts ollama:<name> selects it and orca model lists the installed models.
 - Do not start the TUI (orca or orca start): it needs the user's terminal. orca -p runs a headless task and may
   spend model usage; use it only when asked.
 - Writing a plugin: load the orca-plugin skill.`;

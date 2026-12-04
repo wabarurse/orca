@@ -20,6 +20,8 @@ import { checkAntigravityProfile, forgetAntigravityProfile, readAntigravityProfi
 import { CLAUDE_CLIENT_ID, CLAUDE_TOKEN_URL, claudeCredentials, claudeCredentialsPath, claudeProfiles, importClaudeCode, loginClaude, readClaudeTokens, saveClaudeTokens } from "./claude";
 import { CODEX_CLIENT_ID, CODEX_TOKEN_URL, codexCredentials, codexCredentialsPath, importCodex, loginCodex, readCodexTokens, saveCodexTokens } from "./codex";
 import { parseLogin, type LoginRequest } from "./login";
+import { OLLAMA_DEFAULT_URL, parseOllamaUrl, readOllamaUrl, saveOllama } from "./ollama";
+import { closedPort, fakeOllama } from "../../test/ollama";
 import { breakStaleLock, withCredentialLock, type Fetch } from "./oauth";
 
 describe("/login arguments", () => {
@@ -41,11 +43,16 @@ describe("/login arguments", () => {
     [["anthropic"], { provider: "anthropic", profile: "default", imported: false }],
     [["anthropic", "--import"], { provider: "anthropic", profile: "default", imported: true }],
     [["anthropic", "--key"], { provider: "anthropic", profile: "default", apiKey: true }],
+    [["ollama"], { provider: "ollama", profile: "default", url: null }],
+    [["ollama", "work"], { provider: "ollama", profile: "work", url: null }],
+    [["ollama", "--url", "http://127.0.0.1:11500"], { provider: "ollama", profile: "default", url: "http://127.0.0.1:11500" }],
+    [["ollama", "work", "--url", "https://gpu.example.com"], { provider: "ollama", profile: "work", url: "https://gpu.example.com" }],
   ];
   const refused = [[], ["google", "work"],
     ["gemini"], ["gemini", "--key"], ["gemini", "work", "--import"], ["antigravity", "work"], ["claude", "work"], ["codex", "work"],
     ["anthropic", "work", "--from-claude-code"], ["openai", "--from-claude-code"], ["openai", "a", "b"], ["openai", "--key", "work"], ["openai", "--key", "--import"], ["gemini", "../work"],
-    ["openrouter", "--import"], ["openrouter", "work", "--import"], ["gemini", "work", "--key"], ["openai", "work", "--key", "sk-x"], ["openrouter", "../work"], ["openai", "env"], ["anthropic", "../work", "--key"]];
+    ["openrouter", "--import"], ["openrouter", "work", "--import"], ["gemini", "work", "--key"], ["openai", "work", "--key", "sk-x"], ["openrouter", "../work"], ["openai", "env"], ["anthropic", "../work", "--key"],
+    ["ollama", "--key"], ["ollama", "work", "--import"], ["ollama", "work", "--url"], ["ollama", "--url", " "], ["ollama", "../work"], ["ollama", "work", "--url", "http://localhost:1", "extra"]];
 
   test.each(accepted)("parseLogin accepts a named or default account: %p", (args, data) => {
     expect(parseLogin(args)).toEqual({ ok: true, data });
@@ -1220,5 +1227,63 @@ describe("Google subscription accounts", () => {
       expect(saved.ok ? "" : saved.error).toContain("Invalid Google subscription profiles file");
       expect(await readFile(file(), "utf8")).toBe(invalid);
     }
+  });
+});
+
+describe("Ollama accounts", () => {
+  tempHome("ollama-auth");
+
+  test.each([
+    ["", ok(OLLAMA_DEFAULT_URL)],
+    ["  http://localhost:11434/  ", ok("http://localhost:11434")],
+    ["http://127.0.0.1:11500", ok("http://127.0.0.1:11500")],
+    ["http://[::1]:11434", ok("http://[::1]:11434")],
+    ["https://gpu.example.com/ollama/", ok("https://gpu.example.com/ollama")],
+    ["http://gpu.example.com:11434", fail("the Ollama address must be https (http is allowed for localhost, 127.0.0.1 and [::1])")],
+    ["http://192.168.1.20:11434", fail("the Ollama address must be https (http is allowed for localhost, 127.0.0.1 and [::1])")],
+    ["ftp://localhost:11434", fail("the Ollama address must be https (http is allowed for localhost, 127.0.0.1 and [::1])")],
+    ["https://user:pw@gpu.example.com", fail("the Ollama address must not contain a user name or password")],
+    ["https://gpu.example.com/?key=1", fail("the Ollama address must not contain a query or fragment")],
+    ["localhost 11434", fail(`not a web address: localhost 11434 (for example ${OLLAMA_DEFAULT_URL})`)],
+  ])("parseOllamaUrl(%p): http only for loopback hosts", (raw, expected) => {
+    expect(parseOllamaUrl(raw)).toEqual(expected);
+  });
+
+  test("login checks the server once, stores only its address privately and lists it as ollama:<name>; logout removes it", async () => {
+    const server = fakeOllama([{ name: "qwen3:8b", capabilities: ["completion", "tools"], numCtx: null, maximum: 40960, loaded: null }], []);
+    try {
+      expect(await saveOllama("work", `${server.url}/`, fetch, null)).toEqual(ok({ url: server.url, models: 1 }));
+      expect(server.requests.map(request => `${request.method} ${request.path}`)).toEqual(["GET /api/tags"]);
+      expect(statSync(apiKeyPath("ollama", "work")).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(apiKeyPath("ollama", "work"), "utf8"))).toEqual({ baseUrl: server.url });
+      expect(await readOllamaUrl("work")).toBe(server.url);
+      expect(await readApiKey("ollama", "work")).toBeNull();
+      expect((await accounts({ provider: "ollama", profile: "work" })).map(account => [account.id, account.ok, account.active, account.source]))
+        .toEqual([["ollama:work", true, true, `ollama (${server.url})`]]);
+      const loaded = await loadProvider("ollama", { profile: "work" });
+      expect(loaded.ok && loaded.data.name).toBe("ollama");
+      expect(await forgetApiKey("ollama", "work")).toEqual(ok("removed Ollama account ollama:work"));
+      expect(await forgetApiKey("ollama", "work")).toEqual(fail("no Ollama account ollama:work"));
+      expect(await loadProvider("ollama", { profile: "work" })).toEqual(fail("ollama account 'work' is not set up; run /login ollama work."));
+    } finally { await server.stop(); }
+  });
+
+  test("login refuses, saving nothing, when Ollama is not running, the address is not Ollama or plain http leaves this device", async () => {
+    const down = await closedPort();
+    const refused = await saveOllama("work", down, fetch, null);
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) {
+      expect(refused.error).toStartWith(`Ollama is not running at ${down}`);
+      expect(refused.error).toContain(process.platform === "darwin" ? "start Ollama: open -a Ollama" : "start Ollama: ollama serve");
+      expect(refused.error).toEndWith("Nothing was saved.");
+    }
+    const notOllama = async (): Promise<Response> => Response.json({ hello: "world" });
+    expect(await saveOllama("work", "http://localhost:11434", notOllama, null)).toEqual(fail("http://localhost:11434 did not answer like an Ollama server; check the address. Nothing was saved."));
+    let asked = false;
+    const never = async (): Promise<Response> => { asked = true; return Response.json({ models: [] }); };
+    expect(await saveOllama("work", "http://gpu.example.com:11434", never, null)).toEqual(fail("the Ollama address must be https (http is allowed for localhost, 127.0.0.1 and [::1]); nothing was saved."));
+    expect(asked).toBe(false);
+    expect(existsSync(apiKeyPath("ollama", "work"))).toBe(false);
+    expect(await accounts()).toEqual([]);
   });
 });

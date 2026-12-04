@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAntigravityProfiles, selectAntigravityProfile } from "../api/auth/antigravity-profiles";
-import { fail, loadConfig, ok, paths } from "../config";
+import { fail, loadConfig, ok, paths, saveConfig } from "../config";
 import { ensureBubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
 import { command, COMMANDS, commandUsage, type CommandContext } from "../core/commands";
@@ -13,6 +13,7 @@ import { pending } from "../core/inbox";
 import { withInstallation } from "../core/install/installation";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
+import { closedPort, fakeOllama } from "../test/ollama";
 import { EXAMPLE } from "../test/plugins";
 import type { ProviderName } from "../api/auth";
 import { defaultModel, modelChoices } from "../core/settings";
@@ -459,5 +460,53 @@ describe("API-key accounts", () => {
     expect(messages.at(-1)).toBe("removed API-key account openrouter:work\n");
     expect(await runCommand(logout, ["openrouter", "work", "--conversation", chat.id], write, write)).toBe(1);
     expect(messages.at(-1)).toContain("no API-key account openrouter:work");
+  });
+
+  test("login ollama asks for the address (default localhost), selects the account, /model lists installed models live and warns about a small context; logout removes it", async () => {
+    const run = (name: string) => {
+      const found = command(name)?.run ?? null;
+      if (found === null) throw new Error(`missing ${name} command`);
+      return found;
+    };
+    const chat = await createConversation(home.path(), "ollama");
+    const server = fakeOllama([
+      { name: "llama3.1:8b", capabilities: null, numCtx: 65536, maximum: 131072, loaded: null },
+      { name: "qwen3:8b", capabilities: ["completion", "tools"], numCtx: null, maximum: 40960, loaded: 8192 },
+      { name: "nomic-embed-text:latest", capabilities: ["embedding"], numCtx: null, maximum: 2048, loaded: null },
+    ], []);
+    const warning = "Ollama runs qwen3:8b with a 8192-token context, which silently cuts orca's prompt; set OLLAMA_CONTEXT_LENGTH=64000 (or the context length slider in Ollama's settings) and restart Ollama.";
+    try {
+      const asked: string[] = [];
+      const ctx: CommandContext = { ...cliContext(chat.id, home.path(), () => {}), input: async (question, initial) => { asked.push(`${question}${initial}`); return ok(`${server.url}/`); } };
+      const down = await closedPort();
+      const refused = await run("login")(["ollama", "home", "--url", down], ctx);
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.error).toEndWith("Nothing was saved.");
+      expect(asked).toEqual([]);
+      const saved = await run("login")(["ollama", "home"], ctx);
+      expect(asked).toEqual(["Ollama server address for ollama:home: http://localhost:11434"]);
+      expect(saved).toEqual(ok(`signed in to ollama:home; using ollama:home; the model changed from claude-sonnet-5-5 to ollama:qwen3:8b (model picks another). ${warning}`));
+      expect((await readConversation(chat.id))?.model).toBe("ollama:qwen3:8b");
+      expect((await loadConfig()).ollamaAccount).toBe("home");
+      expect(await modelChoices("ollama:qwen3:8b")).toEqual(ok([
+        { value: "ollama:llama3.1:8b", label: "ollama:llama3.1:8b", detail: "ollama (tool support unknown)", current: false },
+        { value: "ollama:qwen3:8b", label: "ollama:qwen3:8b", detail: "ollama", current: true },
+      ]));
+      expect(await run("model")(["ollama:llama3.1:8b"], ctx)).toEqual(ok("model ollama:llama3.1:8b from the next request"));
+      expect(await run("model")(["ollama:qwen3:8b"], ctx)).toEqual(ok(`model ollama:qwen3:8b from the next request. ${warning}`));
+      expect(await run("accounts")(["ollama:home"], ctx)).toEqual(ok(`using ollama:home from the next request. ${warning}`));
+      expect(await run("effort")(["high"], ctx)).toEqual(fail("Ollama accounts do not support reasoning effort. Use /model to choose a model."));
+      expect(await run("fast")(["on"], ctx)).toEqual(fail("Ollama accounts do not support fast mode. Use /model to choose a model."));
+      expect(await run("login")(["ollama", "home", "--url", "http://gpu.example.com:11434"], ctx)).toEqual(fail("the Ollama address must be https (http is allowed for localhost, 127.0.0.1 and [::1]); nothing was saved."));
+    } finally { await server.stop(); }
+    const messages: string[] = [];
+    const write = (s: string) => { messages.push(s); };
+    const logout = command("logout");
+    if (logout === null) throw new Error("missing logout command");
+    expect(await runCommand(logout, ["ollama", "home", "--conversation", chat.id], write, write)).toBe(0);
+    expect(messages.at(-1)).toBe("removed Ollama account ollama:home\n");
+    expect(await runCommand(logout, ["ollama", "home", "--conversation", chat.id], write, write)).toBe(1);
+    expect(messages.at(-1)).toContain("no Ollama account ollama:home");
+    await saveConfig({ ollamaAccount: "" });
   });
 });

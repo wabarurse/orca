@@ -4,12 +4,25 @@ import { importCodex, loginCodex } from "./codex";
 import { loginOpenRouter } from "./api-keys";
 import { parseProfile, type LoginOptions } from "./oauth";
 
-export const LOGIN_USAGE = "usage: login gemini <name> | login openai|anthropic [name] [--import|--key] | login openrouter [name] [--key]";
+export const LOGIN_USAGE = "usage: login gemini <name> | login openai|anthropic [name] [--import|--key] | login openrouter [name] [--key] | login ollama [name] [--url <address>]";
 export const DEFAULT_PROFILE = "default";
 
 type ProfileLogin = { provider: "anthropic" | "openai" | "openrouter"; profile: string; imported: boolean };
 export type KeyLogin = { provider: "anthropic" | "openai" | "openrouter"; profile: string; apiKey: true };
-export type LoginRequest = ProfileLogin | KeyLogin | { provider: "gemini"; profile: string };
+export type OllamaLogin = { provider: "ollama"; profile: string; url: string | null };
+export type LoginRequest = ProfileLogin | KeyLogin | OllamaLogin | { provider: "gemini"; profile: string };
+
+function parseOllamaLogin(args: string[]): Result<OllamaLogin> {
+  const [first, ...after] = args;
+  const named = first !== undefined && !first.startsWith("--");
+  const flags = named ? after : args;
+  const profile = parseProfile(named ? first : DEFAULT_PROFILE);
+  if (!profile.ok) return profile;
+  if (flags.length === 0) return ok({ provider: "ollama", profile: profile.data, url: null });
+  const [flag, url, ...rest] = flags;
+  if (flag !== "--url" || url === undefined || url.trim() === "" || rest.length > 0) return fail(LOGIN_USAGE);
+  return ok({ provider: "ollama", profile: profile.data, url });
+}
 
 function parseFlag(provider: LoginRequest["provider"], flag: string | undefined): "browser" | "import" | "key" | null {
   if (provider === "gemini") return flag === undefined ? "browser" : null;
@@ -20,6 +33,7 @@ function parseFlag(provider: LoginRequest["provider"], flag: string | undefined)
 
 export function parseLogin(args: string[]): Result<LoginRequest> {
   const [provider, first, ...after] = args;
+  if (provider === "ollama") return parseOllamaLogin(args.slice(1));
   if (provider !== "gemini" && provider !== "openai" && provider !== "anthropic" && provider !== "openrouter") return fail(LOGIN_USAGE);
   const named = first !== undefined && !first.startsWith("--");
   if (provider === "gemini" && !named) return fail(LOGIN_USAGE);

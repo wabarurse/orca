@@ -19,6 +19,7 @@ import { builtinPlugins, defineBackground, definePlugin, defineUi, noHooks, regi
 import { openTranscript } from "../core/transcript";
 import { setTrust } from "../core/trust";
 import { tempHome } from "../test/home";
+import { fakeOllama } from "../test/ollama";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
 import type { NewEntry } from "../core/types";
 import { App } from "./app";
@@ -398,6 +399,31 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
         mock.mockRestore();
         rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
         await saveConfig({ openrouterAccount: "" });
+      }
+    });
+
+    test("/login ollama from the picker asks for a name and the server address (localhost prefilled), switches the chat to an installed model and the header to ollama:<name>", async () => {
+      const directory = mkdtempSync(join(home.path(), "ollama-ui-"));
+      const server = fakeOllama([{ name: "qwen3:8b", capabilities: ["completion", "tools"], numCtx: null, maximum: 40960, loaded: 65536 }], []);
+      try {
+        const t = await app(directory);
+        await t.command("/login");
+        expect(await t.shows("sign in   (/login <provider> [name])")).toContain("❯ anthropic");
+        await t.type("ollama");
+        await t.press({ name: "enter" });
+        expect(await t.shows("Account name for ollama [default]:")).toContain("Account name for ollama [default]:");
+        await t.type("home");
+        await t.press({ name: "enter" });
+        expect(await t.shows("Ollama server address for ollama:home: http://localhost:11434")).toContain("Ollama server address for ollama:home: http://localhost:11434");
+        await t.press({ name: "u", ctrl: true }, { name: "paste", text: server.url }, { name: "enter" });
+        expect((await t.shows("the model changed")).replace(/\s+/g, " ")).toContain("using ollama:home; the model changed from claude-sonnet-5-5 to ollama:qwen3:8b");
+        expect(t.header()).toContain("ollama:home · ollama:qwen3:8b");
+        expect(server.requests.map(request => request.path)).toContain("/api/tags");
+        t.app.stop();
+      } finally {
+        await server.stop();
+        rmSync(join(paths.runtime, "auth", "api-keys", "ollama"), { recursive: true, force: true });
+        await saveConfig({ ollamaAccount: "" });
       }
     });
 
