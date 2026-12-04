@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { TextAttributes } from "@opentui/core";
 import { createTestRenderer } from "@opentui/core/testing";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
-import type { EventDisplay } from "../core/plugins/types";
+import type { EventDisplay, Fold } from "../core/plugins/types";
 import exampleEvents from "../test/plugins/example/events";
 import type { AgentEvent, BlockEntry, Entry, Message, OpenSpan } from "../core/types";
 import { Alerts, gistOf } from "./alerts";
@@ -13,7 +13,7 @@ import { autoChannel, isChannelSetting, notification, notifyChannel, passthrough
 import { swimming, WAVE_MS } from "./components/shimmer";
 import { wordWrap } from "./components/text";
 import { Display } from "./otui/display";
-import { items, pieces, tail, USER_ROWS, userItem } from "./view";
+import { items, type Piece, pieces, tail, USER_ROWS, userItem } from "./view";
 
 describe("the conversation view", () => {
   const NOW = Date.parse("2026-01-01T00:10:00.000Z");
@@ -37,31 +37,46 @@ describe("the conversation view", () => {
 
   test("while the orchestrator waits for an agent it shows it is swimming, in a turn or between turns, but not an idle wait for input", () => {
     const busy = plain(tail([{ kind: "span_start", span: open("w", "wait-worker", "worker-fix-x", 72) }], "", 80, NOW, true, null));
-    expect(busy).toMatch(/ swimming \(1m12s\)$/);
     const between = plain(tail([], "", 80, NOW, false, open("w", "wait-worker", "worker-fix-x", 72)));
-    expect(between).toMatch(/ swimming \(1m12s\)$/);
+    expect([busy, between].map(line => / swimming \(1m12s\)$/.test(line))).toEqual([true, true]);
     expect([busy, between].join("\n")).not.toContain("worker-fix-x");
     expect(tail([], "", 80, NOW, false, open("i", "wait-inbox", "input", 72))).toEqual([]);
   });
 
-  test("one step's calls fold together, whatever the tools; agent reports and agent messages are not shown", () => {
-    const entry = (n: number, message: MessageParam, inbox: Message[]): Entry => ({ type: "message", uuid: `m${n}`, parent: null, ts: "", inbox, message });
+  test("tool calls fold the way the sketch shows; a plugin's fold lists its items, spawned agents get none", () => {
+    const call = (id: string, name: string, input: Record<string, unknown>, text: string): Piece => ({ kind: "call", call: { call: { id, name, input }, outcome: { id, ok: true, text } } });
+    const task: Fold = { title: n => `${n} task${n === 1 ? "" : "s"}`, items: (input, outcome) => input.action === "create" && outcome.ok && typeof input.name === "string" ? [input.name] : [], opens: "tasks" };
+    const list: Piece[] = [
+      call("a", "bash", { command: "ls" }, "x"), call("b", "read", { path: "a.ts" }, "y"),
+      { kind: "text", text: "between" },
+      call("c", "subagent", { action: "spawn", branch: "fix-a" }, "worker-fix-a started (bundle worker, log l)"),
+      call("d", "task", { action: "create", name: "fix login" }, "task #1 created"),
+      call("e", "task", { action: "create", name: "fix logout" }, "task #2 created"),
+    ];
+    const out = items(list, { cols: 80, open: new Set<string>(), folds: new Map([["task", task]]) });
+    const titles = out.flatMap(item => item.kind === "fold" ? [Bun.stripANSI(item.title)] : []);
+    expect(titles).toEqual(["⚒ 2 tool calls · bash ×1, read ×1", "⚒ 3 tool calls · task ×2, subagent ×1", "+ 2 tasks"]);
+    const tasks = out.find(item => item.kind === "fold" && item.title === "+ 2 tasks");
+    expect(tasks?.kind === "fold" ? [tasks.opens, tasks.rows.map(r => Bun.stripANSI(r))] : null).toEqual(["tasks", ["● fix login  open", "● fix logout  open"]]);
+  });
+
+  test("one step's calls collapse together, whatever the tools, and a single call folds too", () => {
+    const call = (id: string, name: string, input: Record<string, unknown>, text: string): Piece => ({ kind: "call", call: { call: { id, name, input }, outcome: { id, ok: true, text } } });
+    const titles = (list: Piece[]): string[] => items(list, { cols: 80, open: new Set<string>(), folds: new Map<string, Fold>() }).flatMap(item => item.kind === "fold" ? [Bun.stripANSI(item.title)] : []);
+    expect(titles([call("a", "bash", { command: "ls" }, "x"), call("b", "subagent", { action: "spawn", branch: "fix" }, "worker-fix started (bundle worker, log l)")]))
+      .toEqual(["⚒ 2 tool calls · bash ×1, subagent ×1"]);
+    expect(titles([call("a", "memory", { action: "write" }, "wrote")])).toEqual(["⚒ 1 tool call · memory ×1"]);
+  });
+
+  test("messages from the conversation's agents are not shown; what a plugin or the user sends is", () => {
     const from = (who: string, text: string): Message => ({ id: `i-${who}`, from: who, text, ts: "", images: [], delivery: "steer" });
     const entries: Entry[] = [
-      entry(1, { role: "assistant", content: [
-        { type: "tool_use", id: "a", name: "bash", input: { command: "ls" } },
-        { type: "tool_use", id: "b", name: "subagent", input: { action: "spawn", branch: "fix-a" } },
-      ] }, []),
-      entry(2, { role: "user", content: [
-        { type: "tool_result", tool_use_id: "a", content: "x" },
-        { type: "tool_result", tool_use_id: "b", content: "worker-fix-a started (bundle worker, log l)" },
-      ] }, []),
-      { type: "replies", uuid: "r1", parent: null, ts: "", messages: [{ from: "worker-fix-a", text: "done" }] },
-      entry(3, { role: "user", content: "[worker-fix-a] done\n[questions] answered\n[user] thanks" }, [from("worker-fix-a", "done"), from("questions", "answered"), { ...from("user", "thanks"), id: "i-u" }]),
-      entry(4, { role: "assistant", content: [{ type: "tool_use", id: "c", name: "memory", input: { action: "write" } }] }, []),
+      { type: "replies", uuid: "r1", parent: null, ts: "", messages: [{ from: "worker-fix-a", text: "for the user" }, { from: "orca", text: "plugins reloaded" }] },
+      { type: "message", uuid: "m1", parent: null, ts: "", message: { role: "user", content: "[worker-fix-a] done" }, inbox: [from("worker-fix-a", "done"), from("pr-watch", "PR #3 merged"), from("user", "thanks")] },
     ];
-    const lines = items(pieces(entries), { cols: 80, open: new Set<string>() }).map(item => Bun.stripANSI(item.kind === "fold" ? item.title : item.rows.join(" ")).trim());
-    expect(lines).toEqual(["⚒ 2 tool calls · bash ×1, subagent ×1", "thanks", "⚒ 1 tool call · memory ×1"]);
+    const lines = items(pieces(entries, new Set(["worker-fix-a"])), { cols: 80, open: new Set<string>(), folds: new Map<string, Fold>() })
+      .map(item => Bun.stripANSI(item.kind === "fold" ? item.title : item.rows.join(" ")).trim());
+    expect(lines).toEqual(["✉ from agent orca", "✉ from agent pr-watch", "thanks"]);
   });
 
   test("a long user message shows its first lines and how many more, all of them once opened", () => {
@@ -271,7 +286,7 @@ describe("a plugin block in the chat", () => {
     const actions: screens.ScreenAction[] = [];
     const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
     const view = { displays: new Map([["example/pinned", card]]), cache: new Map<string, string[]>() };
-    const list = items(pieces(entries), { cols: 50, open: new Set() }, view);
+    const list = items(pieces(entries, new Set()), { cols: 50, open: new Set(), folds: new Map<string, Fold>() }, view);
     expect(list.map(i => i.kind)).toEqual(["user", "rows", "block", "rows"]);
     display.show({ kind: "chat", header: null, items: list, tail: [], welcome: [], footer: ["› "], cursor: null });
     await setup.renderOnce();
@@ -300,13 +315,13 @@ describe("a plugin block in the chat", () => {
     let renders = 0;
     const counted: EventDisplay<unknown> = { ...card, render: (data, width) => { renders++; return card.render(data, width); } };
     const view = { displays: new Map([["example/pinned", counted]]), cache: new Map<string, string[]>() };
-    const state = { cols: 50, open: new Set<string>() };
-    items(pieces(entries), state, view);
-    items(pieces(entries), state, view);
+    const state = { cols: 50, open: new Set<string>(), folds: new Map<string, Fold>() };
+    items(pieces(entries, new Set()), state, view);
+    items(pieces(entries, new Set()), state, view);
     expect(renders).toBe(1);
-    items(pieces(entries), { ...state, cols: 60 }, view);
+    items(pieces(entries, new Set()), { ...state, cols: 60 }, view);
     expect(renders).toBe(2);
-    const off = items(pieces(entries), state).find(i => i.kind === "block");
+    const off = items(pieces(entries, new Set()), state).find(i => i.kind === "block");
     expect(off?.kind === "block" ? [off.title, off.rows.map(r => Bun.stripANSI(r))] : null).toEqual(["from plugin example · pinned", ["(no renderer)"]]);
   });
 });

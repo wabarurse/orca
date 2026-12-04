@@ -420,8 +420,9 @@ The host is the tab's `PluginContext` (so `host.conversation`, `host.data(scope)
 `open(path)` (the desktop viewer). `pick(title, options, { current, digits })` lists every option with the highlighted
 one marked `❯` in the selection colour (j/k/arrows move it, Enter resolves with its index, Esc with null); `current` is the index
 it starts on (marked `●`, e.g. a suggested answer) and `digits: true` lets 1–9 pick at once; both are optional. Commands are global: if two enabled plugins define the same name, the first
-wins. Counts show in the composer only when above zero; keep them cheap (they run every 2s). Folds are still
-accepted but the chat no longer shows them (tool calls show only in the step's tool-call fold).
+wins. Counts show in the composer only when above zero; keep them cheap (they run every 2s). A fold turns
+finished calls of a tool into "+ <title(n)>" with one line per item (`title(n)` includes the number:
+`n => \`${n} notes\``); `opens` is the tab an item opens.
 
 ## background.ts: the PluginBackground
 

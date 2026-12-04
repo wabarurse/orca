@@ -8,7 +8,7 @@ import { enabledOf, hostRegistry, remoteLinks, runPluginCommand, tabAction, tabD
 import { viewsFile } from "../core/host/where";
 import type { Frontend } from "../core/host/client";
 import { parseJson } from "../config";
-import type { EventDisplay, PluginContext, PluginUi, UiHost } from "../core/plugins/types";
+import type { EventDisplay, Fold, PluginContext, PluginUi, UiHost } from "../core/plugins/types";
 import { setToolViews } from "../core/toolview";
 
 export type BoundUi = { name: string; ui: PluginUi; ctx: PluginContext };
@@ -76,17 +76,18 @@ export class ToolViews {
   get(id: string): StoredView | undefined { return this.views.get(id); }
 }
 
-export type LoadedUis = { uis: BoundUi[]; problems: string[]; active: string[]; displays: Map<string, EventDisplay<unknown>>; views: ToolViews; plugins: RegistryPlugin[] };
+export type LoadedUis = { uis: BoundUi[]; folds: Map<string, Fold>; problems: string[]; active: string[]; displays: Map<string, EventDisplay<unknown>>; views: ToolViews; plugins: RegistryPlugin[] };
 
 export async function loadUis(conversation: string): Promise<LoadedUis> {
   const meta = await readConversation(conversation);
   const directory = meta?.directory ?? "";
   const views = new ToolViews(viewsFile(conversation));
   await views.refresh();
+  const folds = new Map<string, Fold>();
   const registry = await hostRegistry(conversation);
   if (!registry.ok) {
     setToolViews(id => views.get(id), new Map());
-    return { uis: [], problems: [`plugins: ${registry.error}`], active: [], displays: new Map(), views, plugins: [] };
+    return { uis: [], folds, problems: [`plugins: ${registry.error}`], active: [], displays: new Map(), views, plugins: [] };
   }
   const enabled = enabledOf(registry.data);
   const uis: BoundUi[] = [];
@@ -97,9 +98,11 @@ export async function loadUis(conversation: string): Promise<LoadedUis> {
     for (const tool of plugin.manifest.contributes.tools) {
       if (tool.view === null) continue;
       if (tool.view.label.length > 0) labels.set(tool.name, tool.view.label);
+      const fold = tool.view.fold;
+      if (fold !== null) folds.set(tool.name, { title: n => countLabel(fold.one, fold.many, n), items: () => [], opens: fold.opens });
     }
   }
   setToolViews(id => views.get(id), labels);
   const problems = [...registry.data.problems.map(p => `plugin ${p.name}: ${p.problem}`), ...enabled.flatMap(p => p.problems.map(problem => `plugin ${p.name}: ${problem}`))];
-  return { uis, problems, active: enabled.map(p => p.name), displays: new Map(), views, plugins: registry.data.plugins };
+  return { uis, folds, problems, active: enabled.map(p => p.name), displays: new Map(), views, plugins: registry.data.plugins };
 }

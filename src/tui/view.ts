@@ -1,14 +1,18 @@
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { blockHeader, renderBlock, renderParts } from "../core/blocks";
-import type { BlockLine, EventDisplay, Tone } from "../core/plugins/types";
-import { RESULT_MARK, TOOL_MARK, toolView, type ToolView } from "../core/toolview";
+import type { BlockLine, EventDisplay, Fold, Tone } from "../core/plugins/types";
+import { RESULT_MARK, storedView, TOOL_MARK, toolView, type ToolView } from "../core/toolview";
 import { clock, phaseText } from "../core/spans";
 import type { AgentEvent, BlockEntry, Entry, OpenSpan, SpanKind, ToolCall, ToolOutcome } from "../core/types";
+import { z } from "zod";
 import { dim, expandTabs, fit, LINK_CLOSE, linkOpen, noColour, pastel, railMark, renderMarkdown, sanitize, type screens, shimmer, swimming, userFill, visibleLength, wordWrap, type TextInput } from "./components";
 
 type Item = screens.ScreenItem;
 type Call = { call: ToolCall; outcome: ToolOutcome | null };
-type Piece = { kind: "text"; text: string } | { kind: "call"; call: Call } | { kind: "user"; text: string } | { kind: "note"; text: string } | { kind: "block"; block: BlockEntry };
+export type Piece = { kind: "text"; text: string } | { kind: "call"; call: Call } | { kind: "user"; text: string } | { kind: "from"; from: string; text: string } | { kind: "note"; text: string } | { kind: "block"; block: BlockEntry };
+
+const InputRecord = z.record(z.string(), z.unknown());
+const inputRecord = (input: unknown): Record<string, unknown> => { const parsed = InputRecord.safeParse(input); return parsed.success ? parsed.data : {}; };
 
 const REFERENCE = /^\[orca reference: /;
 const bold = (s: string): string => `\x1b[1m${s}\x1b[0m`;
@@ -17,11 +21,12 @@ const red = (s: string): string => `\x1b[${pastel.red}m${s}\x1b[0m`;
 const blockText = (content: MessageParam["content"]): string => typeof content === "string" ? content
   : content.map(block => block.type === "text" ? block.text : "").filter(text => text.length > 0).join("\n");
 
-export function pieces(entries: Entry[]): Piece[] {
+export function pieces(entries: Entry[], agents: ReadonlySet<string>): Piece[] {
   const out: Piece[] = [];
   const calls = new Map<string, Call>();
   for (const entry of entries) {
     if (entry.type === "summary") { out.push({ kind: "note", text: "older conversation summarized (rolling memory)" }); continue; }
+    if (entry.type === "replies") { for (const m of entry.messages) if (!agents.has(m.from)) out.push({ kind: "from", from: m.from, text: m.text }); continue; }
     if (entry.type === "block") { out.push({ kind: "block", block: entry }); continue; }
     if (entry.type !== "message") continue;
     const message = entry.message;
@@ -38,7 +43,10 @@ export function pieces(entries: Entry[]): Piece[] {
       const call = calls.get(block.tool_use_id);
       if (call !== undefined) call.outcome = { id: block.tool_use_id, ok: block.is_error !== true, text: typeof block.content === "string" ? block.content : (block.content ?? []).map(b => b.type === "text" ? b.text : "[image]").join("\n") };
     }
-    for (const m of entry.inbox) if (m.from === "user") out.push({ kind: "user", text: m.text + m.images.map(id => ` [image ${id}]`).join("") });
+    for (const m of entry.inbox) {
+      if (m.from === "user") out.push({ kind: "user", text: m.text + m.images.map(id => ` [image ${id}]`).join("") });
+      else if (!agents.has(m.from)) out.push({ kind: "from", from: m.from, text: m.text });
+    }
     if (entry.inbox.length === 0 && typeof message.content === "string" && !REFERENCE.test(message.content) && !message.content.startsWith("Continue the existing request")) {
       const text = blockText(message.content);
       if (text.length > 0) out.push({ kind: "note", text: text.slice(0, 200) });
@@ -59,9 +67,10 @@ export function tally(views: ToolView[]): string {
   return [...counts].sort((a, b) => b[1] - a[1]).map(([name, n]) => `${name} ×${n}`).join(", ");
 }
 
-export type ViewState = { cols: number; open: Set<string> };
+export type ViewState = { cols: number; open: Set<string>; folds: Map<string, Fold> };
 
 export const TOOLS_MARK = "⚒";
+export const FROM_MARK = "✉";
 
 export const USER_ROWS = 10;
 
@@ -122,7 +131,23 @@ export function blocks(list: Piece[]): Block[] {
 function callItems(key: string, run: Call[], state: ViewState, width: number): Item[] {
   const views = run.map(viewOf);
   const failed = views.filter(v => v.failed).length;
-  return [{ kind: "fold", key, gap: true, title: `${TOOLS_MARK} ${run.length} tool call${run.length === 1 ? "" : "s"} · ${tally(views)}`, failed: failed > 0 ? ` · ${failed} failed` : "", open: state.open.has(key), rows: views.flatMap(v => callRows(v, width - 2)) }];
+  const out: Item[] = [{ kind: "fold", key, gap: true, title: `${TOOLS_MARK} ${run.length} tool call${run.length === 1 ? "" : "s"} · ${tally(views)}`, failed: failed > 0 ? ` · ${failed} failed` : "", open: state.open.has(key), rows: views.flatMap(v => callRows(v, width - 2)), opens: null }];
+  const groups = new Map<string, { fold: Fold; rows: string[] }>();
+  for (const c of run) {
+    const fold = state.folds.get(c.call.name);
+    if (fold === undefined || c.outcome === null) continue;
+    const stored = storedView(c.call.id);
+    const found = stored !== undefined && stored.fold.length > 0 ? stored.fold : fold.items(inputRecord(c.call.input), { ok: c.outcome.ok, text: c.outcome.text });
+    if (found.length === 0) continue;
+    const group = groups.get(c.call.name) ?? { fold, rows: [] };
+    group.rows.push(...found);
+    groups.set(c.call.name, group);
+  }
+  for (const [tool, group] of groups) {
+    const groupKey = `${key}-${tool}`;
+    out.push({ kind: "fold", key: groupKey, gap: false, title: `+ ${group.fold.title(group.rows.length)}`, failed: "", open: state.open.has(groupKey), rows: group.rows.map(r => `● ${sanitize(r)}  open`), opens: group.fold.opens });
+  }
+  return out;
 }
 
 export function blockItems(block: Block, state: ViewState, view: BlockView = noBlockView()): Item[] {
@@ -132,6 +157,7 @@ export function blockItems(block: Block, state: ViewState, view: BlockView = noB
   if (piece.kind === "block") return [blockItem(piece.block, `b-${piece.block.id}`, state.cols, view)];
   if (piece.kind === "user") return [userItem(piece.text, key, state)];
   if (piece.kind === "text") return [{ kind: "rows", key, gap: true, rows: renderMarkdown(piece.text, width) }];
+  if (piece.kind === "from") return [{ kind: "fold", key, gap: true, title: `${FROM_MARK} from agent ${piece.from}`, failed: "", open: state.open.has(key), rows: renderMarkdown(piece.text, width - 2), opens: null }];
   return [{ kind: "rows", key, gap: true, rows: [dim(fit(`· ${sanitize(piece.text)}`, width))] }];
 }
 
@@ -148,19 +174,22 @@ function sameBlock(a: Block, b: Block): boolean {
   if (b.kind === "calls") return false;
   const [x, y] = [a.piece, b.piece];
   if (x.kind === "block" || y.kind === "block") return x.kind === "block" && y.kind === "block" && x.block.uuid === y.block.uuid;
-  return x.kind === y.kind && x.text === y.text;
+  if (x.kind !== y.kind || x.text !== y.text) return false;
+  return x.kind !== "from" || y.kind !== "from" || x.from === y.from;
 }
 
 export class ItemCache {
   private cols = 0;
+  private folds: Map<string, Fold> | null = null;
   private readonly kept = new Map<string, { block: Block; items: Item[]; open: boolean[] }>();
 
   reset(): void { this.kept.clear(); }
 
   render(list: Block[], state: ViewState, view: BlockView = noBlockView()): Item[] {
-    if (state.cols !== this.cols) {
+    if (state.cols !== this.cols || state.folds !== this.folds) {
       this.kept.clear();
       this.cols = state.cols;
+      this.folds = state.folds;
     }
     const out: Item[] = [];
     for (const block of list) {

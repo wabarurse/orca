@@ -77,7 +77,7 @@ function sameItem(a: screens.ScreenItem, b: screens.ScreenItem): boolean {
   if (a.kind === "user" && b.kind === "user") return a.fill === b.fill && a.open === b.open && a.more === b.more;
   if (a.kind === "block" && b.kind === "block") return a.title === b.title;
   if (a.kind !== "fold" || b.kind !== "fold") return true;
-  return a.title === b.title && a.failed === b.failed && a.open === b.open;
+  return a.title === b.title && a.failed === b.failed && a.open === b.open && a.opens === b.opens;
 }
 
 export type ChatEvents = { action: (action: screens.ScreenAction) => void; now: () => number };
@@ -328,9 +328,18 @@ export class ChatView {
     if (item.failed.length > 0) head.add(new TextRenderable(this.ctx, { content: styled([chunk(item.failed, COLOURS.red)]), wrapMode: "none" }));
     root.add(head);
     const panel = new CollapsiblePanelRenderable(this.ctx, { store: root.store, flexDirection: "column", paddingLeft: 2 });
-    panel.add(this.rows(item.rows));
+    const opens = item.opens;
+    if (opens === null) panel.add(this.rows(item.rows));
+    else item.rows.forEach((row, index) => { panel.add(this.opener(row, opens, index)); });
     root.add(panel);
     return root;
+  }
+
+  private opener(row: string, tab: screens.OpenTab, index: number): TextRenderable {
+    const text = new TextRenderable(this.ctx, { content: styledRows([row]), wrapMode: "none", selectable: true });
+    text.onMouseDown = (event: MouseEvent) => { this.pressed = { x: event.x, y: event.y }; };
+    text.onMouseUp = (event: MouseEvent) => { this.click(event, () => { this.events.action({ kind: "open", tab, index }); }); };
+    return text;
   }
 
   private click(event: MouseEvent, then: () => void): void {

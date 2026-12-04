@@ -98,7 +98,7 @@ for await (const line of console) {
   }
 
   const said = (text: string): NewEntry => ({ type: "message", inbox: [], message: { role: "assistant", content: text } });
-  const called = (id: string): NewEntry => ({ type: "message", inbox: [], message: { role: "assistant", content: [{ type: "tool_use", id, name: "bash", input: { command: "ls" } }] } });
+  const reported = (from: string, text: string): NewEntry => ({ type: "replies", messages: [{ from, text }] });
 
   function writeHistory(conversation: string, entries: NewEntry[]): void {
     const file = paths.transcript(conversation, "orchestrator");
@@ -1022,7 +1022,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
     test("a long chat opens showing only its last messages; scrolling up loads the earlier ones in chunks under the same keys, and all of them and their folds stay reachable", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-long-"));
       const chat = await createConversation(dir, null);
-      writeHistory(chat.id, Array.from({ length: 200 }, (_, i) => i === 3 ? called("t3") : said(`message ${i}`)));
+      writeHistory(chat.id, Array.from({ length: 200 }, (_, i) => i === 3 ? reported("worker-a", "early report") : said(`message ${i}`)));
       const t = await app(dir);
       const items = (): screens.ScreenItem[] => shownItems(t.screen());
       const tail = items();
@@ -1035,11 +1035,11 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(items().slice(-60).map((item, i) => item === tail[i + 1])).toEqual(tail.slice(1).map(() => true));
 
       await t.act({ kind: "earlier", all: true });
-      expect(itemLines(items()).slice(0, 4)).toEqual(["message 0", "message 1", "message 2", "⚒ 1 tool call · bash ×1"]);
-      expect(items().map(item => item.key)).toEqual(Array.from({ length: 200 }, (_, i) => i === 3 ? "calls-t3" : `p-${i}`));
-      await t.act({ kind: "toggle", key: "calls-t3" });
-      const call = items()[3];
-      expect(call?.kind === "fold" ? [call.open, Bun.stripANSI(call.rows.at(-1) ?? "").trim().endsWith("running")] : null).toEqual([true, true]);
+      expect(itemLines(items()).slice(0, 4)).toEqual(["message 0", "message 1", "message 2", "✉ from agent worker-a"]);
+      expect(items().map(item => item.key)).toEqual(Array.from({ length: 200 }, (_, i) => `p-${i}`));
+      await t.act({ kind: "toggle", key: "p-3" });
+      const report = items()[3];
+      expect(report?.kind === "fold" ? [report.open, report.rows.map(row => Bun.stripANSI(row).trim())] : null).toEqual([true, ["early report"]]);
       await t.act({ kind: "earlier", all: false });
       expect(items().length).toBe(200);
       t.app.stop();
@@ -1048,7 +1048,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
     test("what is rendered is kept: a new entry, a fold toggle and switching away and back re-render only what changed; a new width re-renders it all", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-kept-"));
       const [one, two] = [await createConversation(dir, null), await createConversation(dir, null)];
-      writeHistory(one.id, [called("t0"), ...Array.from({ length: 20 }, (_, i) => said(`one ${i}`))]);
+      writeHistory(one.id, [reported("worker-a", "a report"), ...Array.from({ length: 20 }, (_, i) => said(`one ${i}`))]);
       writeHistory(two.id, [said("two 0")]);
       const t = await app(dir);
       if (t.app.conversationId() !== one.id) await t.press({ name: "l", ctrl: true });
@@ -1066,7 +1066,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(grown.length).toBe(first.length + 1);
       expect(same(grown, first)).toEqual(first.map(() => true));
 
-      await t.act({ kind: "toggle", key: "calls-t0" });
+      await t.act({ kind: "toggle", key: "p-0" });
       const opened = items();
       expect(opened[0]?.kind === "fold" ? opened[0].open : null).toBe(true);
       expect(same(opened, grown)).toEqual(grown.map((_, i) => i > 0));
