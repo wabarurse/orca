@@ -19,7 +19,9 @@ import { ModelRequestError } from "./errors/bounded-request";
 import { modelCapabilities } from "./model/capabilities";
 import { clearCatalogLimits, contextWindow } from "./model/context-window";
 import { codexRequestSettings, fromResponses, openai, openaiApiKey, toResponses, toResponseTools } from "./openai";
+import { contextWarning, ollama, ollamaModels, ollamaToolSupport } from "./ollama";
 import { chatMessages, openrouter, readChatStream } from "./openrouter";
+import { closedPort, fakeOllama, ollamaToolReply } from "../test/ollama";
 import type { CompleteRequest, Turn } from "./provider";
 import { metered, recordRetry, usageScope } from "./usage";
 
@@ -966,11 +968,12 @@ describe("OpenRouter chat completions", () => {
     ["text with no finish reason", [delta({ content: "trailing" })], { stop: "error", tools: [], text: "trailing", completion: "openrouter stream ended without a finish reason" }],
     ["an unreadable chunk", [delta({ content: "ok" }), { choices: "nope" }], { stop: "error", tools: [], text: "ok", completion: "openrouter sent an unreadable stream chunk; no tools were run." }],
     ["an error chunk", [delta({ content: "a" }), { error: { message: "upstream overloaded" }, choices: [{ delta: {}, finish_reason: "error" }] }], { stop: "error", tools: [], text: "a", completion: "openrouter: upstream overloaded" }],
+    ["whole tool calls without an index, as Ollama sends them", [delta({ tool_calls: [{ id: "call_a", function: { name: "bash", arguments: '{"command":"ls"}' } }, { id: "call_b", function: { name: "read", arguments: '{"path":"a.ts"}' } }] }), delta({}, "tool_calls")], { stop: "tool_use", tools: ["call_a:bash", "call_b:read"], text: "", completion: "tool_calls" }],
   ];
 
   test.each(cases)("a streamed reply with %s", async (_name, chunks, expected) => {
     const streamed: string[] = [];
-    const turn = await readChatStream(stream(chunks), text => { streamed.push(text); }, () => {});
+    const turn = await readChatStream("openrouter", stream(chunks), text => { streamed.push(text); }, () => {});
     expect(turn.stop).toBe(expected.stop);
     expect(turn.completion ?? null).toBe(expected.completion);
     expect(turn.content.flatMap(block => block.type === "tool_use" ? [`${block.id}:${block.name}`] : [])).toEqual(expected.tools);
@@ -979,7 +982,7 @@ describe("OpenRouter chat completions", () => {
   });
 
   test("usage, cached input and parsed tool input come from the stream", async () => {
-    const turn = await readChatStream(stream([call(0, "call_a", "read", '{"path":"a.ts"}'), delta({}, "tool_calls"), usage]), () => {}, () => {});
+    const turn = await readChatStream("openrouter", stream([call(0, "call_a", "read", '{"path":"a.ts"}'), delta({}, "tool_calls"), usage]), () => {}, () => {});
     expect(turn.usage).toEqual({ input: 120, output: 7, cachedInput: 100, reasoning: 3 });
     expect(turn.inputTokens).toBe(120);
     expect(turn.content).toEqual([{ type: "tool_use", id: "call_a", name: "read", input: { path: "a.ts" }, caller: { type: "direct" } }]);
@@ -1030,6 +1033,63 @@ describe("OpenRouter chat completions", () => {
     expect(body).toMatchObject({ model: "acme/coder", stream: true, stream_options: { include_usage: true }, max_tokens: 4096,
       tools: [{ type: "function", function: { name: "bash", description: "run" } }] });
     expect(JSON.stringify(body)).not.toContain("sk-or-test-key");
+  });
+});
+
+describe("Ollama models", () => {
+  afterEach(() => { clearCatalogLimits(); });
+  const recovery = { enabled: true as const, account: "ollama:work" };
+
+  test("models come live from the server: tool-capable and unknown ones are listed, tool-less ones hidden, the window is the loaded context", async () => {
+    const server = fakeOllama([
+      { name: "qwen3:8b", capabilities: ["completion", "tools"], numCtx: null, maximum: 40960, loaded: 8192 },
+      { name: "gemma3:4b", capabilities: ["completion", "vision"], numCtx: null, maximum: 131072, loaded: null },
+      { name: "llama3.1:8b", capabilities: null, numCtx: 65536, maximum: 131072, loaded: null },
+    ], []);
+    try {
+      const provider = ollama(server.url, { recovery, retry: null });
+      expect(provider.name).toBe("ollama");
+      expect(await provider.models()).toEqual(["ollama:qwen3:8b", "ollama:llama3.1:8b"]);
+      expect(ollamaToolSupport("ollama:qwen3:8b")).toBe(true);
+      expect(ollamaToolSupport("ollama:llama3.1:8b")).toBeNull();
+      expect(contextWindow({}, "ollama:qwen3:8b")).toEqual({ limit: 8192, estimated: false });
+      expect(contextWindow({}, "ollama:llama3.1:8b")).toEqual({ limit: 65536, estimated: false });
+      await provider.models();
+      expect(server.requests.filter(request => request.path === "/api/tags")).toHaveLength(2);
+      expect(server.requests.filter(request => request.path === "/api/show").map(request => request.body)).toContainEqual({ model: "gemma3:4b" });
+    } finally { await server.stop(); }
+  });
+
+  test("a turn goes to <address>/v1/chat/completions with the bare model name, streams tools and reads tool calls back", async () => {
+    const server = fakeOllama([{ name: "qwen3:8b", capabilities: ["tools"], numCtx: null, maximum: 40960, loaded: null }], ollamaToolReply("bash", '{"command":"pwd"}'));
+    try {
+      const provider = ollama(server.url, { recovery, retry: null });
+      const turn = await provider.complete({ model: "ollama:qwen3:8b", system: "sys", messages: [{ role: "user", content: "where am I" }], maxTokens: 2000, onText() {},
+        tools: [{ name: "bash", description: "run", input_schema: { type: "object", properties: { command: { type: "string" } } } }] });
+      expect(turn.stop).toBe("tool_use");
+      expect(turn.usage?.input).toBe(120);
+      expect(turn.content).toEqual([{ type: "tool_use", id: "call_1", name: "bash", input: { command: "pwd" }, caller: { type: "direct" } }]);
+      const sent = server.requests.find(request => request.path === "/v1/chat/completions");
+      expect(sent?.body).toMatchObject({ model: "qwen3:8b", stream: true, stream_options: { include_usage: true }, max_tokens: 2000,
+        messages: [{ role: "system", content: "sys" }, { role: "user", content: "where am I" }], tools: [{ type: "function", function: { name: "bash", description: "run" } }] });
+    } finally { await server.stop(); }
+  });
+
+  test("a server that is not running fails model listing with how to start Ollama", async () => {
+    const down = await closedPort();
+    const listed = await ollamaModels(down, AbortSignal.timeout(5000));
+    expect(listed.ok).toBe(false);
+    if (!listed.ok) expect(listed.error).toContain("start Ollama");
+    await expect(ollama(down, { recovery, retry: null }).models()).rejects.toThrow(`Ollama is not running at ${down}`);
+  });
+
+  test.each([
+    [{ name: "qwen3:8b", tools: true, context: 4096, maximum: 40960 }, "Ollama runs qwen3:8b with a 4096-token context, which silently cuts orca's prompt; set OLLAMA_CONTEXT_LENGTH=64000 (or the context length slider in Ollama's settings) and restart Ollama."],
+    [{ name: "qwen3:8b", tools: true, context: null, maximum: 40960 }, "Ollama may run qwen3:8b with a small default context (4096 tokens below 24 GB of VRAM), which silently cuts orca's prompt; set OLLAMA_CONTEXT_LENGTH=64000 (or the context length slider in Ollama's settings) and restart Ollama."],
+    [{ name: "qwen3:8b", tools: true, context: 64000, maximum: 131072 }, null],
+    [{ name: "qwen3:8b", tools: null, context: 131072, maximum: 131072 }, null],
+  ])("context warning for %p", (model, expected) => {
+    expect(contextWarning(model)).toBe(expected);
   });
 });
 

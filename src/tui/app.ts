@@ -882,6 +882,10 @@ export class App {
         const typed = await this.ask({ kind: "input", prompt, initial: "", secret: true });
         return typed === null ? fail("API key entry cancelled.") : ok(typed);
       },
+      input: async (prompt, initial) => {
+        const typed = await this.ask({ kind: "input", prompt, initial, secret: false });
+        return typed === null ? fail("cancelled; nothing was saved.") : ok(typed);
+      },
       signal,
     };
   }

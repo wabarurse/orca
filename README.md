@@ -24,6 +24,7 @@ orca login gemini <account name>
 orca login openai <account name>
 orca login anthropic <account name>
 orca login openrouter <account name>
+orca login ollama                     # models installed on this device; needs Ollama running
 ```
 
 For Google subscriptions, install [Google’s Antigravity CLI](https://antigravity.google/docs/install/) (`agy`).

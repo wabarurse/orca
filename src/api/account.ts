@@ -6,7 +6,9 @@ import { codexCredentials, readCodexTokens } from "./auth";
 import { ANTHROPIC_API_BASE_URL } from "./auth/api-keys";
 import { anthropic, CLAUDE_BETAS } from "./anthropic";
 import { openai, openaiApiKey } from "./openai";
+import { ollama } from "./ollama";
 import { openrouter } from "./openrouter";
+import { readOllamaUrl } from "./auth/ollama";
 import type { RecoveryPolicy } from "./errors";
 import type { Provider } from "./provider";
 import { metered, recordRetry } from "./usage";
@@ -18,6 +20,11 @@ export async function provider(name: ProviderName, options: { promptCache?: bool
   const recovery: RecoveryPolicy = { enabled: true, account, onRetry: event => { recordRetry(name, event); } };
   if (name === "anthropic" && process.env.ANTHROPIC_CUSTOM_HEADERS?.split("\n").some((line) => /^\s*authorization\s*:/i.test(line)) === true) {
     return fail(`custom anthropic authorization headers are unsupported. Run /login anthropic ${profile} to use your subscription.`);
+  }
+  if (name === "ollama") {
+    const url = await readOllamaUrl(profile);
+    if (url === null) return fail(`ollama account '${profile}' is not set up; run /login ollama ${profile}.`);
+    return ok(metered({ account, ...ollama(url, { recovery, retry: null }) }));
   }
   const key = await readApiKey(name, profile);
   if (key !== null) {

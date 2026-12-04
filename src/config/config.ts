@@ -14,6 +14,7 @@ export type Config = {
   account: string;
   openaiAccount: string;
   openrouterAccount: string;
+  ollamaAccount: string;
   anthropicPromptCache: boolean;
   smallSummaries: boolean;
   toolConcurrency: number;
@@ -33,6 +34,7 @@ export const defaults: Config = {
   account: "",
   openaiAccount: "",
   openrouterAccount: "",
+  ollamaAccount: "",
   anthropicPromptCache: true,
   smallSummaries: true,
   toolConcurrency: 4,
@@ -62,6 +64,7 @@ export function parseConfig(raw: Record<string, unknown>): Config {
     account: text(raw.account, defaults.account),
     openaiAccount: text(raw.openaiAccount, defaults.openaiAccount),
     openrouterAccount: text(raw.openrouterAccount, defaults.openrouterAccount),
+    ollamaAccount: text(raw.ollamaAccount, defaults.ollamaAccount),
     anthropicPromptCache: flag(raw.anthropicPromptCache, defaults.anthropicPromptCache),
     smallSummaries: flag(raw.smallSummaries, defaults.smallSummaries),
     toolConcurrency: integer(raw.toolConcurrency, 1, 32, defaults.toolConcurrency),

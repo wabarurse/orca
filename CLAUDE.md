@@ -93,10 +93,15 @@ What the core is:
   `.runtime/auth/api-keys/<provider>/`, checked once on save). `orca login openrouter <name>` gets that key through
   OpenRouter's OAuth PKCE flow (`loginOpenRouter`, sharing `loginOAuth`'s callback server; it overwrites the same
   file). All share `/accounts`, `/model` and the
-  per-provider selection in config.toml (`account`, `openaiAccount`, `openrouterAccount`). The model picks the
-  provider (`providerFor`): `claude*` Anthropic, ids with a `/` OpenRouter, the rest OpenAI. Anthropic keys use the
-  native Messages client, OpenAI keys the Responses API on api.openai.com, OpenRouter Chat Completions
-  (`src/api/openrouter.ts`).
+  per-provider selection in config.toml (`account`, `openaiAccount`, `openrouterAccount`, `ollamaAccount`). The model
+  picks the provider (`providerFor`): `ollama:*` Ollama, `claude*` Anthropic, ids with a `/` OpenRouter, the rest
+  OpenAI. Anthropic keys use the native Messages client, OpenAI keys the Responses API on api.openai.com, OpenRouter
+  and Ollama the one Chat Completions client (`chatCompletions` in `src/api/openrouter.ts`, given a base URL).
+  `orca login ollama <name> [--url]` (`src/api/auth/ollama.ts`) stores only the server address (same folder, 0600,
+  http only for loopback hosts), checked once with `/api/tags`; `/model` lists the server's models live
+  (`src/api/ollama.ts`: `/api/tags`, `/api/show` capabilities, tool-less models hidden). Ollama's OpenAI endpoint
+  cannot set `num_ctx`, so login and `/model` warn when `/api/ps` or the model's `num_ctx` shows (or cannot show) a
+  context under 64k and suggest `OLLAMA_CONTEXT_LENGTH`.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% (~50k verbatim tail). Everything compaction replaces is archived in `archive.sqlite`; `memory search`
   finds it. Bubbles share memory nodes, notebook pages, behavior lines and plugin switches.
