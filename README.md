@@ -1,4 +1,5 @@
 <div align="center">
+<h1>orca</h1>
 <pre>
                                        #,                                       
                                        ###                                      
@@ -20,7 +21,6 @@
  ,#''                                            '''#######################'''  
 '                                                          ''''####''''         
 </pre>
-<h1>orca</h1>
 <p><b>An everything agent that manages the work for you</b></p>
 </div>
 
