@@ -57,23 +57,15 @@ cd orca
 
 ### Log in
 
-Sign in with a subscription:
-
 ```sh
-orca login anthropic <account name>
-orca login openai <account name>
-orca login gemini <account name>
+orca login anthropic <account name>          # Claude subscription; add --key for an API key
+orca login openai <account name>             # ChatGPT subscription; add --key for an API key
+orca login gemini <account name>             # Google subscription
+orca login openrouter <account name>         # in the browser; add --key for an API key
+orca login ollama [name] [--url <address>]   # Ollama on this device (default http://localhost:11434)
 ```
 
-Or use an API key (`orca login openrouter <account name>` also signs in through the browser):
-
-```sh
-orca login openrouter <account name> --key
-orca login openai <account name> --key
-orca login anthropic <account name> --key
-```
-
-For Google subscriptions, install [Google’s Antigravity CLI](https://antigravity.google/docs/install/) (`agy`).
+For Google subscriptions, install [Google’s Antigravity CLI](https://antigravity.google/docs/install/) (`agy`). For Ollama, keep it running and give it a context window of at least 64k (`OLLAMA_CONTEXT_LENGTH=64000`).
 
 ### Run
 
