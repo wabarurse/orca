@@ -1,56 +1,72 @@
-# Orca
+<div align="center">
+<h1>orca</h1>
+<pre>
+                                       #,                                       
+                                       ###                                      
+                                       ####                                     
+                                       #####                                    
+                                       ######                                   
+                                      ########,                                 
+                                ,,################,,,,,                         
+                          ,,#################################,,                 
+                     ,,##########################################,,             
+                  ,#########################################, ''#####,          
+               ,#############################################,,   '####,        
+             ,##################################################,,,,####,       
+           ,###########''''           ''''###############################       
+         ,#####''   ,,,,##########,,,,          '''####'''          '####       
+       ,##' ,,,,###########################,,,                        '##       
+      ' ,,###''''                  '''############,,,                           
+    ,,##''                                '''############,,,,        ,,,,,,###''
+ ,#''                                            '''#######################'''  
+'                                                          ''''####''''         
+</pre>
+<p><b>An everything agent that manages the work for you</b></p>
+</div>
 
-## What it is
+Orca is a multi-agent harness focused on managing scope. You talk to an orchestrator that hands the real work to subagents, shares what it learns across your chats, and writes plugins for the specific work you're doing.
 
-Orca is a multi-agent harness focused on managing scope. You talk to an orchestrator that manages subagents for you. It shares context across your chats and makes plugins for the specific work you're doing.
+---
 
-## Ideas
+## ✨ Features
 
-- **Shared memory (bubbles):** chats share a memory tree of decisions, how things work and open questions, plus a notebook and your saved preferences, so a new chat already knows your project and how you like to work.
-- **A light orchestrator:** it delegates the real work and compacts its own history in the background, keeping tasks and preferences intact, so long sessions don't run out of room.
-- **Isolated workers:** each worker runs on its own git branch and worktree and opens a PR; nothing merges on its own.
-- **Plugins on the spot:** orca writes plugins for what you're doing — tools, tabs, background watchers, runners.
+| Feature | Description |
+|---------|-------------|
+| 🫧 **Shared memory (bubbles)** | Chats share decisions, how things work, open questions, a notebook and your preferences |
+| 🧭 **A light orchestrator** | Delegates the work and compacts its own history in the background, so long sessions don't run out of room |
+| 🌿 **Isolated workers** | Each worker gets its own git branch and worktree and opens a PR; nothing merges on its own |
+| 🧩 **Plugins on the spot** | Orca writes plugins for what you're doing: tools, tabs, background watchers, runners |
 
-## Install
+---
+
+## 🚀 Local Setup
+
+### Prerequisites
+- macOS or Linux
+- [Bun](https://bun.sh) 1.4.2+ and git
+
+### Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wabarurse/orca/main/install.sh | sh
+git clone https://github.com/wabarurse/orca.git
+cd orca
+./install.sh
 ```
 
-## Log in
+`install.sh` installs orca into `~/.orca/.runtime/app` (its own clone of main) and puts the `orca` command in `~/.local/bin`, adding that to your PATH. The folder you cloned is only needed for this step. Update later with `orca pull`.
+
+### Log in
 
 ```sh
-orca login gemini <account name>
-orca login openai <account name>
-orca login anthropic <account name>
-orca login openrouter <account name>
-orca login ollama                     # models installed on this device; needs Ollama running
+orca login anthropic <account name>          # Claude subscription; add --key for an API key
+orca login openai <account name>             # ChatGPT subscription; add --key for an API key
+orca login gemini <account name>             # Google subscription
+orca login openrouter <account name>         # in the browser; add --key for an API key
+orca login ollama [name] [--url <address>]   # Ollama on this device (default http://localhost:11434)
 ```
 
-For Google subscriptions, install [Google’s Antigravity CLI](https://antigravity.google/docs/install/) (`agy`).
+For Google subscriptions, install [Google’s Antigravity CLI](https://antigravity.google/docs/install/) (`agy`). For Ollama, keep it running and give it a context window of at least 64k (`OLLAMA_CONTEXT_LENGTH=64000`).
 
-## Then
+### Run
 
 Run `orca` in a project folder and ask it anything, including how to use orca itself. It has a skill with every orca command, so it can help you from there.
-
-```
-                                       #,
-                                       ###
-                                       ####
-                                       #####
-                                       ######
-                                      ########,
-                                ,,################,,,,,
-                          ,,#################################,,
-                     ,,##########################################,,
-                  ,#########################################, ''#####,
-               ,#############################################,,   '####,
-             ,##################################################,,,,####,
-           ,###########''''           ''''###############################
-         ,#####''   ,,,,##########,,,,          '''####'''          '####
-       ,##' ,,,,###########################,,,                        '##
-      ' ,,###''''                  '''############,,,
-    ,,##''                                '''############,,,,        ,,,,,,###''
- ,#''                                            '''#######################'''
-'                                                          ''''####''''
-```
