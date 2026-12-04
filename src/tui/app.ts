@@ -22,7 +22,7 @@ import { hostRegistry, pluginCounts } from "../core/host/remote";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
-import { listRuns, live } from "../core/runner/runs";
+import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message, OpenSpan } from "../core/types";
 import { dim, editor, fit, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
@@ -31,7 +31,7 @@ import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
 import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
 import { loadUis, type BoundUi, type ToolViews } from "./plugins";
-import { blocks, composerRows, CORE_FOLDS, earlierItem, ItemCache, noBlockView, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
+import { blocks, composerRows, earlierItem, ItemCache, noBlockView, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, type WorkTab } from "./work";
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
@@ -128,7 +128,7 @@ export class App {
   private modal: Modal | null = null;
   private page: Page | null = null;
   private uis: BoundUi[] = [];
-  private folds = new Map<string, Fold>(CORE_FOLDS);
+  private folds = new Map<string, Fold>();
   private foldsFrom: PluginUi[] = [];
   private counts = "";
   private account = "";
@@ -361,7 +361,7 @@ export class App {
     const cleared = this.cleared.get(this.conversation.id) ?? null;
     if (chat.stale || head !== chat.head || cleared !== chat.cleared) {
       const all = sinceClear(chat.transcript.all(), cleared);
-      const list = pieces(all);
+      const list = pieces(all, agentNames(this.conversation.id));
       const next = blocks(list);
       if (cleared !== chat.cleared) { chat.start = null; chat.cache.prune(next); }
       const last = list.findLast(piece => piece.kind === "text");

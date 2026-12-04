@@ -3,7 +3,7 @@ import { blockHeader, renderBlock, renderParts } from "../core/blocks";
 import type { BlockLine, EventDisplay, Fold, Tone } from "../core/plugins/types";
 import { RESULT_MARK, storedView, TOOL_MARK, toolView, type ToolView } from "../core/toolview";
 import { clock, phaseText } from "../core/spans";
-import type { AgentEvent, BlockEntry, Entry, OpenSpan, ToolCall, ToolOutcome } from "../core/types";
+import type { AgentEvent, BlockEntry, Entry, OpenSpan, SpanKind, ToolCall, ToolOutcome } from "../core/types";
 import { z } from "zod";
 import { dim, expandTabs, fit, LINK_CLOSE, linkOpen, noColour, pastel, railMark, renderMarkdown, sanitize, type screens, shimmer, swimming, userFill, visibleLength, wordWrap, type TextInput } from "./components";
 
@@ -21,12 +21,12 @@ const red = (s: string): string => `\x1b[${pastel.red}m${s}\x1b[0m`;
 const blockText = (content: MessageParam["content"]): string => typeof content === "string" ? content
   : content.map(block => block.type === "text" ? block.text : "").filter(text => text.length > 0).join("\n");
 
-export function pieces(entries: Entry[]): Piece[] {
+export function pieces(entries: Entry[], agents: ReadonlySet<string>): Piece[] {
   const out: Piece[] = [];
   const calls = new Map<string, Call>();
   for (const entry of entries) {
     if (entry.type === "summary") { out.push({ kind: "note", text: "older conversation summarized (rolling memory)" }); continue; }
-    if (entry.type === "replies") { for (const m of entry.messages) out.push({ kind: "from", from: m.from, text: m.text }); continue; }
+    if (entry.type === "replies") { for (const m of entry.messages) if (!agents.has(m.from)) out.push({ kind: "from", from: m.from, text: m.text }); continue; }
     if (entry.type === "block") { out.push({ kind: "block", block: entry }); continue; }
     if (entry.type !== "message") continue;
     const message = entry.message;
@@ -45,7 +45,7 @@ export function pieces(entries: Entry[]): Piece[] {
     }
     for (const m of entry.inbox) {
       if (m.from === "user") out.push({ kind: "user", text: m.text + m.images.map(id => ` [image ${id}]`).join("") });
-      else out.push({ kind: "from", from: m.from, text: m.text });
+      else if (!agents.has(m.from)) out.push({ kind: "from", from: m.from, text: m.text });
     }
     if (entry.inbox.length === 0 && typeof message.content === "string" && !REFERENCE.test(message.content) && !message.content.startsWith("Continue the existing request")) {
       const text = blockText(message.content);
@@ -71,12 +71,6 @@ export type ViewState = { cols: number; open: Set<string>; folds: Map<string, Fo
 
 export const TOOLS_MARK = "⚒";
 export const FROM_MARK = "✉";
-
-export const CORE_FOLDS: ReadonlyMap<string, Fold> = new Map<string, Fold>([["subagent", {
-  title: n => `${n} agent${n === 1 ? "" : "s"}`,
-  items: (input, outcome) => input.action === "spawn" && outcome.ok ? [outcome.text.split(" ")[0] ?? ""].filter(agent => agent.length > 0) : [],
-  opens: "agents",
-}]]);
 
 export const USER_ROWS = 10;
 
@@ -220,6 +214,8 @@ export function earlierItem(hidden: number, cols: number): Item {
   return { kind: "rows", key: EARLIER_KEY, gap: false, rows: [dim(fit(`↑ ${hidden} earlier item${hidden === 1 ? "" : "s"} · scroll up to load them`, Math.max(10, cols - 2)))] };
 }
 
+const SWIMMING: ReadonlySet<SpanKind> = new Set<SpanKind>(["model", "prep", "wait-worker", "wait-inbox", "wait-process"]);
+
 export function tail(events: AgentEvent[], lastDurableText: string, cols: number, now: number, busy: boolean, waiting: OpenSpan | null): string[] {
   let text = "";
   const running = new Map<string, ToolCall>();
@@ -238,9 +234,9 @@ export function tail(events: AgentEvent[], lastDurableText: string, cols: number
     const elapsed = span === undefined ? "" : ` (${clock(now - Date.parse(span.startedAt))})`;
     return shimmer(fit(`${TOOL_MARK} ${toolView(call.name, call.input, { ok: true, text: "" }, call.id).tool}${elapsed}`, width), now);
   });
-  if (!busy) return waiting !== null && waiting.kind !== "wait-inbox" ? [...shown, dim(fit(phaseText(waiting, now), width))] : shown;
+  if (!busy) return waiting !== null && waiting.kind !== "wait-inbox" ? [...shown, fit(swimming(clock(now - Date.parse(waiting.startedAt)), now), width)] : shown;
   const phase = [...open.values()].filter(span => span.kind !== "tool").at(-1) ?? null;
-  const thinking = phase !== null && (phase.kind === "model" || phase.kind === "prep");
+  const thinking = phase !== null && SWIMMING.has(phase.kind);
   const activity = thinking ? [fit(swimming(clock(now - Date.parse(phase.startedAt)), now), width)]
     : phase !== null ? [dim(shimmer(fit(phaseText(phase, now), width), now))]
     : calls.length === 0 && shown.length === 0 ? [fit(swimming(null, now), width)] : [];

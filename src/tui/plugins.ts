@@ -10,7 +10,6 @@ import type { Frontend } from "../core/host/client";
 import { parseJson } from "../config";
 import type { EventDisplay, Fold, PluginContext, PluginUi, UiHost } from "../core/plugins/types";
 import { setToolViews } from "../core/toolview";
-import { CORE_FOLDS } from "./view";
 
 export type BoundUi = { name: string; ui: PluginUi; ctx: PluginContext };
 
@@ -84,7 +83,7 @@ export async function loadUis(conversation: string): Promise<LoadedUis> {
   const directory = meta?.directory ?? "";
   const views = new ToolViews(viewsFile(conversation));
   await views.refresh();
-  const folds = new Map<string, Fold>(CORE_FOLDS);
+  const folds = new Map<string, Fold>();
   const registry = await hostRegistry(conversation);
   if (!registry.ok) {
     setToolViews(id => views.get(id), new Map());
