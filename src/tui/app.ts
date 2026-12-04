@@ -19,7 +19,7 @@ import { pending } from "../core/inbox";
 import type { PluginProblem } from "../core/plugins/loader";
 import type { RegistryPlugin } from "../core/host/plugin";
 import { hostRegistry, pluginCounts } from "../core/host/remote";
-import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
+import type { Attach, Emit, PickOptions, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
 import { listRuns, live } from "../core/runner/runs";
@@ -31,7 +31,7 @@ import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
 import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
 import { loadUis, type BoundUi, type ToolViews } from "./plugins";
-import { blocks, composerRows, CORE_FOLDS, earlierItem, ItemCache, noBlockView, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
+import { blocks, composerRows, earlierItem, ItemCache, noBlockView, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, type WorkTab } from "./work";
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
@@ -60,8 +60,6 @@ type Opened = {
   recalled: boolean;
   status: DaemonStatus | null;
   plugins: { uis: BoundUi[]; active: string[] } | null;
-  folds: Map<string, Fold>;
-  foldsFrom: PluginUi[];
   views: ToolViews | null;
   blockView: BlockView;
   pluginSet: string | null;
@@ -128,8 +126,6 @@ export class App {
   private modal: Modal | null = null;
   private page: Page | null = null;
   private uis: BoundUi[] = [];
-  private folds = new Map<string, Fold>(CORE_FOLDS);
-  private foldsFrom: PluginUi[] = [];
   private counts = "";
   private account = "";
   private bubbleName: string | null = null;
@@ -229,7 +225,7 @@ export class App {
 
   private chatFor(id: string): Opened {
     const chat = this.chats.get(id) ?? { transcript: openTranscript(paths.transcript(id, "orchestrator")), cache: new ItemCache(), stale: true, head: null, cleared: null, blocks: [], start: null, items: [],
-      lastText: "", recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, views: null, blockView: noBlockView(), pluginSet: null, pluginsKey: "" };
+      lastText: "", recalled: false, status: null, plugins: null, views: null, blockView: noBlockView(), pluginSet: null, pluginsKey: "" };
     this.chats.delete(id);
     this.chats.set(id, chat);
     for (const oldest of this.chats.keys()) {
@@ -292,8 +288,6 @@ export class App {
     this.current = { conversation, chat };
     this.uis = chat.plugins?.uis ?? [];
     this.activePlugins = chat.plugins?.active ?? [];
-    this.folds = chat.folds;
-    this.foldsFrom = chat.foldsFrom;
     this.status = chat.status;
     this.busy = known?.busy ?? false;
     this.waiting = null;
@@ -336,8 +330,7 @@ export class App {
     const shown = this.shownTab();
     const key = JSON.stringify([loaded.active, loaded.plugins.map(p => [p.name, p.hash])]);
     if (key !== chat.pluginsKey || chat.views === null) {
-      chat.folds = loaded.folds;
-      chat.foldsFrom = loaded.uis.map(bound => bound.ui);
+      chat.cache.reset();
       chat.views = loaded.views;
       chat.blockView = { displays: loaded.displays, cache: new Map() };
       chat.pluginsKey = key;
@@ -346,8 +339,6 @@ export class App {
     chat.stale = true;
     this.uis = loaded.uis;
     this.activePlugins = loaded.active;
-    this.folds = chat.folds;
-    this.foldsFrom = chat.foldsFrom;
     this.showTab(this.page, shown);
     if (this.page !== null || loaded.uis.some(bound => bound.ui.counts.length > 0)) this.lastSlow = Number.NEGATIVE_INFINITY;
   }
@@ -374,7 +365,7 @@ export class App {
     }
     const start = chat.start === null || chat.start > chat.blocks.length ? Math.max(0, chat.blocks.length - this.tailBlocks()) : chat.start;
     chat.start = start;
-    const shown = chat.cache.render(chat.blocks.slice(start), { cols, open: this.open, folds: chat.folds }, chat.blockView);
+    const shown = chat.cache.render(chat.blocks.slice(start), { cols, open: this.open }, chat.blockView);
     chat.items = start > 0 ? [earlierItem(start, cols), ...shown] : shown;
   }
 
@@ -1005,9 +996,6 @@ export class App {
       this.draw();
     } else if (action.kind === "earlier") {
       this.earlier(action.all);
-    } else if (action.kind === "open") {
-      const tab = this.tabs().findIndex(t => t.id === action.tab);
-      if (tab !== -1) this.openPage(tab).catch((error: unknown) => { this.failed(error); });
     } else if (action.kind === "input") {
       this.inputMouse(action.phase, action.row, action.col);
     } else if (action.kind === "wheel") {

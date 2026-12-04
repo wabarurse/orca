@@ -13,7 +13,7 @@ import { autoChannel, isChannelSetting, notification, notifyChannel, passthrough
 import { swimming, WAVE_MS } from "./components/shimmer";
 import { wordWrap } from "./components/text";
 import { Display } from "./otui/display";
-import { CORE_FOLDS, items, type Piece, pieces, tail, USER_ROWS, userItem } from "./view";
+import { items, pieces, tail, USER_ROWS, userItem } from "./view";
 
 describe("the conversation view", () => {
   const NOW = Date.parse("2026-01-01T00:10:00.000Z");
@@ -35,33 +35,33 @@ describe("the conversation view", () => {
     expect(plain(tail(ended, "", 80, NOW, true, null))).toContain(" swimming");
   });
 
-  test("between turns the orchestrator shows what it waits for, but not an idle wait for input", () => {
-    expect(plain(tail([], "", 80, NOW, false, open("w", "wait-worker", "worker-fix-x", 72)))).toBe("waiting for worker-fix-x (1m12s)");
+  test("while the orchestrator waits for an agent it shows it is swimming, in a turn or between turns, but not an idle wait for input", () => {
+    const busy = plain(tail([{ kind: "span_start", span: open("w", "wait-worker", "worker-fix-x", 72) }], "", 80, NOW, true, null));
+    expect(busy).toMatch(/ swimming \(1m12s\)$/);
+    const between = plain(tail([], "", 80, NOW, false, open("w", "wait-worker", "worker-fix-x", 72)));
+    expect(between).toMatch(/ swimming \(1m12s\)$/);
+    expect([busy, between].join("\n")).not.toContain("worker-fix-x");
     expect(tail([], "", 80, NOW, false, open("i", "wait-inbox", "input", 72))).toEqual([]);
   });
 
-  test("tool calls, agent messages and spawned agents fold the way the sketch shows", () => {
-    const call = (id: string, name: string, input: Record<string, unknown>, text: string): Piece => ({ kind: "call", call: { call: { id, name, input }, outcome: { id, ok: true, text } } });
-    const list: Piece[] = [
-      call("a", "bash", { command: "ls" }, "x"), call("b", "read", { path: "a.ts" }, "y"),
-      { kind: "text", text: "between" },
-      call("c", "subagent", { action: "spawn", branch: "fix-a" }, "worker-fix-a started (bundle worker, log l)"),
-      call("d", "subagent", { action: "spawn", branch: "fix-b" }, "worker-fix-b got the brief as a message (bundle worker, log l)"),
-      { kind: "from", from: "worker-fix-a", text: "done" },
+  test("one step's calls fold together, whatever the tools; agent reports and agent messages are not shown", () => {
+    const entry = (n: number, message: MessageParam, inbox: Message[]): Entry => ({ type: "message", uuid: `m${n}`, parent: null, ts: "", inbox, message });
+    const from = (who: string, text: string): Message => ({ id: `i-${who}`, from: who, text, ts: "", images: [], delivery: "steer" });
+    const entries: Entry[] = [
+      entry(1, { role: "assistant", content: [
+        { type: "tool_use", id: "a", name: "bash", input: { command: "ls" } },
+        { type: "tool_use", id: "b", name: "subagent", input: { action: "spawn", branch: "fix-a" } },
+      ] }, []),
+      entry(2, { role: "user", content: [
+        { type: "tool_result", tool_use_id: "a", content: "x" },
+        { type: "tool_result", tool_use_id: "b", content: "worker-fix-a started (bundle worker, log l)" },
+      ] }, []),
+      { type: "replies", uuid: "r1", parent: null, ts: "", messages: [{ from: "worker-fix-a", text: "done" }] },
+      entry(3, { role: "user", content: "[worker-fix-a] done\n[questions] answered\n[user] thanks" }, [from("worker-fix-a", "done"), from("questions", "answered"), { ...from("user", "thanks"), id: "i-u" }]),
+      entry(4, { role: "assistant", content: [{ type: "tool_use", id: "c", name: "memory", input: { action: "write" } }] }, []),
     ];
-    const out = items(list, { cols: 80, open: new Set<string>(), folds: new Map(CORE_FOLDS) });
-    const titles = out.flatMap(item => item.kind === "fold" ? [Bun.stripANSI(item.title)] : []);
-    expect(titles).toEqual(["⚒ 2 tool calls · bash ×1, read ×1", "⚒ 2 tool calls · subagent ×2", "+ 2 agents", "✉ from agent worker-fix-a"]);
-    const agents = out.find(item => item.kind === "fold" && item.title === "+ 2 agents");
-    expect(agents?.kind === "fold" ? [agents.opens, agents.rows.map(r => Bun.stripANSI(r))] : null).toEqual(["agents", ["● worker-fix-a  open", "● worker-fix-b  open"]]);
-  });
-
-  test("one step's calls collapse together, whatever the tools, and a single call folds too", () => {
-    const call = (id: string, name: string, input: Record<string, unknown>, text: string): Piece => ({ kind: "call", call: { call: { id, name, input }, outcome: { id, ok: true, text } } });
-    const titles = (list: Piece[]): string[] => items(list, { cols: 80, open: new Set<string>(), folds: new Map(CORE_FOLDS) }).flatMap(item => item.kind === "fold" ? [Bun.stripANSI(item.title)] : []);
-    expect(titles([call("a", "bash", { command: "ls" }, "x"), call("b", "subagent", { action: "spawn", branch: "fix" }, "worker-fix started (bundle worker, log l)")]))
-      .toEqual(["⚒ 2 tool calls · bash ×1, subagent ×1", "+ 1 agent"]);
-    expect(titles([call("a", "memory", { action: "write" }, "wrote")])).toEqual(["⚒ 1 tool call · memory ×1"]);
+    const lines = items(pieces(entries), { cols: 80, open: new Set<string>() }).map(item => Bun.stripANSI(item.kind === "fold" ? item.title : item.rows.join(" ")).trim());
+    expect(lines).toEqual(["⚒ 2 tool calls · bash ×1, subagent ×1", "thanks", "⚒ 1 tool call · memory ×1"]);
   });
 
   test("a long user message shows its first lines and how many more, all of them once opened", () => {
@@ -271,7 +271,7 @@ describe("a plugin block in the chat", () => {
     const actions: screens.ScreenAction[] = [];
     const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
     const view = { displays: new Map([["example/pinned", card]]), cache: new Map<string, string[]>() };
-    const list = items(pieces(entries), { cols: 50, open: new Set(), folds: new Map(CORE_FOLDS) }, view);
+    const list = items(pieces(entries), { cols: 50, open: new Set() }, view);
     expect(list.map(i => i.kind)).toEqual(["user", "rows", "block", "rows"]);
     display.show({ kind: "chat", header: null, items: list, tail: [], welcome: [], footer: ["› "], cursor: null });
     await setup.renderOnce();
@@ -300,7 +300,7 @@ describe("a plugin block in the chat", () => {
     let renders = 0;
     const counted: EventDisplay<unknown> = { ...card, render: (data, width) => { renders++; return card.render(data, width); } };
     const view = { displays: new Map([["example/pinned", counted]]), cache: new Map<string, string[]>() };
-    const state = { cols: 50, open: new Set<string>(), folds: new Map(CORE_FOLDS) };
+    const state = { cols: 50, open: new Set<string>() };
     items(pieces(entries), state, view);
     items(pieces(entries), state, view);
     expect(renders).toBe(1);
