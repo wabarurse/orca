@@ -6,6 +6,7 @@ const line = (usage: string, about: string): string => `${usage.padEnd(37)} ${ab
 const CHAT_COMMANDS = COMMANDS.filter(c => c.run !== null).map(c => line(commandUsage(c), c.description)).join("\n  ");
 
 export const BUBBLE_MERGE_USAGE = "orca bubble merge <from> <into> [--dry-run] [--force]";
+export const BUBBLE_RENAME_USAGE = "orca bubble rename <name|id> <new name>";
 
 export const USAGE = `orca [start] [folder]            open the TUI for a folder's conversation
   orca -p "task" [--json] [--model m] [--cwd folder] [--conversation id] [--bundle name] [--yes]
@@ -16,6 +17,7 @@ export const USAGE = `orca [start] [folder]            open the TUI for a folder
   orca bubbles                         bubbles and each one's home folder
   orca bubble <name|id> --dir <folder>  set a bubble's home folder (chats there see it first)
   ${BUBBLE_MERGE_USAGE}  merge memory, notebook, behavior, chats, plugins; keep <from> as a backup
+  ${BUBBLE_RENAME_USAGE}  rename a bubble (no other bubble may have the name)
   orca bubble remove <name|id>         remove a bubble no chat uses (e.g. a merge backup)
   orca daemon stop [--conversation id]  shut down the chat's orchestrator daemon (to load changed plugins use orca reload instead)
   ${CHAT_COMMANDS}
@@ -48,7 +50,7 @@ const GUIDANCE = `How to use it as an agent:
   plugin config without --set/--unset, mcp, mcp test, clean --preview, and model, effort, fast, accounts, mux or
   notifications without an argument (they list the choices, the current one marked *).
 - Change state; only when the user asks: model/effort/fast/accounts/mux/notifications with an argument, compact, stop,
-  clear-chat, msg, rename, bubble, bubble merge, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
+  clear-chat, msg, rename, bubble, bubble rename, bubble merge, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
   --set/--unset, mcp login/logout. A running TUI shows a changed model, effort or account within a few seconds.
 - Never without an explicit request, and never on your own conversation: delete, bubble remove, daemon stop, kill, clean (without --preview),
   pull, login, logout (orca reload is the exception above: use it, not daemon stop, to load plugins). They end agents, remove data, replace the binary or change sign-in.
