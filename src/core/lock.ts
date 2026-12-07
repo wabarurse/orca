@@ -20,9 +20,9 @@ export function pidAlive(pid: number): boolean {
 }
 
 const START_TTL_MS = 30_000, starts = new Map<number, { at: number; started: number | null }>();
-function processStart(pid: number, now = Date.now()): number | null {
-  const known = starts.get(pid);
-  if (known !== undefined && now - known.at < START_TTL_MS) return known.started;
+export function processStart(pid: number, maxAgeMs = START_TTL_MS): number | null {
+  const now = Date.now(), known = starts.get(pid);
+  if (known !== undefined && now - known.at < maxAgeMs) return known.started;
   let started: number | null = null;
   try {
     const out = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], { env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, stdout: "pipe", stderr: "ignore" });

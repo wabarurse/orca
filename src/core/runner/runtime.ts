@@ -12,7 +12,7 @@ import { agentEnv } from "../tools/bash";
 import { ensureDataDirs } from "../bubbles";
 import { trustState } from "../trust";
 import { plainRunner } from "./plain";
-import { beginRun, held, listRuns, live, newRun, readRun, updateOwnRun, type RunRecord } from "./runs";
+import { beginRun, held, listRuns, live, liveNow, newRun, pidPatch, readRun, updateOwnRun, type RunRecord } from "./runs";
 import { slug, workspaceFor } from "./worktree";
 import { z } from "zod";
 
@@ -64,13 +64,13 @@ export async function launch(record: RunRecord, cwd: string, extra: string[], co
   const argv = [...selfCommand(), command, "--conversation", record.conversation, "--agent", record.agent, "--run", record.run, ...extra];
   await mkdir(paths.logs(record.conversation), { recursive: true, mode: 0o700 });
   const { handle, pid } = await runner.start({ conversation: record.conversation, agent: record.agent, argv, cwd, env: agentEnv(record.conversation, record.agent, data.ok ? data.data : paths.data(record.conversation)), log: record.log });
-  return ok((await updateOwnRun(record, current => ({ handle, pid: current.pid ?? pid }))) ?? record);
+  return ok((await updateOwnRun(record, current => current.pid !== null ? { handle } : { handle, ...pidPatch(pid) })) ?? record);
 }
 
 export async function stopAgent(conversation: string, agent: string): Promise<string> {
   const run = await readRun(conversation, agent);
   if (run === null) return `no agent ${agent}`;
-  if (!live(run)) return `${agent} is not running (${run.state})`;
+  if (!liveNow(run)) return `${agent} is not running (${run.state})`;
   const runner = (await runners(conversation)).find(r => r.name === run.runner) ?? plainRunner;
   await runner.stop(conversation, agent);
   await updateOwnRun(run, { state: "stopped", endedAt: new Date().toISOString() });

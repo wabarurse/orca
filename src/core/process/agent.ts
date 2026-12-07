@@ -3,7 +3,7 @@ import { put } from "../inbox";
 import { callText, resultText } from "../toolview";
 import { fileConfirm, runtimeFor } from "../runner/runtime";
 import { describeOwner, tryStorageLock } from "../lock";
-import { holder, holderPath, readRun, updateOwnRun } from "../runner/runs";
+import { holder, holderPath, pidPatch, readRun, updateOwnRun } from "../runner/runs";
 import { openSession } from "../session";
 import { flushSpans, spanRecorder } from "../spans";
 import type { AgentEvent, Role } from "../types";
@@ -46,7 +46,7 @@ export async function agentProcess(args: AgentArgs, out: (text: string) => void 
   if (record === null || record.run !== args.run) { out(`no run record ${args.run} for ${args.agent}\n`); return 70; }
   const release = await hold(args.conversation, args.agent);
   if (release === null) { out(`${args.agent} already runs in another process (${describeOwner(await holder(args.conversation, args.agent))}); this start is refused\n`); return 70; }
-  if (await updateOwnRun(args, { state: "running", pid: process.pid }) === null) { await release(); out(`run ${args.run} of ${args.agent} was replaced before it started\n`); return 70; }
+  if (await updateOwnRun(args, { state: "running", ...pidPatch(process.pid) }) === null) { await release(); out(`run ${args.run} of ${args.agent} was replaced before it started\n`); return 70; }
   const launched = Date.parse(record.startedAt);
   spanRecorder(args.conversation, args.agent, emit).begin("spawn", args.agent, Number.isFinite(launched) ? launched : null, null).end({ runner: record.runner, bundle: record.bundle });
   who = { agent: args.agent, role: record.role, branch: record.branch };

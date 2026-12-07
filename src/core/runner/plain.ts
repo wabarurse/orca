@@ -1,13 +1,12 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { fail } from "../../config";
-import { pidAlive } from "../lock";
 import type { Launch, Runner } from "../plugins/types";
 import { launchCommand } from "./launch";
-import { listRuns } from "./runs";
+import { listRuns, live, liveNow } from "./runs";
 
-function terminateGroup(pid: number): void {
-  try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch { return; } }
+function signal(target: number): boolean {
+  try { process.kill(target, "SIGTERM"); return true; } catch { return false; }
 }
 
 export const plainRunner: Runner = {
@@ -25,14 +24,14 @@ export const plainRunner: Runner = {
     }
   },
   async alive(conversation: string) {
-    return (await listRuns(conversation)).filter(run => run.runner === "plain" && run.pid !== null && pidAlive(run.pid)).map(run => run.agent);
+    return (await listRuns(conversation)).filter(run => run.runner === "plain" && live(run)).map(run => run.agent);
   },
   async stop(conversation: string, agent: string) {
     const run = (await listRuns(conversation)).find(r => r.agent === agent);
-    if (run === undefined) return;
+    if (run === undefined || !liveNow(run)) return;
     const leader = Number.parseInt(run.handle, 10);
-    if (Number.isInteger(leader) && leader > 0) terminateGroup(leader);
-    if (run.pid !== null && run.pid !== leader) terminateGroup(run.pid);
+    if (Number.isInteger(leader) && leader > 0) signal(-leader);
+    if (run.pid !== null && !signal(-run.pid)) signal(run.pid);
   },
   async attach() {
     return fail("the plain runner runs things without a window; pick tmux or rex with /mux to attach to new agents and commands");
