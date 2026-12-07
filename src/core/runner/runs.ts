@@ -3,20 +3,21 @@ import { mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { parseJson, paths } from "../../config";
 import { writeAtomic } from "../conversations";
-import { lockOwner, ownerAlive, pidAlive, withStorageLock, type LockOwner } from "../lock";
+import { lockOwner, ownerAlive, pidAlive, processStart, withStorageLock, type LockOwner } from "../lock";
 import type { AgentInfo } from "../tools/registry";
 import { z } from "zod";
 import { RoleRecord } from "../roles";
 import type { Role } from "../types";
 
 export type RunState = AgentInfo["state"];
-export type RunRecord = AgentInfo & { run: string; conversation: string; handle: string; reported: boolean; error: string | null };
+export type RunRecord = AgentInfo & { run: string; conversation: string; handle: string; reported: boolean; error: string | null; pidSince: string | null };
 
 const RunFile = z.object({
   agent: z.string(), role: RoleRecord, bundle: z.string(), branch: z.string(),
   state: z.enum(["starting", "running", "reported", "exited", "failed", "stopped"]), pid: z.number().nullable(), runner: z.string(),
   startedAt: z.string(), endedAt: z.string().nullable(), log: z.string(), lastTool: z.string().nullable(),
   run: z.string(), conversation: z.string(), handle: z.string(), reported: z.boolean(), error: z.string().nullable(),
+  pidSince: z.string().nullable().default(null),
 });
 
 const file = (conversation: string, agent: string): string => join(paths.runs(conversation), `${agent}.json`);
@@ -88,7 +89,17 @@ export function agentNames(conversation: string): ReadonlySet<string> {
 
 const active = (record: RunRecord): boolean => record.state === "starting" || record.state === "running" || record.state === "reported";
 
-export const live = (record: RunRecord): boolean => active(record) && record.pid !== null && pidAlive(record.pid);
+export const pidPatch = (pid: number | null): Pick<RunRecord, "pid" | "pidSince"> => ({ pid, pidSince: pid !== null ? new Date().toISOString() : null });
+
+const sameProcess = (pid: number, since: string | null, started: (pid: number) => number | null): boolean =>
+  since === null ? pidAlive(pid) : ownerAlive({ pid, since }, started);
+
+export const liveWith = (record: RunRecord, started: (pid: number) => number | null): boolean =>
+  active(record) && record.endedAt === null && record.pid !== null && sameProcess(record.pid, record.pidSince, started);
+
+export const live = (record: RunRecord): boolean => liveWith(record, processStart);
+
+export const liveNow = (record: RunRecord): boolean => liveWith(record, pid => processStart(pid, 0));
 
 export const holderPath = (conversation: string, agent: string): string => join(paths.runs(conversation), `${agent}.holder`);
 
@@ -103,5 +114,5 @@ export async function held(record: RunRecord): Promise<boolean> {
 
 export function newRun(input: { conversation: string; agent: string; role: Role; bundle: string; branch: string; runner: string }): RunRecord {
   return { ...input, run: crypto.randomUUID(), state: "starting", pid: null, handle: "", startedAt: new Date().toISOString(), endedAt: null,
-    log: join(paths.logs(input.conversation), `${input.agent}.log`), lastTool: null, reported: false, error: null };
+    log: join(paths.logs(input.conversation), `${input.agent}.log`), lastTool: null, reported: false, error: null, pidSince: null };
 }

@@ -17,8 +17,9 @@ import type { ToolContext } from "../tools/registry";
 import { subagent } from "../tools/subagent";
 import { openTranscript } from "../transcript";
 import { launchCommand } from "./launch";
-import { newRun, readRun, writeRun } from "./runs";
-import { runtimeFor } from "./runtime";
+import { plainRunner } from "./plain";
+import { live, liveWith, newRun, readRun, writeRun, type RunRecord } from "./runs";
+import { runtimeFor, stopAgent } from "./runtime";
 
 const main = resolve(import.meta.dir, "../../cli/main.ts");
 const tool = (id: string, name: string, input: unknown) => ({ type: "tool_use", id, name, input });
@@ -258,4 +259,51 @@ export default defineBackground({ watchers: [], memory: null, stop: null, remove
     expect(readFileSync(starts, "utf8")).toBe("orchestrator\n");
     expect(await daemonPid(c.id)).not.toBeNull();
   }, 60_000);
+});
+
+describe("a run is live only while its own process runs", () => {
+  const home = tempHome("live-identity");
+  const now = Date.parse("2026-12-04T22:00:00.000Z");
+  const at = (offsetMs: number): string => new Date(now + offsetMs).toISOString();
+  const record = (patch: Partial<RunRecord>): RunRecord => ({ ...newRun({ conversation: "c", agent: "worker-x", role: "worker", bundle: "worker", branch: "x", runner: "plain" }), pid: process.pid, ...patch });
+
+  const cases: { name: string; patch: Partial<RunRecord>; started: number | null; live: boolean }[] = [
+    { name: "a reported worker still waiting for messages", patch: { state: "reported", pidSince: at(0) }, started: now - 1000, live: true },
+    { name: "a reported worker that ended", patch: { state: "reported", pidSince: at(0), endedAt: at(60_000) }, started: now - 1000, live: false },
+    { name: "a running record that has an end", patch: { state: "running", pidSince: at(0), endedAt: at(60_000) }, started: now - 1000, live: false },
+    { name: "a pid reused by a process started after the agent wrote it", patch: { state: "reported", pidSince: at(0) }, started: now + 3_600_000, live: false },
+    { name: "a start time ps cannot tell", patch: { state: "running", pidSince: at(0) }, started: null, live: true },
+    { name: "an old record without a start, not ended", patch: { state: "running", pidSince: null }, started: now + 3_600_000, live: true },
+    { name: "an old record without a start, ended", patch: { state: "reported", pidSince: null, endedAt: at(0) }, started: now - 1000, live: false },
+    { name: "a stopped run", patch: { state: "stopped", pidSince: at(0) }, started: now - 1000, live: false },
+  ];
+  for (const c of cases) test(`${c.name}: live is ${String(c.live)}`, () => {
+    expect(liveWith(record(c.patch), () => c.started)).toBe(c.live);
+  });
+
+  test("a record written before pidSince existed reads with pidSince null", async () => {
+    const c = await createConversation(home.path(), "old-record");
+    const { pidSince, ...old } = record({ conversation: c.id, state: "running" });
+    expect(pidSince).toBeNull();
+    mkdirSync(paths.runs(c.id), { recursive: true });
+    writeFileSync(join(paths.runs(c.id), "worker-x.json"), JSON.stringify(old));
+    expect(await readRun(c.id, "worker-x")).toEqual({ ...old, pidSince: null });
+  });
+
+  test("stopping a finished agent whose pid now belongs to another process signals nothing", async () => {
+    const c = await createConversation(home.path(), "reused-pid");
+    const other = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+    try {
+      const pid = other.pid;
+      const stale = record({ conversation: c.id, state: "reported", pid, handle: String(pid), pidSince: new Date(Date.now() - 3_600_000).toISOString() });
+      await writeRun(stale);
+      expect(live(stale)).toBe(false);
+      expect(await stopAgent(c.id, "worker-x")).toBe("worker-x is not running (reported)");
+      await plainRunner.stop(c.id, "worker-x");
+      await Bun.sleep(200);
+      expect(other.exitCode).toBeNull();
+      expect(pidAlive(pid)).toBe(true);
+      expect((await readRun(c.id, "worker-x"))?.state).toBe("reported");
+    } finally { other.kill(); }
+  });
 });
