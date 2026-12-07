@@ -1,4 +1,4 @@
-import { readBubble, renameBubble } from "./bubbles";
+import { findBubble, listBubbles, readBubble, renameBubble, type Bubble } from "./bubbles";
 import { conversationRemains, deleteConversation, markDeleting, readConversation, saveConversation, type Conversation } from "./conversations";
 import { stopDaemon } from "./daemon/client";
 import { z } from "zod";
@@ -37,6 +37,18 @@ export async function renameConversation(conversation: string, requested: string
   if (bubble === null || (bubble.name !== meta.name && bubble.name !== meta.id)) return ok({ conversation: renamed, bubble: null });
   const moved = await renameBubble(bubble.id, name);
   return ok({ conversation: renamed, bubble: moved.ok ? moved.data.name : null });
+}
+
+export async function renameNamedBubble(which: string, requested: string): Promise<Result<{ from: string; bubble: Bubble }>> {
+  const name = requested.replace(/\s+/g, " ").trim();
+  const problem = nameProblem(name);
+  if (problem !== null) return fail(problem);
+  const found = await findBubble(which);
+  if (!found.ok) return found;
+  const taken = (await listBubbles()).find(b => b.id !== found.data.id && b.name === name);
+  if (taken !== undefined) return fail(`another bubble is already named ${name} (${taken.id})`);
+  const renamed = await renameBubble(found.data.id, name);
+  return renamed.ok ? ok({ from: found.data.name, bubble: renamed.data }) : renamed;
 }
 
 async function unfinished(conversation: string, error: string): Promise<Result<null>> {

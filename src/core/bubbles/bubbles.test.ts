@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createBubble, joinBubble, readBubble } from ".";
 import { paths } from "../../config";
 import { tempHome } from "../../test/home";
+import { renameNamedBubble } from "../lifecycle";
 import { bubbleChoices, bubbleEntries } from "../../tui/bubbles";
 import { createConversation, readConversation } from "../conversations";
 import { behavior, BEHAVIOR, setBehavior } from "./behavior";
@@ -27,6 +28,33 @@ describe("bubble records and folders", () => {
     expect((await bubblesFor(repo)).map(b => b.name)).toEqual(["raven"]);
     expect((await bubblesFor(join(repo, "apps", "web"))).map(b => b.name)).toEqual(["raven"]);
     expect(await bubblesFor(`${repo}-fork`)).toEqual([]);
+  });
+});
+
+describe("renaming a bubble", () => {
+  const home = tempHome("bubble-rename");
+
+  test("a bubble is renamed by name or id with the chat-name rules, and never to another bubble's name", async () => {
+    const chat = await createConversation(home.path(), "a");
+    const one = await createBubble(chat.id, "alpha");
+    const other = await createBubble((await createConversation(home.path(), "b")).id, "beta");
+    if (!one.ok || !other.ok) throw new Error("bubbles not created");
+    const cases: { which: string; name: string; result: string | null }[] = [
+      { which: "alpha", name: "  gamma   one ", result: "gamma one" },
+      { which: one.data.id, name: "delta", result: "delta" },
+      { which: "delta", name: "beta", result: null },
+      { which: "delta", name: "", result: null },
+      { which: "delta", name: "x".repeat(61), result: null },
+      { which: "delta", name: "a\u0007b", result: null },
+      { which: "missing", name: "epsilon", result: null },
+      { which: "delta", name: "delta", result: "delta" },
+    ];
+    for (const c of cases) {
+      const renamed = await renameNamedBubble(c.which, c.name);
+      expect(renamed.ok ? renamed.data.bubble.name : null).toBe(c.result);
+    }
+    expect((await readBubble(one.data.id))?.name).toBe("delta");
+    expect((await readBubble(other.data.id))?.name).toBe("beta");
   });
 });
 

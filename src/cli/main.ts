@@ -2,7 +2,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { BUILD_ID, errorMessage, fail, ok, paths, type Result } from "../config";
 import { conversationFor, listConversations, readConversation } from "../core/conversations";
-import { removeConversation } from "../core/lifecycle";
+import { removeConversation, renameNamedBubble } from "../core/lifecycle";
 import { runDaemon } from "../core/daemon/daemon";
 import { runHost } from "../core/host/server";
 import { runCliPluginCommand } from "./plugin-commands";
@@ -12,7 +12,7 @@ import { agentProcess } from "../core/process/agent";
 import { command as coreCommand } from "../core/commands";
 import { runCommand } from "./commands";
 import { runMcp } from "./mcp";
-import { agentGuide, BUBBLE_MERGE_USAGE, USAGE } from "./guide";
+import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, USAGE } from "./guide";
 import { runPlugin } from "./plugin";
 import { runSpans } from "./spans";
 import { listBubbles, mergeBubbles, removeUnusedBubble, renderMerge, setBubbleDirectory } from "../core/bubbles";
@@ -110,9 +110,17 @@ export async function main(argv: string[]): Promise<number> {
     out(`removed ${removed.data.name} (${removed.data.id})\n`);
     return 0;
   }
+  if (command === "bubble" && args[0] === "rename" && option(args, "--dir") === null) {
+    const which = args[1], name = args[2];
+    if (which === undefined || name === undefined || args.length !== 3) { out(`usage: ${BUBBLE_RENAME_USAGE}\n`); return 2; }
+    const renamed = await renameNamedBubble(which, name);
+    if (!renamed.ok) return refuse(renamed.error);
+    out(`${renamed.data.from} → ${renamed.data.bubble.name} (${renamed.data.bubble.id})\n`);
+    return 0;
+  }
   if (command === "bubble") {
     const which = args[0], dir = option(args, "--dir");
-    if (which === undefined || which.startsWith("--") || dir === null) { out(`usage: orca bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  orca bubble remove <name|id>\n`); return 2; }
+    if (which === undefined || which.startsWith("--") || dir === null) { out(`usage: orca bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  ${BUBBLE_RENAME_USAGE}\n  orca bubble remove <name|id>\n`); return 2; }
     const matches = (await listBubbles()).filter(b => b.id === which || b.name === which);
     if (matches.length !== 1) return refuse(matches.length === 0 ? `no bubble ${which}` : `${matches.length} bubbles are named ${which}; use its id`);
     const target = matches[0];
