@@ -59,7 +59,7 @@ export async function runHeadless(options: HeadlessOptions): Promise<number> {
         idle.close();
         const opened = await openSession({ conversation: conversation.id, agent, bundle: options.bundle, branch: null, cwd: options.cwd, fresh: false, requireInput: true,
           emit, signal: abort.signal, runtime: runtimeFor(conversation.id, agent, async () => options.yes), compactRequested: () => false,
-          model: options.model, keep: agent === "orchestrator" ? { transcript, rolling } : null, resolve: options.resolve });
+          model: options.model, effort: null, keep: agent === "orchestrator" ? { transcript, rolling } : null, resolve: options.resolve });
         if (!opened.ok) { status = "failed"; error = opened.error; break; }
         const session = opened.data;
         rolling = session.rolling;

@@ -18,6 +18,7 @@ const RunFile = z.object({
   startedAt: z.string(), endedAt: z.string().nullable(), log: z.string(), lastTool: z.string().nullable(),
   run: z.string(), conversation: z.string(), handle: z.string(), reported: z.boolean(), error: z.string().nullable(),
   pidSince: z.string().nullable().default(null),
+  model: z.string().nullable().default(null), effort: z.string().nullable().default(null),
 });
 
 const file = (conversation: string, agent: string): string => join(paths.runs(conversation), `${agent}.json`);
@@ -114,5 +115,5 @@ export async function held(record: RunRecord): Promise<boolean> {
 
 export function newRun(input: { conversation: string; agent: string; role: Role; bundle: string; branch: string; runner: string }): RunRecord {
   return { ...input, run: crypto.randomUUID(), state: "starting", pid: null, handle: "", startedAt: new Date().toISOString(), endedAt: null,
-    log: join(paths.logs(input.conversation), `${input.agent}.log`), lastTool: null, reported: false, error: null, pidSince: null };
+    log: join(paths.logs(input.conversation), `${input.agent}.log`), lastTool: null, reported: false, error: null, pidSince: null, model: null, effort: null };
 }

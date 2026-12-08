@@ -53,7 +53,7 @@ const lazyProvider = (conversation: string, caller: CallerInfo): Provider => {
   const resolveFor = async (): Promise<Provider> => {
     const meta = await readConversation(conversation);
     if (meta !== null && meta.antigravity !== null && caller.role === "orchestrator") return geminiToolProvider;
-    const r = await resolveModel(conversation, caller.model);
+    const r = await resolveModel(conversation, caller.model, null);
     if (!r.ok) throw new Error(r.error);
     return r.data.provider;
   };

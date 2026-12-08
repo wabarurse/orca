@@ -56,7 +56,7 @@ export async function agentProcess(args: AgentArgs, out: (text: string) => void 
   try {
     const opened = await openSession({ conversation: args.conversation, agent: args.agent, bundle: args.bundle, branch: args.branch, cwd: args.cwd,
       fresh: args.fresh, requireInput: false, emit, signal: abort.signal, runtime: runtimeFor(args.conversation, args.agent, fileConfirm(args.conversation, args.agent, abort.signal)),
-      compactRequested: () => false, model: null, keep: null, resolve: null });
+      compactRequested: () => false, model: record.model, effort: record.effort, keep: null, resolve: null });
     if (!opened.ok) error = opened.error;
     else {
       const result = await opened.data.run();
