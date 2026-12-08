@@ -16,6 +16,14 @@ export function chooseAgentModel(previous: AgentModel | null, wanted: AgentModel
 export const describeAgentModel = (chosen: AgentModel): string =>
   `${chosen.model ?? "the default model"}${chosen.effort !== null ? ` (effort ${chosen.effort})` : ""}`;
 
+const OFFERED_SHOWN = 12;
+
+export function unknownAgentModel(model: string, account: string, offered: string[]): string {
+  if (offered.length === 0) return `unknown model ${model} for ${account}; it offers no models`;
+  const more = offered.length - OFFERED_SHOWN;
+  return `unknown model ${model} for ${account}; it offers ${offered.slice(0, OFFERED_SHOWN).join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
+}
+
 export async function checkAgentModel(conversation: string, chosen: AgentModel): Promise<Result<AgentModel>> {
   if (chosen.model === null && chosen.effort === null) return ok(chosen);
   const scripted = process.env.ORCA_SCRIPTED;
@@ -30,7 +38,7 @@ export async function checkAgentModel(conversation: string, chosen: AgentModel):
   if (chosen.model !== null) {
     const listed = await loaded.data.models().then((ids): Result<string[]> => ok(ids), (error: unknown): Result<string[]> => fail(errorMessage(error)));
     if (!listed.ok) return fail(`could not check ${model} with ${account}: ${listed.error}`);
-    if (!listed.data.includes(model)) return fail(`unknown model ${model} for ${account}; \`orca model\` lists the available ones`);
+    if (!listed.data.includes(model)) return fail(unknownAgentModel(model, account, listed.data));
   }
   if (chosen.effort !== null) {
     await learnCatalog(model, loaded.data, true);

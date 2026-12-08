@@ -26,7 +26,7 @@ import { readSpans } from "../spans";
 import { openTranscript } from "../transcript";
 import { setTrust } from "../trust";
 import type { Span } from "../types";
-import { chooseAgentModel } from "../agent-model";
+import { chooseAgentModel, unknownAgentModel } from "../agent-model";
 import { launchCommand } from "./launch";
 import { newRun, readRun, updateRun, writeRun } from "./runs";
 import { chooseRunner, runnerNames, runtimeFor, selectedRunner, stopAgents } from "./runtime";
@@ -85,6 +85,13 @@ describe("runners and agent launch", () => {
     { name: "a respawn naming the same model keeps the effort", previous: { model: "claude-opus-5-5", effort: "high" }, wanted: { model: "claude-opus-5-5", effort: null }, chosen: { model: "claude-opus-5-5", effort: "high" } },
   ])("spawn model choice: $name", ({ previous, wanted, chosen }) => {
     expect(chooseAgentModel(previous, wanted)).toEqual(chosen);
+  });
+
+  test("an unknown spawn model is refused with the ids the account offers, capped when the list is long", () => {
+    expect(unknownAgentModel("luna-6", "openai:phoebe", ["gpt-6-luna", "gpt-5.6-luna"])).toBe("unknown model luna-6 for openai:phoebe; it offers gpt-6-luna, gpt-5.6-luna");
+    expect(unknownAgentModel("luna", "openai:phoebe", [])).toBe("unknown model luna for openai:phoebe; it offers no models");
+    const many = Array.from({ length: 15 }, (_, index) => `vendor/model-${index + 1}`);
+    expect(unknownAgentModel("gpt", "openrouter:work", many)).toBe(`unknown model gpt for openrouter:work; it offers ${many.slice(0, 12).join(", ")} and 3 more`);
   });
 
   test("the orchestrator can start an agent in a named runner without /mux, is refused one that is off, and show opens its window", async () => {
