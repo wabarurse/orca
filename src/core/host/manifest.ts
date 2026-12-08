@@ -54,6 +54,13 @@ const ContributesRecord = z.object({
   services: z.array(ServiceRecord).default([]),
 });
 
+export const RepoRecord = z.object({
+  url: z.string().regex(/^(?:https:\/\/|ssh:\/\/|git@)[^\s]+$/),
+  commit: z.string().regex(/^[0-9a-f]{40}$/),
+  path: z.string().regex(/^(?!.*(?:^|\/)\.\.?(?:\/|$))[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}$/),
+});
+export type Repo = z.infer<typeof RepoRecord>;
+
 export const ManifestRecord = z.object({
   name: z.string().regex(PLUGIN_NAME),
   version: z.string().default("0.0.0"),
@@ -61,6 +68,7 @@ export const ManifestRecord = z.object({
   main: z.string().nullable().default(null),
   contributes: ContributesRecord.prefault({}),
   activation: z.array(z.string()).nullable().default(null),
+  repos: z.array(RepoRecord).default([]),
 });
 
 export type Manifest = z.infer<typeof ManifestRecord>;
@@ -193,7 +201,7 @@ export function deriveManifest(loaded: LoadedPlugin, ui: PluginUi | null, backgr
   for (const contract of p.emits) events[contract.name] = { about: contract.about, payload: {}, answer: null, box: contract.display !== null };
   const memory = background?.memory ?? null, runner = background?.runner ?? null;
   return {
-    name: p.name, version: "legacy", description: p.description, main: null, activation: null,
+    name: p.name, version: "legacy", description: p.description, main: null, activation: null, repos: [],
     contributes: {
       tools: p.tools.map(entry => {
         const fold = folds[entry.tool.spec.name];

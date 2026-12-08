@@ -41,5 +41,6 @@
     "memory": { "title": "Notes" },
     "retention": [{ "tab": "notes", "archiveAfterDays": null, "purgeAfterDays": 30 }]
   },
-  "activation": ["onStart"]
+  "activation": ["onStart"],
+  "repos": []
 }

@@ -3,7 +3,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { BATCH_BYTES, SKEW_MS, TOMBSTONE_DAYS, stampMs, wins, type BubbleRow, type Item, type SyncResponse } from "../src/core/sync/items";
+import { BATCH_BYTES, BundleFile, SKEW_MS, TOMBSTONE_DAYS, bundleHash, stampMs, wins, type BubbleRow, type Item, type SyncResponse } from "../src/core/sync/items";
+import type { BlobStore } from "./blobs";
 
 export type Db = SQL;
 export type Device = { id: string; name: string };
@@ -128,54 +129,80 @@ export async function syncBubble(sql: Db, bubble: string, device: Device, cursor
   });
 }
 
-export async function listPlugins(sql: Db): Promise<{ name: string; hash: string; stamp: string; from: string }[]> {
-  return rows(z.object({ name: z.string(), hash: z.string(), stamp: z.string(), from: z.string() }),
-    sql`select p.name, p.hash, p.stamp, coalesce(d.name, p.device_id) as "from" from plugins p left join devices d on d.id = p.device_id order by p.name`);
+export async function listPlugins(sql: Db): Promise<{ name: string; hash: string; stamp: string; size: number; from: string }[]> {
+  return rows(z.object({ name: z.string(), hash: z.string(), stamp: z.string(), size: num, from: z.string() }),
+    sql`select p.name, p.hash, p.stamp, coalesce(v.size, 0) as size, coalesce(d.name, p.device_id) as "from" from plugins p
+      left join plugin_versions v on v.name = p.name and v.hash = p.hash left join devices d on d.id = p.device_id order by p.name`);
 }
 
-export async function putPlugin(sql: Db, device: Device, name: string, hash: string, stamp: string, tarball: Uint8Array): Promise<"stored" | "older" | "rejected"> {
-  if (stampMs(stamp) > Date.now() + SKEW_MS || !stamp.endsWith(device.id)) return "rejected";
+export async function pluginFiles(sql: Db, name: string, hash: string): Promise<BundleFile[] | null> {
+  const [found] = await rows(z.object({ files: z.array(BundleFile) }), sql`select files from plugin_versions where name = ${name} and hash = ${hash}`);
+  return found?.files ?? null;
+}
+
+export async function hasBlob(sql: Db, sha256: string): Promise<number | null> {
+  const [found] = await rows(z.object({ size: num }), sql`select size from blobs where sha256 = ${sha256}`);
+  return found?.size ?? null;
+}
+
+export async function addBlob(sql: Db, sha256: string, size: number): Promise<void> {
+  await sql`insert into blobs (sha256, size) values (${sha256}, ${size}) on conflict (sha256) do nothing`;
+}
+
+export type PutResult = { result: "stored" | "older" | "missing"; missing: string[] } | { result: "rejected"; error: string };
+
+export async function putPlugin(sql: Db, device: Device, name: string, hash: string, stamp: string, files: BundleFile[], max: number): Promise<PutResult> {
+  if (stampMs(stamp) > Date.now() + SKEW_MS || !stamp.endsWith(device.id)) return { result: "rejected", error: "stamp refused (clock ahead or not this device's)" };
+  if (bundleHash(files) !== hash) return { result: "rejected", error: "the file list does not match the hash" };
+  const size = files.reduce((sum, file) => sum + file.size, 0);
+  if (size > max) return { result: "rejected", error: `${name} is ${size} bytes; the limit is ${max} (PLUGIN_MAX_BYTES)` };
+  const wanted = [...new Set(files.map(file => file.sha256))];
+  const stored = new Map((await rows(z.object({ sha256: z.string(), size: num }), sql`select sha256, size from blobs where sha256 in ${sql(wanted)}`)).map(b => [b.sha256, b.size]));
+  const missing = wanted.filter(sha => !stored.has(sha));
+  if (missing.length > 0) return { result: "missing", missing };
+  if (files.some(file => stored.get(file.sha256) !== file.size)) return { result: "rejected", error: "a file's size does not match the stored content" };
   return sql.begin(async tx => {
-    await tx`insert into plugin_blobs (name, hash, tarball, size) values (${name}, ${hash}, ${tarball}, ${tarball.byteLength}) on conflict (name, hash) do nothing`;
+    await tx`insert into plugin_versions (name, hash, size, device_id, stamp, files) values (${name}, ${hash}, ${size}, ${device.id}, ${stamp}, ${JSON.stringify(files)}::jsonb)
+      on conflict (name, hash) do nothing`;
     const [current] = await rows(z.object({ hash: z.string(), stamp: z.string() }), tx`select hash, stamp from plugins where name = ${name} for update`);
-    if (!wins({ stamp }, current ?? null)) return "older";
-    if (current !== undefined && current.hash !== hash) await tx`update plugin_blobs set replaced_at = now() where name = ${name} and hash = ${current.hash}`;
-    await tx`update plugin_blobs set replaced_at = null where name = ${name} and hash = ${hash}`;
+    if (!wins({ stamp }, current ?? null)) return { result: "older", missing: [] };
+    if (current !== undefined && current.hash !== hash) await tx`update plugin_versions set replaced_at = now() where name = ${name} and hash = ${current.hash}`;
+    await tx`update plugin_versions set replaced_at = null where name = ${name} and hash = ${hash}`;
     await tx`insert into plugins (name, hash, stamp, device_id) values (${name}, ${hash}, ${stamp}, ${device.id})
       on conflict (name) do update set hash = excluded.hash, stamp = excluded.stamp, device_id = excluded.device_id`;
-    return "stored";
+    return { result: "stored", missing: [] };
   });
 }
 
-export async function pluginTarball(sql: Db, name: string, hash: string): Promise<Uint8Array | null> {
-  const [found] = await rows(z.object({ tarball: z.instanceof(Uint8Array) }), sql`select tarball from plugin_blobs where name = ${name} and hash = ${hash}`);
-  return found?.tarball ?? null;
-}
-
-export async function cleanup(sql: Db): Promise<{ snapshot: number; items: number; bubbles: number; blobs: number }> {
+export async function cleanup(sql: Db, blobs: BlobStore): Promise<{ snapshot: number; items: number; bubbles: number; versions: number; blobs: number }> {
   const days = `${TOMBSTONE_DAYS} days`;
-  return sql.begin(async tx => {
+  const done = await sql.begin(async tx => {
     const items = await rows(ItemRow.extend({ bubble_id: z.string() }), tx`select bubble_id, key, stamp, deleted, hash, body, rev, size from items
       where deleted and updated_at < now() - ${days}::interval and bubble_id in (select id from bubbles where deleted_at is null)`);
     const bubbles = await rows(z.object({ id: z.string(), name: z.string() }), tx`select id, name from bubbles where deleted_at < now() - ${days}::interval`);
     const bubbleItems = bubbles.length === 0 ? [] : await rows(ItemRow.extend({ bubble_id: z.string() }),
       tx`select bubble_id, key, stamp, deleted, hash, body, rev, size from items where bubble_id in ${tx(bubbles.map(b => b.id))}`);
-    const blobs = await rows(z.object({ name: z.string(), hash: z.string(), tarball: z.instanceof(Uint8Array) }),
-      tx`select name, hash, tarball from plugin_blobs where replaced_at < now() - ${days}::interval`);
-    if (items.length + bubbles.length + blobs.length === 0) {
-      await tx`delete from snapshots where taken_at < now() - ${`${SNAPSHOT_DAYS} days`}::interval`;
-      return { snapshot: 0, items: 0, bubbles: 0, blobs: 0 };
+    const versions = await rows(z.object({ name: z.string(), hash: z.string(), size: num, device_id: z.string(), stamp: z.string(), files: z.array(BundleFile) }),
+      tx`select name, hash, size, device_id, stamp, files from plugin_versions where replaced_at < now() - ${days}::interval`);
+    for (const version of versions) await tx`delete from plugin_versions where name = ${version.name} and hash = ${version.hash}`;
+    const orphans = (await rows(z.object({ sha256: z.string() }), tx`select b.sha256 from blobs b where b.created_at < now() - interval '1 day'
+      and not exists (select 1 from plugin_versions v, jsonb_array_elements(v.files) f where f->>'sha256' = b.sha256)`)).map(b => b.sha256);
+    let snapshot = 0;
+    if (items.length + bubbles.length + versions.length + orphans.length > 0) {
+      const payload = JSON.stringify({ items, bubbles, bubbleItems, versions, orphanBlobs: orphans });
+      const [row] = await rows(z.object({ id: num }), tx`insert into snapshots (reason, payload) values ('cleanup', ${payload}::jsonb) returning id`);
+      snapshot = row?.id ?? 0;
     }
-    const payload = JSON.stringify({ items, bubbles, bubbleItems, blobs: blobs.map(b => ({ name: b.name, hash: b.hash, tarball: Buffer.from(b.tarball).toString("base64") })) });
-    const [snapshot] = await rows(z.object({ id: num }), tx`insert into snapshots (reason, payload) values ('cleanup', ${payload}::jsonb) returning id`);
     for (const item of items) {
       await tx`update bubbles set purged_rev = greatest(purged_rev, ${item.rev}) where id = ${item.bubble_id}`;
       await tx`delete from items where bubble_id = ${item.bubble_id} and key = ${item.key} and rev = ${item.rev}`;
     }
     if (bubbles.length > 0) await tx`delete from bubbles where id in ${tx(bubbles.map(b => b.id))}`;
-    for (const blob of blobs) await tx`delete from plugin_blobs where name = ${blob.name} and hash = ${blob.hash}`;
+    if (orphans.length > 0) await tx`delete from blobs where sha256 in ${tx(orphans)}`;
     await tx`delete from snapshots where taken_at < now() - ${`${SNAPSHOT_DAYS} days`}::interval`;
     await tx`delete from pairings where expires_at < now()`;
-    return { snapshot: snapshot?.id ?? 0, items: items.length, bubbles: bubbles.length, blobs: blobs.length };
+    return { snapshot, items: items.length, bubbles: bubbles.length, versions: versions.length, orphans };
   });
+  for (const sha of done.orphans) await blobs.remove(sha).catch(() => undefined);
+  return { snapshot: done.snapshot, items: done.items, bubbles: done.bubbles, versions: done.versions, blobs: done.orphans.length };
 }

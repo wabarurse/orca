@@ -25,7 +25,8 @@ What to keep in mind beyond that guide:
   `orca bubble <name|id> --dir <folder>` change them, only when the user asks; `orca bubble remove` only on an
   explicit request (`--everywhere` also deletes it on the sync server and the user's other devices).
 - Sync: `orca sync` pushes and pulls every bubble, the user's behavior lines and `~/.orca/system-prompt.md` with the
-  user's sync server and lists only bubbles that changed; pulled plugin code is installed only after the user confirms.
+  user's sync server and lists only bubbles that changed; pulled plugin code is installed only after the user confirms
+  (the prompt lists any git repos the plugin pins; they are cloned at that exact commit).
   Run it, `orca sync off|on <bubble|user>`, `orca sync plugins off|on <name>` or `orca bubble join <name|id>` (link a
   chat to a pulled bubble) only when the user asks; never `orca sync login`/`logout`. The server lives in `server/` of
   the orca repository (`server/README.md`).

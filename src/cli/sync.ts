@@ -5,7 +5,7 @@ import { paths } from "../config";
 import { findBubble, listBubbles } from "../core/bubbles";
 import { builtinPlugins } from "../core/plugins";
 import {
-  describeCounts, login, logout, markInstalled, readSettings, saveSettings, scopesWithLocalChanges, syncAll, type ScopeResult,
+  cloneRepos, describeCounts, login, logout, markInstalled, readSettings, saveSettings, scopesWithLocalChanges, syncAll, type ScopeResult,
 } from "../core/sync/client";
 import { PLUGIN, SCOPE, USER_SCOPE } from "../core/sync/items";
 import { installStaged } from "./plugin";
@@ -17,6 +17,8 @@ export const SYNC_USAGE = `orca sync [--yes]                     push and pull e
   orca sync login <url> | logout       pair this device (asks for a code from: bun server/main.ts device add <name>) or forget its token
   orca sync off|on <bubble|user>       stop or resume syncing one bubble (user = your behavior lines and system prompt)
   orca sync plugins off|on <name>      stop or resume syncing one plugin's code`;
+
+const formatBytes = (n: number): string => n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GiB` : n >= 1024 ** 2 ? `${(n / 1024 ** 2).toFixed(1)} MiB` : `${Math.ceil(n / 1024)} KiB`;
 
 const result = (r: ScopeResult): string => {
   const up = Object.keys(r.pushed).length > 0, down = Object.keys(r.pulled).length > 0;
@@ -85,11 +87,18 @@ export async function runSync(args: string[], out: Out, ask: Ask, interactive: b
   if (missing.length > 0) out(`switched on but not installed here: ${missing.join(", ")}\n`);
   for (const p of pending) {
     const where = bubbles.filter(b => b.plugins.on.includes(p.name)).map(b => b.name);
-    out(`${p.name.padEnd(20)} ${p.isNew ? `new${where.length > 0 ? `, switched on in ${where.join(", ")}` : ""}` : `changed → ${p.hash.slice(0, 8)}`} (from ${p.from})\n`);
+    out(`${p.name.padEnd(20)} ${formatBytes(p.size).padStart(9)} ${p.isNew ? `new${where.length > 0 ? `, switched on in ${where.join(", ")}` : ""}` : `changed → ${p.hash.slice(0, 8)}`} (from ${p.from})\n`);
   }
   if (pending.length === 0) return report.data.scopes.some(r => r.outcome === "failed") ? 1 : 0;
-  const from = [...new Set(pending.map(p => p.from))].join(", ");
-  const installed = await installStaged(pending, from, args.includes("--yes"), out, ask, interactive);
+  const from = [...new Set(pending.map(p => p.from))].join(", "), notes: string[] = [];
+  for (const p of pending) {
+    if (p.repos.length === 0) continue;
+    out(`${p.name}: fetching ${p.repos.length} pinned repo${p.repos.length === 1 ? "" : "s"} into the staging folder (nothing runs yet)\n`);
+    const cloned = await cloneRepos(p.folder);
+    if (!cloned.ok) { out(`${p.name}: ${cloned.error}; not installed\n`); return 1; }
+    notes.push(`${p.name} includes code from: ${cloned.data.map(r => `${r.url} @ ${r.commit.slice(0, 12)} (${r.path})`).join(", ")}`);
+  }
+  const installed = await installStaged(pending, from, notes, args.includes("--yes"), out, ask, interactive);
   if (installed !== 0) return installed;
   for (const p of pending) await markInstalled(p);
   out(`installed ${pending.map(p => p.name).join(", ")}; run orca reload in a running chat to load them\n`);

@@ -1,86 +1,33 @@
-import { chmod, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { errorMessage, fail, loadConfig, ok, parseJson, paths, type Result } from "../../config";
-import { listConversations, writeAtomic } from "../conversations";
+import { fail, ok, type Result } from "../../config";
+import { listConversations } from "../conversations";
 import { withStorageLock } from "../lock";
 import { listBubbles, readBubble, removeBubble } from "../bubbles";
-import { pluginHash } from "../plugins/loader";
-import {
-  BATCH_BYTES, BubbleRow, Paired, PLUGIN, PluginRow, SCOPE, SyncResponse, USER_SCOPE, observe, tick, wins, type Clock, type Item,
-} from "./items";
+import { BATCH_BYTES, BubbleRow, Paired, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
 import { applyItems, keepsWhenMissing, localItems, type LocalItem } from "./local";
+import { syncPlugins, type PendingPlugin } from "./plugins";
+import { call, readParsed, readSettings, saveSettings, settingsFile, stamps, syncDir, syncLock, writeJson, type Problem, type Settings } from "./transport";
 
-export type Problem = { kind: "unreachable" | "gone" | "server" | "setup"; message: string };
-export type Settings = z.infer<typeof Settings>;
+export { readSettings, saveSettings, syncLock, type Problem, type Settings } from "./transport";
+export { cloneRepos, markInstalled, syncPluginsOnly, type PendingPlugin } from "./plugins";
 export type Counts = Record<string, number>;
 export type ScopeResult = {
   scope: string; name: string; outcome: "unchanged" | "synced" | "removed" | "kept" | "failed";
   pushed: Counts; pulled: Counts; warnings: string[]; error: string | null;
 };
-export type PendingPlugin = { name: string; hash: string; stamp: string; from: string; isNew: boolean; folder: string };
 export type SyncReport = { scopes: ScopeResult[]; plugins: PendingPlugin[]; uploaded: string[]; warnings: string[] };
 
-const Settings = z.object({ server: z.string(), device: z.string(), name: z.string(), token: z.string(), off: z.array(z.string()), pluginsOff: z.array(z.string()) });
 const Known = z.object({ hash: z.string(), stamp: z.string(), deleted: z.boolean() });
 type Known = z.infer<typeof Known>;
 const Manifest = z.object({ cursor: z.number(), items: z.record(z.string(), Known), syncedAt: z.number(), checkedAt: z.number() });
 type Manifest = z.infer<typeof Manifest>;
-const PluginKnown = z.record(z.string(), z.object({ hash: z.string(), stamp: z.string() }));
-const ClockFile = z.object({ ms: z.number(), counter: z.number() });
-const ServerPlugin = PluginRow.extend({ from: z.string() });
 
-export const settingsFile = (): string => join(paths.root, "sync.json");
-const syncDir = (): string => join(paths.root, "sync");
 const manifestFile = (scope: string): string => join(syncDir(), `${scope}.json`);
-const pluginsFile = (): string => join(syncDir(), "plugins.json");
-export const stagingDir = (): string => join(syncDir(), "plugins");
-export const syncLock = (scope: string): string => join(paths.runtime, "sync-locks", scope);
 const EMPTY: Manifest = { cursor: 0, items: {}, syncedAt: 0, checkedAt: 0 };
 
-async function readParsed<T>(file: string, schema: z.ZodType<T>): Promise<T | null> {
-  const text = await Bun.file(file).text().catch(() => null);
-  if (text === null) return null;
-  const raw = parseJson(text);
-  const parsed = raw.ok ? schema.safeParse(raw.data) : null;
-  return parsed !== null && parsed.success ? parsed.data : null;
-}
-async function writeJson(file: string, value: unknown): Promise<void> {
-  await mkdir(join(file, ".."), { recursive: true });
-  await writeAtomic(file, JSON.stringify(value));
-}
-
-export const readSettings = (): Promise<Settings | null> => readParsed(settingsFile(), Settings);
-export async function saveSettings(settings: Settings): Promise<void> {
-  await writeJson(settingsFile(), settings);
-  await chmod(settingsFile(), 0o600);
-}
 export const readManifest = async (scope: string): Promise<Manifest> => await readParsed(manifestFile(scope), Manifest) ?? EMPTY;
-
-async function stamps(device: string, count: number, seen: readonly string[]): Promise<string[]> {
-  return withStorageLock(syncLock("clock"), async () => {
-    let clock: Clock = await readParsed(join(syncDir(), "clock.json"), ClockFile) ?? { ms: 0, counter: 0 };
-    for (const s of seen) clock = observe(clock, s);
-    const out: string[] = [];
-    for (let n = 0; n < count; n++) { const next = tick(clock, device, Date.now()); clock = next.clock; out.push(next.stamp); }
-    await writeJson(join(syncDir(), "clock.json"), clock);
-    return out;
-  });
-}
-
-async function call<T>(settings: Settings | null, server: string, method: string, path: string, body: unknown, schema: z.ZodType<T>, timeoutMs: number): Promise<Result<T, Problem>> {
-  const headers: Record<string, string> = settings === null ? {} : { authorization: `Bearer ${settings.token}` };
-  const payload = body === null ? null : body instanceof Uint8Array ? body : JSON.stringify(body);
-  if (typeof payload === "string") headers["content-type"] = "application/json";
-  let res: Response;
-  try { res = await fetch(`${server.replace(/\/$/, "")}${path}`, { method, headers, body: payload, signal: AbortSignal.timeout(timeoutMs) }); }
-  catch (error) { return fail({ kind: "unreachable", message: errorMessage(error) }); }
-  if (res.status === 410) return fail({ kind: "gone", message: `${path} was deleted on the server` });
-  if (!res.ok) return fail({ kind: "server", message: `${method} ${path}: ${res.status} ${(await res.text()).slice(0, 300)}` });
-  const raw = parseJson(await res.text());
-  const parsed = raw.ok ? schema.safeParse(raw.data) : null;
-  return parsed !== null && parsed.success ? ok(parsed.data) : fail({ kind: "server", message: `${path}: unexpected reply` });
-}
 
 export async function login(server: string, code: string, name: string): Promise<Result<Settings, Problem>> {
   const paired = await call(null, server, "POST", "/v1/pair", { code: code.trim(), name }, Paired, 15_000);
@@ -266,89 +213,8 @@ export async function deleteEverywhere(id: string): Promise<Result<null, Problem
   return ok(null);
 }
 
-async function tarball(dir: string): Promise<Result<Uint8Array>> {
-  const names = (await readdir(dir)).filter(name => name !== "node_modules" && !name.startsWith(".")).sort();
-  if (names.length === 0) return fail(`${dir} is empty`);
-  const run = Bun.spawn(["tar", "-czf", "-", "-C", dir, ...names], { stdout: "pipe", stderr: "pipe" });
-  const [bytes, err, code] = await Promise.all([new Response(run.stdout).arrayBuffer(), new Response(run.stderr).text(), run.exited]);
-  return code === 0 ? ok(new Uint8Array(bytes)) : fail(`tar failed: ${err.trim()}`);
-}
-
-async function download(settings: Settings, row: z.infer<typeof ServerPlugin>, timeoutMs: number): Promise<Result<string>> {
-  const folder = join(stagingDir(), `${row.name}@${row.hash}`);
-  if (await Bun.file(join(folder, ".staged")).exists() && await pluginHash(folder) === row.hash) return ok(folder);
-  let res: Response;
-  try { res = await fetch(`${settings.server}/v1/plugins/${row.name}/${row.hash}`, { headers: { authorization: `Bearer ${settings.token}` }, signal: AbortSignal.timeout(timeoutMs) }); }
-  catch (error) { return fail(errorMessage(error)); }
-  if (!res.ok) return fail(`download ${row.name}@${row.hash}: ${res.status}`);
-  const temp = `${folder}.${crypto.randomUUID()}.tmp`, archive = `${temp}.tgz`;
-  await mkdir(temp, { recursive: true });
-  try {
-    await Bun.write(archive, await res.arrayBuffer());
-    const run = Bun.spawn(["tar", "-xzf", archive, "-C", temp], { stdout: "ignore", stderr: "pipe" });
-    const [err, code] = await Promise.all([new Response(run.stderr).text(), run.exited]);
-    if (code !== 0) return fail(`unpack ${row.name}: ${err.trim()}`);
-    if (await pluginHash(temp) !== row.hash) return fail(`${row.name}@${row.hash}: the download does not match its hash; not staged`);
-    await Bun.write(join(temp, ".staged"), `${row.name}@${row.hash} from ${row.from}\n`);
-    await rm(folder, { recursive: true, force: true });
-    await rename(temp, folder);
-    return ok(folder);
-  } finally {
-    await rm(temp, { recursive: true, force: true });
-    await rm(archive, { force: true });
-  }
-}
-
-async function syncPlugins(settings: Settings, timeoutMs: number): Promise<Result<{ plugins: PendingPlugin[]; uploaded: string[]; warnings: string[] }, Problem>> {
-  const rows = await call(settings, settings.server, "GET", "/v1/plugins", null, z.array(ServerPlugin), timeoutMs);
-  if (!rows.ok) return rows;
-  const config = await loadConfig(), knownPlugins = await readParsed(pluginsFile(), PluginKnown) ?? {};
-  const installed = new Map<string, string>(), uploaded: string[] = [], warnings: string[] = [], plugins: PendingPlugin[] = [];
-  for (const name of (await readdir(paths.plugins).catch((): string[] => [])).filter(n => PLUGIN.test(n) && !settings.pluginsOff.includes(n))) {
-    const dir = join(paths.plugins, name);
-    if (!(await stat(dir).then(s => s.isDirectory(), () => false))) continue;
-    const hash = await pluginHash(dir);
-    installed.set(name, hash);
-    const known = knownPlugins[name], row = rows.data.find(r => r.name === name);
-    if (!config.approved.includes(`${name}@${hash}`) || known?.hash === hash) continue;
-    if (row?.hash === hash) { knownPlugins[name] = { hash, stamp: row.stamp }; continue; }
-    const [stamp = ""] = await stamps(settings.device, 1, row === undefined ? [] : [row.stamp]);
-    const tar = await tarball(dir);
-    if (!tar.ok) { warnings.push(`${name}: ${tar.error}`); continue; }
-    const put = await call(settings, settings.server, "PUT", `/v1/plugins/${name}/${hash}?stamp=${encodeURIComponent(stamp)}`, tar.data, z.unknown(), timeoutMs);
-    if (!put.ok) return put;
-    knownPlugins[name] = { hash, stamp };
-    uploaded.push(name);
-  }
-  for (const row of rows.data.filter(r => !settings.pluginsOff.includes(r.name))) {
-    const here = installed.get(row.name) ?? null, known = knownPlugins[row.name];
-    if (row.hash === here) { if (known?.hash !== here) knownPlugins[row.name] = { hash: row.hash, stamp: row.stamp }; continue; }
-    if (known !== undefined && known.hash === row.hash) continue;
-    if (known !== undefined && row.stamp <= known.stamp) continue;
-    const staged = await download(settings, row, timeoutMs);
-    if (!staged.ok) { warnings.push(staged.error); continue; }
-    plugins.push({ name: row.name, hash: row.hash, stamp: row.stamp, from: row.from, isNew: here === null, folder: staged.data });
-  }
-  await writeJson(pluginsFile(), knownPlugins);
-  return ok({ plugins, uploaded, warnings });
-}
-
-export async function markInstalled(plugin: PendingPlugin): Promise<void> {
-  await withStorageLock(syncLock("plugins"), async () => {
-    const known = await readParsed(pluginsFile(), PluginKnown) ?? {};
-    known[plugin.name] = { hash: plugin.hash, stamp: plugin.stamp };
-    await writeJson(pluginsFile(), known);
-    await rm(plugin.folder, { recursive: true, force: true });
-  });
-}
-
 export function describeCounts(counts: Counts): string {
   const plural = (kind: string, n: number): string => n === 1 ? kind : kind.endsWith("y") ? `${kind.slice(0, -1)}ies` : `${kind}s`;
   return Object.entries(counts).map(([kind, n]) => `${n} ${plural(kind, n)}`).join(", ");
 }
 
-export async function syncPluginsOnly(settings: Settings, timeoutMs: number): Promise<string[]> {
-  const done = await syncPlugins(settings, timeoutMs);
-  if (!done.ok) throw new Error(done.error.message);
-  return done.data.plugins.map(p => `${p.name}@${p.hash}`);
-}

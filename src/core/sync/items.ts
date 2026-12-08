@@ -26,8 +26,15 @@ export const SyncRequest = z.object({ cursor: z.number().int().min(0), changes: 
 export type SyncRequest = z.infer<typeof SyncRequest>;
 export const SyncResponse = z.object({ rev: z.number(), changes: z.array(Item), rejected: z.array(z.string()), more: z.boolean(), full: z.boolean() });
 export type SyncResponse = z.infer<typeof SyncResponse>;
-export const PluginRow = z.object({ name: z.string().regex(PLUGIN), hash: z.string().regex(PLUGIN_HASH), stamp: z.string().regex(STAMP), deleted: z.boolean() });
+export const PluginRow = z.object({ name: z.string().regex(PLUGIN), hash: z.string().regex(PLUGIN_HASH), stamp: z.string().regex(STAMP), size: z.number(), from: z.string() });
 export type PluginRow = z.infer<typeof PluginRow>;
+export const BLOB = /^[a-f0-9]{64}$/;
+export const BUNDLE_PATH = /^(?!.*(?:^|\/)\.\.?(?:\/|$))[^/\0][^\0]{0,1023}$/;
+export const BundleFile = z.object({ path: z.string().regex(BUNDLE_PATH), sha256: z.string().regex(BLOB), size: z.number().int().min(0), mode: z.number().int().min(0).max(0o777) });
+export type BundleFile = z.infer<typeof BundleFile>;
+export const PutPlugin = z.object({ stamp: z.string().regex(STAMP), files: z.array(BundleFile).min(1) });
+export const PutPluginReply = z.object({ result: z.enum(["stored", "older", "missing"]), missing: z.array(z.string().regex(BLOB)) });
+export const PluginFiles = z.object({ files: z.array(BundleFile) });
 export const Paired = z.object({ device: z.string().regex(DEVICE), name: z.string(), token: z.string() });
 
 export const hashText = (text: string | null): string => text === null ? "" : createHash("sha256").update(text).digest("hex").slice(0, 32);
@@ -49,3 +56,9 @@ export function observe(clock: Clock, seen: string): Clock {
 export const stampMs = (value: string): number => Number(value.split(":")[0]);
 
 export const wins = (incoming: { stamp: string }, stored: { stamp: string } | null): boolean => stored === null || incoming.stamp > stored.stamp;
+
+export function bundleHash(files: readonly BundleFile[]): string {
+  const hash = createHash("sha256");
+  for (const file of [...files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) hash.update(`${file.path}\0${file.sha256}\0${(file.mode & 0o111) !== 0 ? "x" : "-"}\n`);
+  return hash.digest("hex").slice(0, 16);
+}

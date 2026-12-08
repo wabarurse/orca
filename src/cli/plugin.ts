@@ -303,13 +303,14 @@ async function validateAndInstall(plugin: LocalPlugin): Promise<Result<null>> {
   } finally { if (staging !== null) await rm(staging, { recursive: true, force: true }); }
 }
 
-type Confirm = { from: string | null; yes: boolean; out: Out; ask: Ask; interactive: boolean };
+type Confirm = { from: string | null; yes: boolean; out: Out; ask: Ask; interactive: boolean; notes: string[] };
 
 async function installAndApprove(locals: LocalPlugin[], confirm: Confirm): Promise<number | null> {
   const config = await loadConfig();
   const pending = locals.filter(p => !config.approved.includes(`${p.name}@${p.hash}`));
   if (pending.length > 0 && !confirm.yes) {
     const list = namesInText.format(pending.map(p => p.name));
+    for (const note of confirm.notes) confirm.out(`${note}\n`);
     if (!confirm.interactive) { confirm.out(`Approval needed for ${list}. Use --yes to approve.\n`); return 3; }
     const origin = confirm.from === null ? "" : ` from ${confirm.from}`;
     if (!await confirm.ask(`Allow ${list}${origin} to run with your permissions?`)) {
@@ -327,14 +328,14 @@ async function installAndApprove(locals: LocalPlugin[], confirm: Confirm): Promi
   return null;
 }
 
-export async function installStaged(plugins: { name: string; folder: string }[], from: string, yes: boolean, out: Out, ask: Ask, interactive: boolean): Promise<number> {
+export async function installStaged(plugins: { name: string; folder: string }[], from: string, notes: string[], yes: boolean, out: Out, ask: Ask, interactive: boolean): Promise<number> {
   const locals: LocalPlugin[] = [];
   for (const plugin of plugins) {
     const local = await pluginAt(plugin.name, plugin.folder);
     if (!local.ok) { out(`${plugin.name}: ${local.error}\n`); return 1; }
     locals.push(local.data);
   }
-  return await installAndApprove(locals, { from, yes, out, ask, interactive }) ?? 0;
+  return await installAndApprove(locals, { from, yes, out, ask, interactive, notes }) ?? 0;
 }
 
 function fromFolder(names: string[], flags: string[], out: Out): string | null | false {
@@ -354,7 +355,7 @@ async function enable(names: string[], flags: string[], scope: Scope, out: Out, 
     if (!plugin.ok) { out(plugin.error + "\n"); return 1; }
     if (plugin.data !== null) locals.push(plugin.data);
   }
-  const installed = await installAndApprove(locals, { from, yes: flags.includes("--yes"), out, ask, interactive });
+  const installed = await installAndApprove(locals, { from, yes: flags.includes("--yes"), out, ask, interactive, notes: [] });
   return installed ?? switches(names, scope, "on", out);
 }
 
@@ -377,7 +378,7 @@ async function update(names: string[], flags: string[], out: Out, ask: Ask, inte
     const fresh = config.approved.includes(`${name}@${plugin.data.hash}`) && (!plugin.data.copy || await pluginHash(dest) === plugin.data.hash);
     if (fresh) current.push(name); else locals.push(plugin.data);
   }
-  const installed = await installAndApprove(locals, { from, yes: flags.includes("--yes"), out, ask, interactive });
+  const installed = await installAndApprove(locals, { from, yes: flags.includes("--yes"), out, ask, interactive, notes: [] });
   if (installed !== null) return installed;
   for (const name of current) out(`${name} is up to date\n`);
   if (locals.length > 0) out(`Updated ${namesInText.format(locals.map(p => p.name))}.\n${RESTART}`);

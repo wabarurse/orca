@@ -75,7 +75,8 @@ Every section is optional; missing ones are empty. A worked example of every sec
     "retention":[{ "tab": "notes", "archiveAfterDays": null, "purgeAfterDays": 30 }],
     "runner":   null,
     "bundles":  [] },
-  "activation": null }
+  "activation": null,
+  "repos": [{ "url": "https://github.com/3b1b/manim.git", "commit": "<40-hex commit>", "path": "vendor/manim" }] }
 ```
 
 - `input` and event `payload`s are JSON Schema. The host validates every tool input and every payload against them
@@ -87,6 +88,11 @@ Every section is optional; missing ones are empty. A worked example of every sec
 - `hooks` filter which calls reach the plugin at all: a call to another tool or role never leaves the agent.
 - `activation` is inferred (onTool, onEvent, onTab, onCommand, onStatus). List `"onStart"` only to activate at host
   start, for `every` timers.
+- `repos`: external git repositories the plugin needs, pinned to an exact commit (`url` https/ssh, `commit` 40 hex,
+  `path` inside the plugin folder). `orca sync` uploads the plugin without them (and without `node_modules`, `.venv`,
+  `venv`, `__pycache__`, `dist`, `build`, dotfiles and what `.gitignore` lists); a device installing the plugin clones
+  each repo at that commit and shows the URLs in the approval prompt. Keep the folder at `path` out of version control
+  of the plugin itself.
 - `orca plugin check` rejects duplicates (a tool or command twice, the same prompt line twice for one role; `reviewer`
   is a worker) and actions naming undeclared commands.
 

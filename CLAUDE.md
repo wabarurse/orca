@@ -116,10 +116,14 @@ What the core is:
   tombstones, and each device keeps a manifest and cursor per scope in `~/.orca/sync/` (token in `~/.orca/sync.json`,
   0600). `items.ts` is pure and shared with the server; `local.ts` flattens and applies through the bubble writers;
   `auto.ts` runs in the daemon maintenance check (pull at start, then after 5 idle minutes with no turn or live agent
-  in the bubble, under `.runtime/sync-locks/<scope>`). Approved plugins are uploaded as `name@hash` tarballs and
-  pulled into `~/.orca/sync/plugins/` (staging only); only `orca sync` installs them, through `installStaged` in
-  `cli/plugin.ts` (the approve/install path). Plugin data never syncs. `server/` (Bun + Postgres in the shared
-  `infra-postgres`, Dokploy compose, Tailscale only) imports only `src/core/sync/items.ts`; see `server/README.md`.
+  in the bubble, under `.runtime/sync-locks/<scope>`). Approved plugins (`plugins.ts`) are uploaded as `name@hash`
+  bundles: a file list whose contents are content-addressed blobs (sha256), leaving out dependency/build folders,
+  dotfiles, `.gitignore` matches and the git repos `plugin.json` pins under `repos` (url + commit + path). They are
+  pulled into `~/.orca/sync/plugins/` (staging only); only `orca sync` installs them: it clones the pinned repos into
+  the staging folder, then goes through `installStaged` in `cli/plugin.ts` (the approve/install path, whose prompt
+  lists the repo URLs). Plugin data never syncs. `server/` (Bun; metadata in Postgres in the shared `infra-postgres`,
+  file contents in the `infra-minio` bucket `orca` through Bun's S3 client; SQL migrations in `server/migrations/`;
+  Dokploy compose, Tailscale only) imports only `src/core/sync/items.ts`; see `server/README.md`.
 - Spans: model requests, tool calls, waits, launches and compactions go to the conversation's `spans.jsonl`
   (`orca spans`). The 12 tools: `bash`, `read`, `write`, `edit` (orchestrator: `read` only), `subagent`, `inbox`,
   `memory`, `notebook`, `behavior`, `skill`, `web_search`, `mcp`.
