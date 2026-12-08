@@ -1,6 +1,6 @@
 ---
 name: orca
-description: Use the orca CLI from bash - the chat's model, effort, fast mode, runner, compaction, conversations, bubbles, plugins (list, install, enable, configure), MCP servers, accounts, spans, cleanup
+description: Use the orca CLI from bash - the system prompt (orca prompt add), the chat's model, effort, fast mode, runner, compaction, conversations, bubbles, plugins (list, install, enable, configure), MCP servers, accounts, spans, cleanup
 ---
 Run `orca skill` and follow the guide it prints. It comes from the installed orca, so it matches the commands this
 version has. If it fails, start with `orca help` and `orca plugin help`.
@@ -24,4 +24,8 @@ What to keep in mind beyond that guide:
 - Bubbles: `orca bubbles` lists them; `orca bubble rename <name|id> <new name>`, `orca bubble merge` and
   `orca bubble <name|id> --dir <folder>` change them, only when the user asks; `orca bubble remove` only on an
   explicit request.
+- Your system prompt is orca's built-in prompt, then the user's `~/.orca/system-prompt.md` (orca creates it with one
+  comment line and never overwrites it), then behavior lines, then plugin prompt lines. When the user asks you to keep
+  a preference for every agent, run `orca prompt add "<line>"`; `orca prompt show` prints the file, `orca prompt path`
+  its path. Agents use a change from their next request.
 - To write or change a plugin, load the `orca-plugin` skill.

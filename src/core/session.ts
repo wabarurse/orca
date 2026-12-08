@@ -9,6 +9,7 @@ import { fail, loadConfig, ok, paths, type Result } from "../config";
 import { ensureDataDirs } from "./bubbles";
 import { readConversation } from "./conversations";
 import { referenceSections } from "./knowledge";
+import { composeSystem, ensureUserPrompt } from "./system-prompt";
 import { createAgent, type Resolved, type RunResult } from "./loop/agent";
 import { RollingCompactor } from "./loop/rolling";
 import { assemble, type Assembled } from "./plugins/assemble";
@@ -97,6 +98,7 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
   const shaped = await assemble({ conversation: input.conversation, agent: input.agent, bundle: input.bundle, branch: input.branch, cwd, directory: meta.directory, trusted });
   if (!shaped.ok) return shaped;
   const assembled = shaped.data;
+  await ensureUserPrompt();
   for (const problem of assembled.problems) input.emit({ kind: "notice", text: `plugin ${problem.name}: ${problem.problem}` });
   const path = paths.transcript(input.conversation, input.agent);
   if (input.fresh && existsSync(path)) await rename(path, path.replace(/\.jsonl$/, `.${Date.now()}.jsonl`));
@@ -132,7 +134,7 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
   input.emit({ kind: "start", agent: input.agent, role: assembled.bundle.role, model: first.model });
   const agent = createAgent({
     conversation: input.conversation, agent: input.agent, role: assembled.bundle.role, branch: input.branch, cwd, data, trusted,
-    pluginSkills: skills, transcript, tools: assembled.tools, system: assembled.system,
+    pluginSkills: skills, transcript, tools: assembled.tools, system: () => composeSystem(input.conversation, assembled.parts),
     resolve,
     context: query => referenceSections({ conversation: input.conversation, role: assembled.bundle.role, cwd, trusted, pluginSkills: skills, query }),
     hooks: assembled.hooks, guard: assembled.guard, runtime: input.runtime, emit: input.emit, signal: input.signal, concurrency: config.toolConcurrency,

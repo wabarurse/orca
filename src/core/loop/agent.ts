@@ -22,7 +22,7 @@ export type Resolved = { model: string; provider: Provider; settings: RequestSet
 
 export type AgentSetup = ToolDispatchSetup & {
   transcript: Transcript;
-  system: string;
+  system: string | (() => Promise<string>);
   resolve: () => Promise<Result<Resolved>>;
   context: (query: string) => Promise<Record<string, string>>;
   concurrency: number;
@@ -53,7 +53,7 @@ export async function completeRestarting(provider: Provider, request: CompleteRe
 export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> } {
   const seen = new Set<string>();
   for (const entry of setup.transcript.all()) if (entry.type === "message") for (const message of entry.inbox) seen.add(message.id);
-  const window: Window = { model: "", system: setup.system, tools: setup.tools.map(tool => tool.spec), contextLimit: null, measured: null };
+  const window: Window = { model: "", system: typeof setup.system === "string" ? setup.system : "", tools: setup.tools.map(tool => tool.spec), contextLimit: null, measured: null };
   const dispatch = createToolDispatch(setup);
   let resolved: Resolved | null = null;
   let lastText = "";
@@ -93,6 +93,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
     resolved = next;
     window.model = next.model;
     window.contextLimit = next.contextLimit;
+    if (typeof setup.system !== "string") window.system = await setup.system();
     const query = [...setup.transcript.chain()].reverse().find(message => message.role === "user" && typeof message.content === "string");
     await appendContext(setup.transcript, await setup.context(typeof query?.content === "string" ? query.content.slice(-4000) : ""));
     const compacting = Date.now();
@@ -124,7 +125,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
       if (!loaded.ok) return loaded;
       const messages = setup.transcript.chain();
       const estimated = budget(window, messages);
-      const shaped = await beforeRequest(setup.hooks, { system: setup.system, messages, tools: window.tools });
+      const shaped = await beforeRequest(setup.hooks, { system: window.system, messages, tools: window.tools });
       const delivered = await materialize(setup.conversation, shaped.messages);
       return ok({ model: loaded.data, estimated, shaped, delivered });
     } finally { prep.end({}); }

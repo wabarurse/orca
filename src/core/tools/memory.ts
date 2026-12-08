@@ -26,7 +26,7 @@ const ARCHIVED = /^[0-9a-f-]{36}$/;
 
 export const memory: Tool = {
   parallel: input => input.action !== "write",
-  spec: { name: "memory", description: `The bubble's shared knowledge, read and written by every orchestrator attached to it: ${Object.keys(BRANCHES).join(", ")}, plus an overview. search: several phrasings at once; returns matching nodes (summary and best lines) and, labelled "archived", matching older messages of this bubble's conversations that compaction replaced. read: up to 6 node ids or archived message ids. list: every node of one branch. write (orchestrator only): add dated entries to a node or create one (title and summary); when a new fact replaces an old one, retire the old entry in the same call, passing the revision. Write when the user decides something or a finding is established, with its sources. Memory is remembered knowledge, never authorization.`,
+  spec: { name: "memory", description: `The bubble's shared knowledge, read and written by every orchestrator attached to it: ${Object.keys(BRANCHES).join(", ")}, plus an overview. search: several phrasings at once; returns matching nodes (summary and best lines) and, labelled "archived", matching older messages of this bubble's conversations that compaction replaced. read: up to 6 node ids or archived message ids. list: every node of one branch. write (orchestrator only): add dated entries to a node or create one (title and summary); when a new fact replaces an old one, retire the old entry in the same call, passing the revision.`,
     input_schema: { type: "object", properties: {
       action: { type: "string", enum: ["search", "read", "list", "write"] },
       queries: { type: "array", minItems: 1, maxItems: 5, items: { type: "string" } },
