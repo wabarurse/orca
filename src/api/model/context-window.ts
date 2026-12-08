@@ -29,6 +29,7 @@ const standardWindows: Readonly<Record<string, number>> = {
   "claude-haiku-4-5": 200000,
 };
 const catalogLimits = new Map<string, number>();
+const catalogIds = new Map<string, string[]>();
 const fetching = new Map<string, Promise<void>>();
 const validLimit = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n > 0;
 
@@ -41,13 +42,18 @@ export const catalogLimitEntries = (): [string, number][] => [...catalogLimits];
 export function prefetchContextLimits(provider: { name: string; models(): Promise<unknown> }): Promise<void> {
   const known = fetching.get(provider.name);
   if (known !== undefined) return known;
-  const run = Promise.resolve().then(() => provider.models()).then(() => {}, () => { fetching.delete(provider.name); });
+  const run = Promise.resolve().then(() => provider.models()).then(ids => {
+    if (Array.isArray(ids)) catalogIds.set(provider.name, ids.filter((id): id is string => typeof id === "string"));
+  }, () => { fetching.delete(provider.name); });
   fetching.set(provider.name, run);
   return run;
 }
 
+export const catalogModels = (provider: string): string[] | null => catalogIds.get(provider) ?? null;
+
 export function clearCatalogLimits(): void {
   catalogLimits.clear();
+  catalogIds.clear();
   fetching.clear();
   clearCatalogEfforts();
 }

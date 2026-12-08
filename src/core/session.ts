@@ -2,15 +2,15 @@ import { runAntigravityChat } from "./antigravity-chat";
 import { rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { provider as loadProvider } from "../api";
-import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, prefetchContextLimits, providerFor, validateSettings, type RequestSettings } from "../api/model";
+import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, modelNameProblem, prefetchContextLimits, providerFor, validateSettings, type RequestSettings } from "../api/model";
 import type { Provider } from "../api";
 import { configuredProfile } from "../api/auth";
-import { fail, loadConfig, ok, paths, type Result } from "../config";
+import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { ensureDataDirs } from "./bubbles";
 import { readConversation } from "./conversations";
 import { referenceSections } from "./knowledge";
 import { composeSystem, ensureUserPrompt } from "./system-prompt";
-import { createAgent, type Resolved, type RunResult } from "./loop/agent";
+import { abortable, createAgent, type Resolved, type RunResult } from "./loop/agent";
 import { RollingCompactor } from "./loop/rolling";
 import { assemble, type Assembled } from "./plugins/assemble";
 import { memoryText } from "./host/remote";
@@ -50,9 +50,11 @@ export async function resolveModel(conversation: string, override: string | null
   const own = model !== chat;
   const scripted = process.env.ORCA_SCRIPTED;
   if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: scriptedProvider(scripted), settings: null, contextLimit: null });
+  const problem = modelNameProblem(model);
+  if (problem !== null) return fail(`unknown model ${JSON.stringify(model)}${own ? "" : " saved for this chat"}: ${problem}. ${MODEL_FIX}`);
   const name = providerFor(model);
   const provider = await loadProvider(name, { profile: configuredProfile(config, name) });
-  if (!provider.ok) return provider;
+  if (!provider.ok) return fail(`model ${JSON.stringify(model)} uses ${name}: ${provider.error} Or choose another model with /model.`);
   const effort = effortOverride ?? (own ? null : meta?.effort ?? null);
   const fast = !own && meta?.fast === true;
   const unsure = contextWindow({}, model).estimated || (effort !== null && !knownEfforts(model).includes(effort)) || fast;
@@ -63,6 +65,8 @@ export async function resolveModel(conversation: string, override: string | null
 export const CATALOG_WAIT_MS = 5000;
 
 const reported = (model: string): boolean => catalogReported(model) || catalogLimitEntries().some(([known]) => known === model);
+
+export const MODEL_FIX = "Choose a model with /model (orca model <model>); orca model list shows the available ones.";
 
 export async function learnCatalog(model: string, provider: Provider, wait: boolean): Promise<boolean> {
   if (reported(model)) return false;
@@ -90,6 +94,16 @@ export async function openSession(input: SessionInput): Promise<Result<Session>>
   const opening = spans.begin("prep", "session", null, null);
   try { return await assembleSession(input, spans); }
   finally { opening.end({}); }
+}
+
+async function announce(input: SessionInput, assembled: Assembled, transcript: Transcript, resolved: Result<Resolved>, saved: string): Promise<void> {
+  const role = assembled.bundle.role;
+  const model = resolved.ok ? resolved.data.model : input.model ?? saved;
+  const plugins = assembled.plugins.map(p => p.name);
+  const last = transcript.all().findLast(entry => entry.type === "meta");
+  if (resolved.ok && (last?.type !== "meta" || last.model !== model || last.plugins.join(",") !== plugins.join(",")))
+    await transcript.append({ type: "meta", role, agent: input.agent, model, plugins });
+  input.emit({ kind: "start", agent: input.agent, role, model });
 }
 
 async function assembleSession(input: SessionInput, spans: Spans): Promise<Result<Session>> {
@@ -126,14 +140,8 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
     rolling = new RollingCompactor(input.conversation, transcript, { small: config.smallSummaries, triggerTokens: null, tailTokens: null, sections });
   }
   const resolve = input.resolve ?? (() => resolveModel(input.conversation, input.model, input.effort));
-  const resolved = await resolve();
-  if (!resolved.ok) return resolved;
-  const first = resolved.data;
-  const plugins = assembled.plugins.map(p => p.name);
-  const last = transcript.all().findLast(entry => entry.type === "meta");
-  if (last?.type !== "meta" || last.model !== first.model || last.plugins.join(",") !== plugins.join(","))
-    await transcript.append({ type: "meta", role: assembled.bundle.role, agent: input.agent, model: first.model, plugins });
-  input.emit({ kind: "start", agent: input.agent, role: assembled.bundle.role, model: first.model });
+  const resolved = await abortable(resolve(), input.signal).catch((error: unknown): Result<Resolved> => fail(errorMessage(error)));
+  await announce(input, assembled, transcript, resolved, meta.model ?? config.model);
   const agent = createAgent({
     conversation: input.conversation, agent: input.agent, role: assembled.bundle.role, branch: input.branch, cwd, data, trusted,
     pluginSkills: skills, transcript, tools: assembled.tools, system: () => composeSystem(input.conversation, assembled.parts),

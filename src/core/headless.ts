@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
-import { errorMessage, paths, type Result } from "../config";
-import { createConversation, deleting, readConversation, saveConversation } from "./conversations";
+import { modelNameProblem } from "../api/model";
+import { errorMessage, fail, ok, paths, type Result } from "../config";
+import { createConversation, deleting, readConversation, saveConversation, type Conversation } from "./conversations";
 import { lockPath } from "./daemon/channel";
 import { pending, put } from "./inbox";
 import { tryStorageLock } from "./lock";
@@ -27,15 +28,22 @@ export type HeadlessOptions = {
 
 const IDLE_POLL_MS = 500;
 
-export async function runHeadless(options: HeadlessOptions): Promise<number> {
+async function headlessChat(options: HeadlessOptions): Promise<Result<Conversation, { text: string; code: number }>> {
+  const problem = options.model === null ? null : modelNameProblem(options.model);
+  if (problem !== null) return fail({ text: `--model ${JSON.stringify(options.model)} is not a model: ${problem}\n`, code: 2 });
   const existing = options.conversation === null ? null : await readConversation(options.conversation);
-  if (options.conversation !== null && existing === null) { options.out(`no conversation ${options.conversation}\n`); return 1; }
-  if (existing !== null && await deleting(existing.id)) { options.out(`conversation ${existing.id} is being deleted\n`); return 1; }
+  if (options.conversation !== null && existing === null) return fail({ text: `no conversation ${options.conversation}\n`, code: 1 });
+  if (existing !== null && await deleting(existing.id)) return fail({ text: `conversation ${existing.id} is being deleted\n`, code: 1 });
   const conversation = existing ?? await createConversation(options.cwd, "headless");
-  if (conversation.antigravity !== null && options.bundle !== "orchestrator") {
-    options.out("Google subscription chats run through Gemini. Choose an Orca-managed account to run an Orca worker bundle.\n");
-    return 1;
-  }
+  if (conversation.antigravity !== null && options.bundle !== "orchestrator")
+    return fail({ text: "Google subscription chats run through Gemini. Choose an Orca-managed account to run an Orca worker bundle.\n", code: 1 });
+  return ok(conversation);
+}
+
+export async function runHeadless(options: HeadlessOptions): Promise<number> {
+  const chat = await headlessChat(options);
+  if (!chat.ok) { options.out(chat.error.text); return chat.error.code; }
+  const conversation = chat.data;
   await mkdir(paths.daemon(conversation.id), { recursive: true });
   const release = await tryStorageLock(lockPath(conversation.id), conversation.id);
   if (release === null) { options.out(`conversation ${conversation.id} is held by a running daemon\n`); return 70; }

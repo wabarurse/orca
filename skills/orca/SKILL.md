@@ -23,6 +23,8 @@ What to keep in mind beyond that guide:
   commands too, with the same code; run them only when the user asks for that change.
 - There is one default model, the chat's (`orca model`, `orca effort`, `orca fast`); every agent follows it. A single
   agent gets another model or effort only through `subagent` spawn's `model`/`effort`, when the user asks for it.
+  `orca model list [text]` prints the models of the signed-in accounts (at most 40 per account; `text` filters)
+  and changes nothing; `orca model <id>` refuses an id no account offers with exit code 2.
 - Bubbles: `orca bubbles` lists them; `orca bubble rename <name|id> <new name>`, `orca bubble merge` and
   `orca bubble <name|id> --dir <folder>` change them, only when the user asks; `orca bubble remove` only on an
   explicit request.
