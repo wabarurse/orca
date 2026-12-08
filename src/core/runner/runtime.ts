@@ -5,7 +5,7 @@ import { askUser } from "../confirm";
 import { readConversation } from "../conversations";
 import { put } from "../inbox";
 import { assemble } from "../plugins/assemble";
-import { checkAgentModel, chooseAgentModel, describeAgentModel } from "../agent-model";
+import { type AgentModel, checkAgentModel, chooseAgentModel, describeAgentModel } from "../agent-model";
 import { enabledOf, hostRegistry, remoteRunner } from "../host/remote";
 import type { Runner } from "../plugins/types";
 import { settled, type AgentInfo, type Runtime, type Spawned, type SpawnRequest } from "../tools/registry";
@@ -97,6 +97,13 @@ export async function showAgent(conversation: string, agent: string): Promise<st
   return plan.data.kind === "shown" ? plan.data.note : `${agent} runs in ${run.runner}; the user attaches with Enter on its Agents row`;
 }
 
+async function settleAgentModel(conversation: string, existing: AgentModel | null, running: boolean, wanted: AgentModel): Promise<AgentModel> {
+  const given = chooseAgentModel(existing, wanted);
+  const unnamed = wanted.model === null && wanted.effort === null;
+  const unchanged = running && existing !== null && given.model === existing.model && given.effort === existing.effort;
+  return unnamed || unchanged ? given : settled(await checkAgentModel(conversation, existing, wanted));
+}
+
 export function runtimeFor(conversation: string, self: string, confirm: (question: string) => Promise<boolean>): Runtime {
   return {
     async spawn(request: SpawnRequest): Promise<Spawned> {
@@ -108,9 +115,9 @@ export function runtimeFor(conversation: string, self: string, confirm: (questio
       if (prefix === null) throw new Error("the orchestrator bundle cannot be spawned");
       const agent = `${prefix}-${slug(request.branch)}`;
       const existing = await readRun(conversation, agent);
-      const wanted = { model: request.model, effort: request.effort };
-      const chosen = chooseAgentModel(existing, wanted);
-      if (existing !== null && await held(existing)) {
+      const running = existing !== null && await held(existing);
+      const chosen = await settleAgentModel(conversation, existing, running, { model: request.model, effort: request.effort });
+      if (existing !== null && running) {
         if (chosen.model !== existing.model || chosen.effort !== existing.effort)
           throw new Error(`${agent} is running on ${describeAgentModel(existing)}; stop it first to change its model or effort, or spawn without them to send the brief`);
         await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
@@ -118,7 +125,6 @@ export function runtimeFor(conversation: string, self: string, confirm: (questio
       }
       const available = await runnerNames(conversation);
       if (request.runner !== null && !available.includes(request.runner)) throw new Error(`unknown runner ${request.runner}; this bubble has ${available.join(", ")}`);
-      if (wanted.model !== null || wanted.effort !== null) settled(await checkAgentModel(conversation, chosen));
       const cwd = settled(await workspaceFor(conversation, meta.directory, request.branch));
       await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
       const record = { ...newRun({ conversation, agent, role: shape.bundle.role, bundle: shape.bundle.name, branch: request.branch, runner: request.runner ?? (await selectedRunner(conversation)).name }), ...chosen };

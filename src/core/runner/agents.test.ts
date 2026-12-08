@@ -26,7 +26,7 @@ import { readSpans } from "../spans";
 import { openTranscript } from "../transcript";
 import { setTrust } from "../trust";
 import type { Span } from "../types";
-import { chooseAgentModel, unknownAgentModel } from "../agent-model";
+import { chooseAgentModel, resolveAgentModel, unknownAgentModel } from "../agent-model";
 import { launchCommand } from "./launch";
 import { newRun, readRun, updateRun, writeRun } from "./runs";
 import { chooseRunner, runnerNames, runtimeFor, selectedRunner, stopAgents } from "./runtime";
@@ -85,6 +85,33 @@ describe("runners and agent launch", () => {
     { name: "a respawn naming the same model keeps the effort", previous: { model: "claude-opus-5-5", effort: "high" }, wanted: { model: "claude-opus-5-5", effort: null }, chosen: { model: "claude-opus-5-5", effort: "high" } },
   ])("spawn model choice: $name", ({ previous, wanted, chosen }) => {
     expect(chooseAgentModel(previous, wanted)).toEqual(chosen);
+  });
+
+  test.each([
+    { name: "letters and a digit run together", wanted: "luna6", resolved: "gpt-6-luna" },
+    { name: "a space", wanted: "luna 6", resolved: "gpt-6-luna" },
+    { name: "a dash", wanted: "luna-6", resolved: "gpt-6-luna" },
+    { name: "capitals", wanted: "Luna6", resolved: "gpt-6-luna" },
+    { name: "words in another order", wanted: "gpt6 luna", resolved: "gpt-6-luna" },
+    { name: "a dotted version stays one number", wanted: "luna 5.6", resolved: "gpt-5.6-luna" },
+    { name: "several matches take the first listed", wanted: "luna", resolved: "gpt-6-luna" },
+    { name: "several matches of another family", wanted: "sol", resolved: "gpt-6-sol" },
+    { name: "an exact id is kept", wanted: "gpt-5.6-luna", resolved: "gpt-5.6-luna" },
+    { name: "an exact id in other capitals", wanted: "GPT-5.6-Luna", resolved: "gpt-5.6-luna" },
+    { name: "a number no id has", wanted: "luna 7", resolved: null },
+    { name: "half of a dotted version", wanted: "luna 5", resolved: null },
+    { name: "a word no id has", wanted: "opus", resolved: null },
+    { name: "nothing to compare", wanted: "--", resolved: null },
+  ])("spawn model shorthand: $name", ({ wanted, resolved }) => {
+    expect(resolveAgentModel(wanted, ["gpt-6-luna", "gpt-5.6-luna", "gpt-6-sol", "gpt-5.6-sol"])).toBe(resolved);
+  });
+
+  test("an exact spawn model id wins over the longer ids that contain all its words", () => {
+    const offered = ["gpt-6-luna-fast", "gpt-6-luna-mini", "gpt-6-luna"];
+    expect(resolveAgentModel("gpt-6-luna", offered)).toBe("gpt-6-luna");
+    expect(resolveAgentModel("GPT-6-Luna", offered)).toBe("gpt-6-luna");
+    expect(resolveAgentModel("luna6", offered)).toBe("gpt-6-luna-fast");
+    expect(resolveAgentModel("luna6", [])).toBeNull();
   });
 
   test("an unknown spawn model is refused with the ids the account offers, capped when the list is long", () => {
