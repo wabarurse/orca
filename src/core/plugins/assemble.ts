@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { LoopHooks } from "../loop/hooks";
 import { rolePrompt } from "../prompt";
+import type { SystemParts } from "../system-prompt";
 import type { GuardRule } from "../tools/bash/guard";
 import { CORE_TOOLS, type Tool } from "../tools/registry";
 import { coreTools } from "../tools/mount";
@@ -21,6 +22,7 @@ export type Assembled = {
   plugins: RegistryPlugin[];
   tools: Tool[];
   system: string;
+  parts: SystemParts;
   hooks: LoopHooks;
   guard: GuardRule[];
   skills: string[];
@@ -60,9 +62,10 @@ export async function assemble(input: AssembleInput): Promise<Result<Assembled>>
   const additions = used.flatMap(plugin => [...new Set(plugin.manifest.contributes.prompt.filter(p => p.role === role).map(p => p.text))].map(text => `[${plugin.name}] ${text}`));
   const storage = used.flatMap(plugin => plugin.manifest.contributes.storage.map(s => `- ${plugin.name} (${s.scope}): ${s.about}`));
   const roster = used.map(plugin => `- ${plugin.name}: ${plugin.manifest.description}`);
-  const system = [bundle.prompt,
+  const parts: SystemParts = { prompt: bundle.prompt, plugins: [
     ...(roster.length > 0 ? [`Plugins on in this bubble (${roster.length}; the user turns them on or off with Ctrl+P):`, ...roster] : []),
-    ...(additions.length > 0 ? ["Plugin instructions:", ...additions] : []), ...(storage.length > 0 ? ["Plugin data under $ORCA_DATA:", ...storage] : [])].join("\n\n");
+    ...(additions.length > 0 ? ["Plugin instructions:", ...additions] : []), ...(storage.length > 0 ? ["Plugin data under $ORCA_DATA:", ...storage] : [])].join("\n\n") };
+  const system = [parts.prompt, parts.plugins].filter(part => part.length > 0).join("\n\n");
   const skills = used.flatMap(plugin => plugin.manifest.contributes.skills.map(skill => join(plugin.dir, skill)));
-  return ok({ bundle, plugins: used, tools: [...tools.values()].map(t => t.tool), system, hooks, guard: [], skills, problems });
+  return ok({ bundle, plugins: used, tools: [...tools.values()].map(t => t.tool), system, parts, hooks, guard: [], skills, problems });
 }

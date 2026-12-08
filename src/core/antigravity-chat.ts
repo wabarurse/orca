@@ -19,6 +19,7 @@ import type { SessionInput } from "./session";
 import type { Spans } from "./spans";
 import { closeInterrupted, type Transcript } from "./transcript";
 import type { Message } from "./types";
+import { composeSystem } from "./system-prompt";
 import { web_search } from "./tools/web-search";
 
 const Resume = z.array(z.object({ profile: z.string(), id: z.string().min(1), transport: z.enum(["cli", "acp"]).default("cli") }));
@@ -48,7 +49,7 @@ async function runWithTools(turn: AntigravityTurn, input: SessionInput, assemble
   });
   const toolModel = { model: turn.model ?? "Gemini default", provider: geminiToolProvider, settings: null };
   const bridge = await openGeminiBridge({
-    specs: tools.map(tool => tool.spec), system: assembled.system, signal: input.signal,
+    specs: tools.map(tool => tool.spec), system: await composeSystem(input.conversation, assembled.parts), signal: input.signal,
     historyDir: join(paths.conversation(input.conversation), "gemini", profile),
     run: async (name, args, signal) => {
       const result = await dispatch.run({ id: crypto.randomUUID(), name, input: args }, toolModel, signal);

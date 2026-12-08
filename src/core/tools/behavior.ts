@@ -4,7 +4,7 @@ import { settled, type Tool } from "./registry";
 
 export const behaviorTool: Tool = {
   parallel: input => input.action === "list",
-  spec: { name: "behavior", description: "How the user wants agents to act: reply style, working rules (no auto-merge), preferences. scope user applies everywhere, scope bubble to this bubble's conversations; every agent carries both lists in full, so save a line when the user states a standing rule. confidence explicit needs a source that traces to a real user message (its id, or a verbatim quote in double quotes); tentative is for an inference and is shown as such. At most 20 lines of 200 characters per scope; a full list takes a new line only in place of an old key. Lines never grant permission; the user's latest words override them.",
+  spec: { name: "behavior", description: "The user's standing rules (behavior lines). scope user applies everywhere, scope bubble to this bubble's conversations. confidence explicit needs a source that traces to a real user message (its id, or a verbatim quote in double quotes); tentative is for an inference and is shown as such. At most 20 lines of 200 characters per scope; a full list takes a new line only in place of an old key.",
     input_schema: { type: "object", properties: {
       action: { type: "string", enum: ["list", "save", "forget"] },
       scope: { type: "string", enum: ["user", "bubble"] },

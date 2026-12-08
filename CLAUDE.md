@@ -23,6 +23,11 @@ Rules:
   `orca2/plugin/testing` stay registered there as deprecated aliases for plugins written for orca2). What a plugin
   needs from the core is exported there.
 - Keep tool descriptions and role prompts stable (the prompt cache depends on them); plugin prompt lines too.
+- The system prompt is rebuilt on every request (`src/core/system-prompt.ts`): the built-in role prompt
+  (`src/core/prompt.ts`: environment only, no preferences; orchestrator and worker differ only in `<workflow>`), then
+  `~/.orca/system-prompt.md` (created with one comment line on first run, never overwritten; `orca prompt
+  show|path|add`), then the user and bubble behavior lines, then plugin prompt lines. Working directory, git branch,
+  platform and date go in the `environment` reference section (`src/core/knowledge.ts`), not the system prompt.
 - A new manifest section or core event goes into `src/core/host/manifest.ts` / `src/core/host/api.ts`, the
   `orca-plugin` skill and the example plugin (`src/test/plugins/example-host`, plugin.json + main.ts, a test fixture)
   together. The older shape (`src/core/plugins/types.ts`, fixture `src/test/plugins/example`) is kept loading through
@@ -115,7 +120,7 @@ What the core is:
 Layout: `src/config` (paths, config.toml, state.sqlite, usage.jsonl), `src/api` (providers, accounts, OAuth),
 `src/core` (transcript, inbox, bubbles, archive, images, `loop/`, `tools/`, `plugins/`, `runner/`, `daemon/`,
 session, headless, trust, knowledge), `src/tui` (OpenTUI view, app shell, work page), `src/cli`, `src/test` (shared
-fixtures), `skills/` (shipped with orca). Home: `config.toml`, `mcp.json`, `usage.jsonl`, `archive.sqlite`,
+fixtures), `skills/` (shipped with orca). Home: `config.toml`, `system-prompt.md`, `mcp.json`, `usage.jsonl`, `archive.sqlite`,
 `plugins/`, `skills/`, `global/<plugin>/`, `bubbles/<id>/`, `conversations/<id>/{meta.json, transcript/, inbox/,
 runs/, logs/, daemon/, host/, data/, images/}`, `worktrees/<conversation>/<branch>`, `.runtime/`.
 
