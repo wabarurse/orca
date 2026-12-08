@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
+import { release } from "node:os";
 import { join } from "node:path";
-import { behavior, bubbleDir, listPages, memoryNodes, overviewText, readBubble, renderHits, renderIndex, renderPages, searchNodes } from "./bubbles";
+import { bubbleDir, listPages, memoryNodes, overviewText, readBubble, renderHits, renderIndex, renderPages, searchNodes } from "./bubbles";
 import { listConversations, readConversation } from "./conversations";
 import { discoverSkills, repositoryInstructions, SKILL_RESULT_LIMIT } from "./instructions";
 import type { Role } from "./types";
@@ -11,14 +13,22 @@ function lookup(nodes: Parameters<typeof searchNodes>[0], query: string): string
   return best < 4 ? "" : renderHits(hits.filter(hit => hit.score >= best * 0.6));
 }
 
+async function gitBranch(cwd: string): Promise<string> {
+  if (!existsSync(cwd)) return "none";
+  const proc = Bun.spawn(["git", "branch", "--show-current"], { cwd, stdout: "pipe", stderr: "ignore", stdin: "ignore" });
+  const out = (await new Response(proc.stdout).text()).trim();
+  return await proc.exited === 0 && out.length > 0 ? out : "none";
+}
+
+async function environment(cwd: string): Promise<string> {
+  return [`Working directory: ${cwd}`, `Git branch: ${await gitBranch(cwd)}`, `Platform: ${process.platform} ${release()}`, `Date: ${new Date().toISOString().slice(0, 10)}`].join("\n");
+}
+
 export async function referenceSections(input: { conversation: string; role: Role; cwd: string; trusted: boolean; pluginSkills: string[]; query: string }): Promise<Record<string, string>> {
   const sections: Record<string, string> = {};
   const meta = await readConversation(input.conversation);
   const bubble = meta === null || meta.bubble === null ? null : await readBubble(meta.bubble);
-  const user = await behavior({ kind: "user" });
-  const local = bubble === null ? [] : await behavior({ kind: "bubble", bubble: bubble.id });
-  const line = (l: { text: string; confidence: string }): string => `- ${l.text}${l.confidence === "tentative" ? " (tentative)" : ""}`;
-  if (user.length > 0 || local.length > 0) sections.behavior = ["How the user wants agents to act (follow it):", ...user.map(line), ...local.map(line)].join("\n");
+  sections.environment = await environment(input.cwd);
   if (bubble !== null) {
     const [nodes, pages] = await Promise.all([memoryNodes(bubble.id), listPages(bubble.id)]);
     const others = (await listConversations()).filter(c => c.bubble === bubble.id && c.id !== input.conversation);

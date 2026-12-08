@@ -15,6 +15,7 @@ import { runMcp } from "./mcp";
 import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, USAGE } from "./guide";
 import { runPlugin } from "./plugin";
 import { runSpans } from "./spans";
+import { runPrompt } from "./prompt";
 import { findBubble, joinBubble, listBubbles, mergeBubbles, removeUnusedBubble, renderMerge, setBubbleDirectory } from "../core/bubbles";
 import { deleteEverywhere } from "../core/sync/client";
 import { runSync } from "./sync";
@@ -170,6 +171,7 @@ export async function main(argv: string[]): Promise<number> {
     return 0;
   }
   if (command === "list") { for (const c of await listConversations()) out(`${c.id}  ${c.name.padEnd(16)} ${c.directory}\n`); return 0; }
+  if (command === "prompt") return runPrompt(args, out);
   if (command === "mcp") return runMcp(args, line => { out(`${line}\n`); });
   if (command === "sync") return runSync(args, out, ask, process.stdin.isTTY === true);
   if (command === "plugin") return runPlugin(args, out, ask, process.stdin.isTTY === true);

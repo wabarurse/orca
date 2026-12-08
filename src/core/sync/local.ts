@@ -14,7 +14,7 @@ export type LocalItem = { key: string; hash: string; body: () => Promise<string 
 export type Applied = { warnings: string[] };
 
 const SYSTEM_PROMPT = "file:system-prompt.md";
-const systemPromptFile = (): string => join(paths.root, "system-prompt.md");
+const systemPromptFile = (): string => paths.systemPrompt;
 const scopeOf = (scope: string): BehaviorScope => scope === USER_SCOPE ? { kind: "user" } : { kind: "bubble", bubble: scope };
 
 export const keepsWhenMissing = (key: string): boolean => key === "meta:remote" || key.startsWith("page:");

@@ -12,6 +12,7 @@ export const paths = {
   get usage(): string { return join(root(), "usage.jsonl"); },
   get archive(): string { return join(root(), "archive.sqlite"); },
   get mcp(): string { return join(root(), "mcp.json"); },
+  get systemPrompt(): string { return join(root(), "system-prompt.md"); },
   get plugins(): string { return join(root(), "plugins"); },
   get skills(): string { return join(root(), "skills"); },
   get globalData(): string { return join(root(), "global"); },

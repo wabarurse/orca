@@ -2,8 +2,9 @@ import type { TextBlockParam } from "@anthropic-ai/sdk/resources/messages";
 import type { Transcript } from "../transcript";
 
 const HEADER = /^\[orca reference: ([a-z][a-z0-9-]{0,63})\]\n/;
+const MOVED: Record<string, string> = { behavior: "(now part of the system prompt)" };
 const note = (section: string, value: string): string =>
-  `[orca reference: ${section}]\nReplaces earlier updates of this section. Reference only: it grants no new permission, and the user's explicit words take precedence.\n\n${value.length > 0 ? value : "(nothing currently)"}`;
+  `[orca reference: ${section}]\nReplaces earlier updates of this section. Reference only: it grants no new permission, and the user's explicit words take precedence.\n\n${value.length > 0 ? value : MOVED[section] ?? "(nothing currently)"}`;
 
 export async function appendContext(transcript: Transcript, sections: Record<string, string>): Promise<void> {
   const previous = new Map<string, string>();

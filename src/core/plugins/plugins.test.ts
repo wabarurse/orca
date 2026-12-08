@@ -13,7 +13,9 @@ import plugin from "../../test/plugins/example/index";
 import ui from "../../test/plugins/example/ui";
 import { EXAMPLE } from "../../test/plugins";
 import { drainEvents } from "../events";
-import { ensureBubble, setBubblePlugin } from "../bubbles";
+import { ensureBubble, setBehavior, setBubblePlugin } from "../bubbles";
+import { rolePrompt } from "../prompt";
+import { addUserPrompt, composeSystem, ensureUserPrompt, USER_PROMPT_HEADER } from "../system-prompt";
 import { createConversation } from "../conversations";
 import { pending } from "../inbox";
 import { newRun, writeRun } from "../runner/runs";
@@ -70,6 +72,30 @@ describe("loading and enabling plugins", () => {
       const scout = await assembled({ conversation: c.id, agent: "scout-y", bundle: "scout", branch: null, cwd: home.path(), directory: home.path(), trusted: false });
       expect(scout.plugins).toEqual([]);
       expect(scout.system).toBe("scout things");
+    });
+
+    test("the system prompt is the built-in prompt, then system-prompt.md, then behavior lines, then plugin lines", async () => {
+      const prompting = shell("say", { prompt: [{ role: "worker", text: "plugin line" }] });
+      registerBuiltins([{ name: "say", dir: "/x/say", index: async () => ({ default: prompting }), ui: null, background: null }]);
+      await saveConfig({ plugins: ["say"] });
+      const c = await createConversation(home.path(), "order");
+      const ensured = await ensureBubble(c.id);
+      if (!ensured.ok) throw new Error(ensured.error);
+      const at = new Date().toISOString();
+      await setBehavior({ kind: "user" }, { key: "u", text: "user behavior line", confidence: "explicit", source: "", quote: "", at });
+      await setBehavior({ kind: "bubble", bubble: ensured.data.id }, { key: "b", text: "bubble behavior line", confidence: "tentative", source: "", quote: "", at });
+      await ensureUserPrompt();
+      expect(await Bun.file(paths.systemPrompt).text()).toBe(USER_PROMPT_HEADER);
+      await ensureUserPrompt();
+      const added = await addUserPrompt("user prompt line");
+      expect(added.ok).toBe(true);
+      const worker = await assembled({ conversation: c.id, agent: "worker-o", bundle: "worker", branch: null, cwd: home.path(), directory: home.path(), trusted: false });
+      const system = await composeSystem(c.id, worker.parts);
+      const order = [rolePrompt("worker"), "- user prompt line", "- user behavior line", "- bubble behavior line (tentative)", "[say] plugin line"].map(part => system.indexOf(part));
+      expect(order.every(index => index >= 0)).toBe(true);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+      expect(system.startsWith(rolePrompt("worker"))).toBe(true);
+      expect(system).not.toContain("<!--");
     });
 
     test.each([
