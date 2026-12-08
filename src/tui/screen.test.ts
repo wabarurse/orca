@@ -23,24 +23,22 @@ describe("the conversation view", () => {
 
   test("the activity line names the current phase and its elapsed time", () => {
     const model: AgentEvent[] = [{ kind: "span_start", span: open("m", "model", "claude-opus-5-5", 8) }];
-    expect(plain(tail(model, "", 80, NOW, true, null))).toContain(" swimming (8s)");
+    expect(plain(tail(model, "", 80, NOW, true))).toContain(" swimming (8s)");
 
     const call = { id: "t1", name: "bash", input: { command: "bun test src/core" } };
     const tool: AgentEvent[] = [{ kind: "tool_start", call }, { kind: "span_start", span: open("t1", "tool", "bash: bun test src/core", 34) }];
-    const shown = plain(tail(tool, "", 80, NOW, true, null));
+    const shown = plain(tail(tool, "", 80, NOW, true));
     expect(shown).toContain("bun test src/core) (34s)");
     expect(shown).not.toContain("swimming");
 
     const ended: AgentEvent[] = [...model, { kind: "span_end", span: { ...open("m", "model", "claude-opus-5-5", 8), endedAt: at(0), durationMs: 8000, detail: {} } }];
-    expect(plain(tail(ended, "", 80, NOW, true, null))).toContain(" swimming");
+    expect(plain(tail(ended, "", 80, NOW, true))).toContain(" swimming");
   });
 
-  test("while the orchestrator waits for an agent it shows it is swimming, in a turn or between turns, but not an idle wait for input", () => {
-    const busy = plain(tail([{ kind: "span_start", span: open("w", "wait-worker", "worker-fix-x", 72) }], "", 80, NOW, true, null));
-    const between = plain(tail([], "", 80, NOW, false, open("w", "wait-worker", "worker-fix-x", 72)));
-    expect([busy, between].map(line => / swimming \(1m12s\)$/.test(line))).toEqual([true, true]);
-    expect([busy, between].join("\n")).not.toContain("worker-fix-x");
-    expect(tail([], "", 80, NOW, false, open("i", "wait-inbox", "input", 72))).toEqual([]);
+  test("while the orchestrator only waits for agents, input or a process it shows nothing, in a turn or between turns", () => {
+    const waits: OpenSpan["kind"][] = ["wait-worker", "wait-inbox", "wait-process"];
+    expect(waits.map(kind => tail([{ kind: "span_start", span: open("w", kind, "worker-fix-x", 72) }], "", 80, NOW, true))).toEqual([[], [], []]);
+    expect(tail([], "", 80, NOW, false)).toEqual([]);
   });
 
   test("tool calls fold the way the sketch shows; a plugin's fold lists its items, spawned agents get none", () => {
