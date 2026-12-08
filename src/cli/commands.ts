@@ -1,5 +1,5 @@
 import { fail, ok, type Result } from "../config";
-import { rejectsArguments, type CoreCommand, type CommandContext } from "../core/commands";
+import { refusedModel, rejectsArguments, type CoreCommand, type CommandContext } from "../core/commands";
 import { listConversations, readConversation, type Conversation } from "../core/conversations";
 import { ensureDaemon } from "../core/daemon/client";
 import { stopAgents } from "../core/runner/runtime";
@@ -91,7 +91,7 @@ export async function runCommand(c: CoreCommand, args: string[], out: Out, err: 
   const { positional, conversation } = splitArgs(args);
   if (rejectsArguments(c, positional)) { err(`orca: ${c.name} takes no arguments\n`); return 2; }
   const ctx = cliContext(conversation === "" ? null : conversation, process.cwd(), out);
-  if (positional.length === 0 && c.ask !== null) {
+  if (positional.length === 0 && c.ask !== null && c.name !== "model") {
     if (c.ask.kind === "input") { err(`usage: orca ${c.name} ${c.args}\n`); return 2; }
     const listed = await c.ask.choices(ctx);
     if (!listed.ok) { err(`orca: ${listed.error}\n`); return 1; }
@@ -117,7 +117,7 @@ export async function runCommand(c: CoreCommand, args: string[], out: Out, err: 
       process.off("SIGTERM", cancel);
     }
   });
-  if (!done.ok) { err(`orca: ${done.error}\n`); return 1; }
+  if (!done.ok) { err(`orca: ${done.error}\n`); return refusedModel(done.error) ? 2 : 1; }
   out(`${done.data}\n`);
   return 0;
 }

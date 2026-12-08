@@ -86,6 +86,10 @@ What the core is:
   `subagent` spawn takes optional `model` and `effort`, checked before launch (`src/core/agent-model.ts`: account,
   model list, effort levels) and stored in the run record, so a respawn of the branch keeps them unless new ones are
   given; `resolveModel(conversation, model, effort)` gives an agent on its own model only the effort it was given.
+  `/model <id>` (`chooseModel`, `src/core/settings.ts`) saves only an id its account lists (`list` or no argument
+  lists every account's models; a refusal exits 2); `setModel` is the unchecked saver beneath it. `resolveModel`
+  fails before any request when the saved model is an option or command word, or is missing from the provider's
+  fetched list (it is asked again once, 5 s at most), and the turn ends with that error after reading its input.
 - Started once: an agent process holds the storage lock `runs/<agent>.holder` while it runs, and a second process
   for the same agent exits with 70. A run record changes only under `runs/<agent>.json.lock`; the launcher adds the
   runner's handle, the agent its own pid, and a process writes only the record whose `run` id it was started with

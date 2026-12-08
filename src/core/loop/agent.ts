@@ -50,6 +50,18 @@ export async function completeRestarting(provider: Provider, request: CompleteRe
   }
 }
 
+const asError = (reason: unknown): Error => reason instanceof Error ? reason : new Error(String(reason));
+
+export function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = (): void => { reject(asError(signal.reason)); };
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+    work.then(value => { signal.removeEventListener("abort", stop); resolve(value); },
+      (error: unknown) => { signal.removeEventListener("abort", stop); reject(asError(error)); });
+  });
+}
+
 export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> } {
   const seen = new Set<string>();
   for (const entry of setup.transcript.all()) if (entry.type === "message") for (const message of entry.inbox) seen.add(message.id);
@@ -86,16 +98,16 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
   async function boundary(manual: boolean): Promise<Result<Resolved>> {
     setup.signal.throwIfAborted();
     await closeInterrupted(setup.transcript);
-    const loaded = await setup.resolve();
+    const loaded = await abortable(setup.resolve(), setup.signal);
     if (!loaded.ok) return loaded;
     const next = loaded.data;
     if (resolved !== null && next.model !== resolved.model) { failedCompaction = false; window.measured = null; }
     resolved = next;
     window.model = next.model;
     window.contextLimit = next.contextLimit;
-    if (typeof setup.system !== "string") window.system = await setup.system();
+    if (typeof setup.system !== "string") window.system = await abortable(setup.system(), setup.signal);
     const query = [...setup.transcript.chain()].reverse().find(message => message.role === "user" && typeof message.content === "string");
-    await appendContext(setup.transcript, await setup.context(typeof query?.content === "string" ? query.content.slice(-4000) : ""));
+    await appendContext(setup.transcript, await abortable(setup.context(typeof query?.content === "string" ? query.content.slice(-4000) : ""), setup.signal));
     const compacting = Date.now();
     const before = Math.round(budget(window, setup.transcript.chain()));
     let worked = false;
@@ -125,8 +137,8 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
       if (!loaded.ok) return loaded;
       const messages = setup.transcript.chain();
       const estimated = budget(window, messages);
-      const shaped = await beforeRequest(setup.hooks, { system: window.system, messages, tools: window.tools });
-      const delivered = await materialize(setup.conversation, shaped.messages);
+      const shaped = await abortable(beforeRequest(setup.hooks, { system: window.system, messages, tools: window.tools }), setup.signal);
+      const delivered = await abortable(materialize(setup.conversation, shaped.messages), setup.signal);
       return ok({ model: loaded.data, estimated, shaped, delivered });
     } finally { prep.end({}); }
   }

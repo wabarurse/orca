@@ -2,7 +2,7 @@ import { checkAntigravityProfile, forgetAntigravityProfile, selectAntigravityPro
 import { runAntigravity } from "../api/auth/antigravity";
 import { loginAntigravityBrowser, logoutAntigravity } from "../api/auth/antigravity-browser";
 import { accountPatch, accounts, apiKeyProfiles, claudeProfiles, codexProfiles, forgetApiKey, OLLAMA_DEFAULT_URL, parseLogin, saveApiKey, saveOllama, signIn, type Account, type KeyLogin, type OllamaLogin, type ProviderName } from "../api/auth";
-import { providerFor } from "../api/model";
+import { modelNameProblem, providerFor } from "../api/model";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../config";
@@ -12,7 +12,7 @@ import { cancel, checkAntigravityDaemon, compactNow, reloadDaemon } from "./daem
 import { renameConversation } from "./lifecycle";
 import { enabledOf, hostRegistry } from "./host/remote";
 import { chooseRunner, runnerNames } from "./runner/runtime";
-import { accountChoices, effortChoices, fastChoices, learnModel, modelChoices, ollamaNote, selectSubscription, setEffort, setFast, setModel, subscriptionModels, useAccount, type Choice } from "./settings";
+import { accountChoices, chooseModel, effortChoices, everyModelChoice, fastChoices, learnModel, modelChoices, modelListing, MODEL_REFUSED, ollamaNote, selectSubscription, setEffort, setFast, subscriptionModels, useAccount, type Choice } from "./settings";
 import { openTranscript } from "./transcript";
 import { setTrust } from "./trust";
 
@@ -60,14 +60,32 @@ function unsupported(model: string, what: "effort" | "fast"): string | null {
   }
 }
 
+const MODEL_USAGE = "usage: model [model|list]\n  model <model>  switch the chat's model from the next request\n  model list     show every model the signed-in accounts offer; nothing changes\n  model          the same list (TUI: pick one)";
+const MODEL_PICK = "switch model   (/accounts for another provider)";
+
 async function setModelCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
   const wanted = one(args);
-  if (wanted.length === 0) return fail("usage: model <model>");
+  if (wanted === "--help" || wanted === "-h" || wanted === "help") return ok(MODEL_USAGE);
   return withConversation(async conversation => {
-    const saved = await setModel(conversation, wanted);
+    if (wanted.length === 0 || wanted === "list") return modelListing(conversation);
+    const saved = await chooseModel(conversation, wanted);
     return saved.ok ? ok(`model ${wanted} from the next request${await ollamaNote(wanted)}`) : saved;
   })(ctx);
 }
+
+async function modelPick(conversation: Conversation): Promise<Result<Choices>> {
+  if (conversation.antigravity !== null) {
+    const offered = await subscriptionModels(conversation.antigravity);
+    return offered.ok ? ok({ title: MODEL_PICK, choices: offered.data }) : offered;
+  }
+  const model = await modelOf(conversation);
+  const offered: Result<Choice<string>[]> = modelNameProblem(model) === null ? await modelChoices(model) : fail(`${JSON.stringify(model)} is not a model`);
+  if (offered.ok) return ok({ title: MODEL_PICK, choices: offered.data });
+  const every = await everyModelChoice(model);
+  return every.length > 0 ? ok({ title: `switch model   (${JSON.stringify(model)} cannot be used)`, choices: every }) : offered;
+}
+
+export const refusedModel = (error: string): boolean => error.startsWith(MODEL_REFUSED) || error.startsWith("unknown model");
 
 async function effortCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
   const level = one(args);
@@ -231,11 +249,8 @@ const turning = async (conversation: string): Promise<boolean> => (await readSta
 const pick = (choices: (ctx: CommandContext) => Promise<Result<Choices>>): Ask => ({ kind: "pick", choices });
 
 export const COMMANDS: CoreCommand[] = [
-  { name: "model", args: "[model]", description: "switch the chat's model", scoped: true, run: setModelCommand,
-    ask: pick(withConversation(async conversation => {
-      const offered = conversation.antigravity === null ? await modelChoices(await modelOf(conversation)) : await subscriptionModels(conversation.antigravity);
-      return offered.ok ? ok({ title: "switch model   (/accounts for another provider)", choices: offered.data }) : offered;
-    })) },
+  { name: "model", args: "[model|list]", description: "switch the chat's model; list shows every available model", scoped: true, run: setModelCommand,
+    ask: pick(withConversation(modelPick)) },
   { name: "effort", args: "[level|default]", description: "set the reasoning effort for the chat's model", scoped: true, run: effortCommand,
     ask: pick(withConversation(async conversation => {
       if (conversation.antigravity !== null) return fail("Google manages reasoning effort for this chat. Use /model to choose a model.");

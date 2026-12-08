@@ -8,14 +8,14 @@ import { fail, loadConfig, ok, paths, saveConfig } from "../config";
 import { ensureBubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
 import { command, COMMANDS, commandUsage, type CommandContext } from "../core/commands";
-import { createConversation, markDeleting, readConversation } from "../core/conversations";
+import { createConversation, markDeleting, readConversation, saveConversation } from "../core/conversations";
 import { pending } from "../core/inbox";
 import { withInstallation } from "../core/install/installation";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
 import { closedPort, fakeOllama } from "../test/ollama";
 import { EXAMPLE } from "../test/plugins";
-import type { ProviderName } from "../api/auth";
+import { saveApiKey, type ProviderName } from "../api/auth";
 import { defaultModel, modelChoices } from "../core/settings";
 import { cliContext, runCommand } from "./commands";
 import { agentGuide, USAGE } from "./guide";
@@ -446,7 +446,11 @@ describe("API-key accounts", () => {
         { value: "acme/coder", label: "acme/coder", detail: "openrouter", current: true },
       ]));
       expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request"));
-      expect(await run("model")(["acme/retired"], ctx(""))).toEqual(ok("model acme/retired from the next request"));
+      expect(await run("model")(["acme/retired"], ctx(""))).toEqual(fail("model not changed: \"acme/retired\" is not a model of openrouter:work, which offers acme/fresh:free, acme/coder. orca model list shows the available models."));
+      const kept = await readConversation(chat.id);
+      if (kept === null) throw new Error("the chat is gone");
+      expect(kept.model).toBe("acme/coder");
+      await saveConversation({ ...kept, model: "acme/retired" });
       expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request; acme/retired is not in this key's model list, pick one with /model"));
       expect(await run("model")(["acme/coder"], ctx(""))).toEqual(ok("model acme/coder from the next request"));
       expect(await run("effort")(["high"], ctx(""))).toEqual(fail("OpenRouter accounts do not support reasoning effort. Use /model to choose a model."));
@@ -460,6 +464,60 @@ describe("API-key accounts", () => {
     expect(messages.at(-1)).toBe("removed API-key account openrouter:work\n");
     expect(await runCommand(logout, ["openrouter", "work", "--conversation", chat.id], write, write)).toBe(1);
     expect(messages.at(-1)).toContain("no API-key account openrouter:work");
+  });
+
+  test("orca model saves only a model an account offers: options, command words and unknown ids exit 2 and change nothing, list and no argument only list, --help prints usage", async () => {
+    const model = command("model");
+    if (model === null) throw new Error("missing model command");
+    const chat = await createConversation(home.path(), "model");
+    const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+      async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+        if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
+          { id: "acme/fresh:free", supported_parameters: ["tools"] },
+          { id: "acme/coder", context_length: 100000, supported_parameters: ["tools"] },
+        ] });
+        return new Response("unexpected", { status: 500 });
+      }, { preconnect: fetch.preconnect },
+    ));
+    try {
+      expect(await saveApiKey("openrouter", "work", "sk-or-test", async () => Response.json({ data: {} }), null)).toEqual(ok(null));
+      await saveConfig({ openrouterAccount: "work" });
+      const said: string[] = [];
+      const write = (text: string) => { said.push(text); };
+      const orca = async (args: string[]): Promise<{ code: number; text: string; model: string | null }> => {
+        said.length = 0;
+        const code = await runCommand(model, [...args, "--conversation", chat.id], write, write);
+        return { code, text: said.join(""), model: (await readConversation(chat.id))?.model ?? null };
+      };
+      const before = (await readConversation(chat.id))?.model ?? null;
+      for (const refused of ["--all", "--list", "-x", "acme/retired", "gpt-not-a-model", "two words"]) {
+        const done = await orca([refused]);
+        expect(done.code).toBe(2);
+        expect(done.text).toStartWith(`orca: model not changed: ${JSON.stringify(refused)}`);
+        expect(done.model).toBe(before);
+      }
+      for (const usage of ["--help", "-h", "help"]) {
+        const done = await orca([usage]);
+        expect(done.code).toBe(0);
+        expect(done.text).toStartWith("usage: model [model|list]");
+        expect(done.model).toBe(before);
+      }
+      for (const listing of [["list"], []]) {
+        const done = await orca(listing);
+        expect(done.code).toBe(0);
+        expect(done.text).toContain("openrouter:work: acme/fresh:free, acme/coder\n");
+        expect(done.text).toContain("is not one of these; orca model <model> switches");
+        expect(done.model).toBe(before);
+      }
+      expect(await orca(["acme/coder"])).toEqual({ code: 0, text: "model acme/coder from the next request\n", model: "acme/coder" });
+      const listed = (await orca(["list"])).text;
+      expect(listed).toContain("openrouter:work: acme/fresh:free, acme/coder (current)\n");
+      expect(listed).toEndWith("\norca model <model> switches\n");
+      const logout = command("logout");
+      if (logout === null) throw new Error("missing logout command");
+      expect(await runCommand(logout, ["openrouter", "work", "--conversation", chat.id], write, write)).toBe(0);
+    } finally { mock.mockRestore(); }
   });
 
   test("login ollama asks for the address (default localhost), selects the account, /model lists installed models live and warns about a small context; logout removes it", async () => {
