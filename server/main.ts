@@ -91,7 +91,8 @@ async function main(argv: string[]): Promise<number> {
   const env = Env.safeParse(process.env);
   if (!env.success) { process.stderr.write(`${env.error.issues.map(i => i.message).join("\n")}\n`); return 2; }
   const sql = new SQL(env.data.DATABASE_URL);
-  await migrate(sql);
+  const migrated = await migrate(sql);
+  if (migrated.length > 0) log(`migrations applied: ${migrated.join(", ")}\n`);
   const [command, action, name] = argv;
   if (command === "device" && action === "add" && name !== undefined) { log(`pairing code for ${name} (valid 10 minutes): ${await addPairing(sql, name)}\n`); return 0; }
   if (command === "device" && action === "list") { for (const d of await listDevices(sql)) log(`${d.id}  ${d.name.padEnd(20)} ${d.revoked ? "revoked" : `last seen ${d.last_seen ?? "never"}`}\n`); return 0; }

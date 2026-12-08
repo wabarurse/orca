@@ -10,8 +10,10 @@ orca (laptop, desktop) ──Tailscale──▶ tailscale serve ──▶ 127.0.
 ```
 
 Storage is the shared `infra-postgres` (repo `0x2e82a-infra`): its own `orca` role and database. Plugin tarballs are
-kept in Postgres too (`bytea`, 50 MiB cap each), so no MinIO bucket is needed. The server runs its migrations at
-startup.
+kept in Postgres too (`bytea`, 50 MiB cap each), so no MinIO bucket is needed. At startup the server applies
+the plain SQL files in `server/migrations/` (`0001_init.sql`, ...) in filename order, each unapplied one in its own
+transaction, and records it in `schema_migrations`. Add a schema change as the next numbered file; never edit an
+applied one.
 
 ## Deploy on 0x2e82a (Dokploy)
 

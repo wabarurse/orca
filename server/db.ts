@@ -1,5 +1,7 @@
 import type { SQL, TransactionSQL } from "bun";
 import { createHash, randomBytes } from "node:crypto";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { z } from "zod";
 import { BATCH_BYTES, SKEW_MS, TOMBSTONE_DAYS, stampMs, wins, type BubbleRow, type Item, type SyncResponse } from "../src/core/sync/items";
 
@@ -7,6 +9,7 @@ export type Db = SQL;
 export type Device = { id: string; name: string };
 type Tx = SQL | TransactionSQL;
 
+const MIGRATIONS_DIR = join(import.meta.dir, "migrations");
 const ITEM_MAX = 9 * 1024 * 1024, SNAPSHOT_DAYS = 14;
 const num = z.coerce.number();
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
@@ -19,29 +22,23 @@ async function rows<T>(schema: z.ZodType<T>, query: Promise<unknown>): Promise<T
   return z.array(schema).parse(await query);
 }
 
-const MIGRATIONS = [
-  `create table devices (id text primary key, name text not null unique, token_sha256 text not null unique, created_at timestamptz not null default now(), last_seen timestamptz, revoked_at timestamptz);
-   create table pairings (code_sha256 text primary key, device_name text not null, expires_at timestamptz not null);
-   create table bubbles (id text primary key, name text not null default '', rev bigint not null default 0, purged_rev bigint not null default 0, created_at timestamptz not null default now(), deleted_at timestamptz);
-   create table items (bubble_id text not null references bubbles(id) on delete cascade, key text not null, stamp text not null, rev bigint not null, deleted boolean not null, hash text not null, body text, size integer not null, device_id text not null, updated_at timestamptz not null default now(), primary key (bubble_id, key));
-   create index items_rev on items (bubble_id, rev);
-   create table plugins (name text primary key, hash text not null, stamp text not null, device_id text not null);
-   create table plugin_blobs (name text not null, hash text not null, tarball bytea not null, size integer not null, created_at timestamptz not null default now(), replaced_at timestamptz, primary key (name, hash));
-   create table cursors (device_id text not null, scope text not null, rev bigint not null, synced_at timestamptz not null default now(), primary key (device_id, scope));
-   create table snapshots (id bigserial primary key, taken_at timestamptz not null default now(), reason text not null, payload jsonb not null);`,
-];
-
-export async function migrate(sql: Db): Promise<void> {
-  await sql.begin(async tx => {
-    await tx`select pg_advisory_xact_lock(4207)`;
-    await tx`create table if not exists schema_migrations (version integer primary key, applied_at timestamptz not null default now())`;
-    const done = new Set((await rows(z.object({ version: num }), tx`select version from schema_migrations`)).map(r => r.version));
-    for (const [n, text] of MIGRATIONS.entries()) {
-      if (done.has(n + 1)) continue;
+export async function migrate(sql: Db, dir = MIGRATIONS_DIR): Promise<string[]> {
+  await sql`create table if not exists schema_migrations (filename text primary key, applied_at timestamptz not null default now())`;
+  const files = (await readdir(dir)).filter(name => /^\d{4}_[a-z0-9_]+\.sql$/.test(name)).sort();
+  const applied: string[] = [];
+  for (const file of files) {
+    const text = await Bun.file(join(dir, file)).text();
+    const ran = await sql.begin(async tx => {
+      await tx`select pg_advisory_xact_lock(4207)`;
+      const [done] = await rows(z.object({ filename: z.string() }), tx`select filename from schema_migrations where filename = ${file}`);
+      if (done !== undefined) return false;
       await tx.unsafe(text);
-      await tx`insert into schema_migrations (version) values (${n + 1})`;
-    }
-  });
+      await tx`insert into schema_migrations (filename) values (${file})`;
+      return true;
+    });
+    if (ran) applied.push(file);
+  }
+  return applied;
 }
 
 export async function authenticate(sql: Db, token: string): Promise<Device | null> {
