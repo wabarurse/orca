@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { errorCode, fail, ok, type Result } from "../../config";
 import { updateCommand, type Env, type UpdateCommand } from "./command";
 import { withGitCredentials } from "./git-credentials";
-import { BINARY, owned, prepareArtifact, withInstallation } from "./installation";
+import { BINARY, owned, prepareArtifact, withInstallation, type Kind } from "./installation";
 import { pruneBuildScratch } from "./storage";
 
 export const HARNESS_ORIGIN = "https://github.com/wabarurse/orca.git";
@@ -21,7 +21,7 @@ function updateEnvironment(app: string, home: string): Env {
 }
 
 async function directory(path: string): Promise<Result<null>> {
-  const found = await owned(path, true);
+  const found = await owned(path, "directory");
   if (!found.ok) return found;
   return found.data === null ? fail(`missing harness installation at ${path}; install it first with: curl -fsSL https://raw.githubusercontent.com/wabarurse/orca/main/install.sh | sh`) : ok(null);
 }
@@ -29,7 +29,7 @@ async function directory(path: string): Promise<Result<null>> {
 async function safeGitTree(path: string): Promise<Result<null>> {
   for (const entry of await readdir(path, { withFileTypes: true })) {
     const child = join(path, entry.name);
-    const found = await owned(child, entry.isDirectory());
+    const found = await owned(child, entry.isDirectory() ? "directory" : "linked-file");
     if (!found.ok) return found;
     if (entry.isDirectory()) {
       const nested = await safeGitTree(child);
@@ -49,7 +49,7 @@ async function appDirectory(home: string): Promise<Result<string>> {
   const tree = await safeGitTree(join(app, ".git"));
   if (!tree.ok) return tree;
   for (const name of ["commondir", "objects/info/alternates", "objects/info/http-alternates"]) {
-    const found = await owned(join(app, ".git", name), false);
+    const found = await owned(join(app, ".git", name), "linked-file");
     if (!found.ok) return found;
     if (found.data !== null) return fail(`shared/alternate git storage is not a dedicated clone: ${name}`);
   }
@@ -57,9 +57,9 @@ async function appDirectory(home: string): Promise<Result<string>> {
 }
 
 async function safeBuildPaths(pkg: string): Promise<Result<null>> {
-  const checks: [string, boolean][] = [[join(pkg, "node_modules"), true], [join(pkg, "package.json"), false], [join(pkg, "bun.lock"), false], [join(pkg, "bunfig.toml"), false], [join(pkg, "dist"), true], [join(pkg, "dist", BINARY), false]];
-  for (const [path, dir] of checks) {
-    const found = await owned(path, dir);
+  const checks: [string, Kind][] = [[join(pkg, "node_modules"), "directory"], [join(pkg, "package.json"), "file"], [join(pkg, "bun.lock"), "file"], [join(pkg, "bunfig.toml"), "file"], [join(pkg, "dist"), "directory"], [join(pkg, "dist", BINARY), "file"]];
+  for (const [path, kind] of checks) {
+    const found = await owned(path, kind);
     if (!found.ok) return found;
   }
   return ok(null);

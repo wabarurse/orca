@@ -15,19 +15,28 @@ async function stat(path: string): Promise<Result<Stats | null>> {
   try { return ok(await lstat(path)); } catch (error) { return errorCode(error) === "ENOENT" ? ok(null) : fail(errorMessage(error)); }
 }
 
-export async function owned(path: string, directory: boolean): Promise<Result<Stats | null>> {
+export type Kind = "directory" | "file" | "linked-file";
+
+function unsafe(s: Stats, kind: Kind): string | null {
+  const uid = process.getuid?.();
+  if (s.isSymbolicLink()) return "is a symlink";
+  if (kind === "directory" && !s.isDirectory()) return "not a directory";
+  if (kind !== "directory" && !s.isFile()) return "not a regular file";
+  if (kind === "file" && s.nlink !== 1) return `hard-linked (nlink ${s.nlink})`;
+  if (s.uid !== uid) return `owned by uid ${s.uid}, not you (uid ${uid ?? "unknown"})`;
+  if ((s.mode & 0o022) !== 0) return `group/world writable (mode ${(s.mode & 0o777).toString(8)})`;
+  return null;
+}
+
+export async function owned(path: string, kind: Kind): Promise<Result<Stats | null>> {
   const found = await stat(path);
   if (!found.ok || found.data === null) return found;
-  const s = found.data;
-  const shape = directory ? s.isDirectory() : s.isFile() && s.nlink === 1;
-  if (s.isSymbolicLink() || !shape || s.uid !== process.getuid?.() || (s.mode & 0o022) !== 0) {
-    return fail(`refusing unsafe ${directory ? "directory" : "file"}: ${path} (must be owned by you, not a symlink, and not group/world writable)`);
-  }
-  return found;
+  const problem = unsafe(found.data, kind);
+  return problem === null ? found : fail(`refusing unsafe ${kind === "directory" ? "directory" : "file"}: ${path} (${problem})`);
 }
 
 async function ensureDirectory(path: string): Promise<Result<null>> {
-  const found = await owned(path, true);
+  const found = await owned(path, "directory");
   if (!found.ok) return found;
   if (found.data === null) await mkdir(path, { mode: 0o755 });
   return ok(null);
@@ -35,7 +44,7 @@ async function ensureDirectory(path: string): Promise<Result<null>> {
 
 async function previous(bin: string): Promise<Result<string | null>> {
   const target = join(bin, BINARY), receipt = join(bin, RECEIPT);
-  const executable = await owned(target, false), record = await owned(receipt, false);
+  const executable = await owned(target, "file"), record = await owned(receipt, "file");
   if (!executable.ok) return executable;
   if (!record.ok) return record;
   if (executable.data === null && record.data === null) return ok(null);
@@ -52,11 +61,11 @@ export type Installation = { target: string; replace: (source: string) => Promis
 export async function withInstallation<T>(home: string, requireExisting: boolean, body: (installation: Installation) => Promise<Result<T>>): Promise<Result<T>> {
   if (process.platform === "win32") return fail("installation requires macos or linux");
   const root = await realpath(home);
-  const rootOwned = await owned(root, true);
+  const rootOwned = await owned(root, "directory");
   if (!rootOwned.ok) return rootOwned;
   for (const path of [join(root, ".local"), join(root, ".local", "bin")]) {
     if (requireExisting) {
-      const found = await owned(path, true);
+      const found = await owned(path, "directory");
       if (!found.ok) return found;
       if (found.data === null) return fail(`missing installation: ${path}; install with bun run install:local first`);
     } else {
@@ -80,7 +89,7 @@ export async function withInstallation<T>(home: string, requireExisting: boolean
 }
 
 async function replaceBinary(source: string, bin: string, lock: string, before: string | null): Promise<Result<string>> {
-  const sourceStat = await owned(source, false);
+  const sourceStat = await owned(source, "file");
   if (!sourceStat.ok) return sourceStat;
   if (sourceStat.data === null || (sourceStat.data.mode & 0o111) === 0) return fail(`not a compiled executable: ${source}`);
   const staged = join(lock, BINARY);
@@ -105,6 +114,6 @@ export async function prepareArtifact(app: string): Promise<Result<string>> {
   const artifact = join(app, "dist", BINARY);
   const made = await ensureDirectory(dirname(artifact));
   if (!made.ok) return made;
-  const found = await owned(artifact, false);
+  const found = await owned(artifact, "file");
   return found.ok ? ok(artifact) : found;
 }
