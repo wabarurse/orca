@@ -2,7 +2,7 @@ import { runAntigravityChat } from "./antigravity-chat";
 import { rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { provider as loadProvider } from "../api";
-import { catalogLimitEntries, catalogModels, catalogReported, contextWindow, forgetCatalogModels, knownEfforts, modelContextLimit, modelNameProblem, offersModel, prefetchContextLimits, providerFor, validateSettings, type RequestSettings } from "../api/model";
+import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, modelNameProblem, prefetchContextLimits, providerFor, validateSettings, type RequestSettings } from "../api/model";
 import type { Provider } from "../api";
 import { configuredProfile } from "../api/auth";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
@@ -51,17 +51,14 @@ export async function resolveModel(conversation: string, override: string | null
   const scripted = process.env.ORCA_SCRIPTED;
   if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: scriptedProvider(scripted), settings: null, contextLimit: null });
   const problem = modelNameProblem(model);
-  if (problem !== null) return fail(`${unknownModel(model, own)}: ${problem}. ${MODEL_FIX}`);
+  if (problem !== null) return fail(`unknown model ${JSON.stringify(model)}${own ? "" : " saved for this chat"}: ${problem}. ${MODEL_FIX}`);
   const name = providerFor(model);
   const provider = await loadProvider(name, { profile: configuredProfile(config, name) });
   if (!provider.ok) return fail(`model ${JSON.stringify(model)} uses ${name}: ${provider.error} Or choose another model with /model.`);
   const effort = effortOverride ?? (own ? null : meta?.effort ?? null);
   const fast = !own && meta?.fast === true;
   const unsure = contextWindow({}, model).estimated || (effort !== null && !knownEfforts(model).includes(effort)) || fast;
-  const cached = catalogModels(name) !== null;
   await learnCatalog(model, provider.data, unsure);
-  const offered = await offeredWithout(model, provider.data, cached);
-  if (offered !== null) return fail(`${unknownModel(model, own)}: ${provider.data.account ?? name} offers ${someOf(offered)}. ${MODEL_FIX}`);
   return ok({ model, provider: provider.data, settings: requestSettings(model, effort, fast), contextLimit: modelContextLimit(model) ?? null });
 }
 
@@ -71,42 +68,16 @@ const reported = (model: string): boolean => catalogReported(model) || catalogLi
 
 export const MODEL_FIX = "Choose a model with /model (orca model <model>); orca model list shows the available ones.";
 
-const unknownModel = (model: string, own: boolean): string => `unknown model ${JSON.stringify(model)}${own ? "" : " saved for this chat"}`;
-
-const SHOWN_MODELS = 12;
-
-export const someOf = (ids: string[]): string =>
-  ids.length === 0 ? "no models" : `${ids.slice(0, SHOWN_MODELS).join(", ")}${ids.length > SHOWN_MODELS ? ` and ${ids.length - SHOWN_MODELS} more` : ""}`;
-
-async function withinCatalogWait(fetched: Promise<void>): Promise<void> {
+export async function learnCatalog(model: string, provider: Provider, wait: boolean): Promise<boolean> {
+  if (reported(model)) return false;
+  const fetched = prefetchContextLimits(provider);
+  if (!wait) { void fetched; return false; }
   let wake = (): void => undefined;
   const deadline = new Promise<void>(done => { wake = done; });
   const timer = setTimeout(() => wake(), CATALOG_WAIT_MS);
   await Promise.race([fetched, deadline]);
   clearTimeout(timer);
-}
-
-export async function learnCatalog(model: string, provider: Provider, wait: boolean): Promise<boolean> {
-  if (reported(model)) return false;
-  const fetched = prefetchContextLimits(provider);
-  if (!wait) { void fetched; return false; }
-  await withinCatalogWait(fetched);
   return reported(model);
-}
-
-function recognized(model: string, provider: Provider): boolean {
-  if (reported(model) || modelContextLimit(model) !== undefined) return true;
-  const offered = catalogModels(provider.name);
-  return offered === null || offersModel(offered, model);
-}
-
-export async function offeredWithout(model: string, provider: Provider, refresh: boolean): Promise<string[] | null> {
-  if (recognized(model, provider)) return null;
-  if (refresh) {
-    forgetCatalogModels(provider.name);
-    await withinCatalogWait(prefetchContextLimits(provider));
-  }
-  return recognized(model, provider) ? null : catalogModels(provider.name);
 }
 
 export function requestSettings(model: string, effort: string | null, fast: boolean): RequestSettings | null {
@@ -123,6 +94,16 @@ export async function openSession(input: SessionInput): Promise<Result<Session>>
   const opening = spans.begin("prep", "session", null, null);
   try { return await assembleSession(input, spans); }
   finally { opening.end({}); }
+}
+
+async function announce(input: SessionInput, assembled: Assembled, transcript: Transcript, resolved: Result<Resolved>, saved: string): Promise<void> {
+  const role = assembled.bundle.role;
+  const model = resolved.ok ? resolved.data.model : input.model ?? saved;
+  const plugins = assembled.plugins.map(p => p.name);
+  const last = transcript.all().findLast(entry => entry.type === "meta");
+  if (resolved.ok && (last?.type !== "meta" || last.model !== model || last.plugins.join(",") !== plugins.join(",")))
+    await transcript.append({ type: "meta", role, agent: input.agent, model, plugins });
+  input.emit({ kind: "start", agent: input.agent, role, model });
 }
 
 async function assembleSession(input: SessionInput, spans: Spans): Promise<Result<Session>> {
@@ -160,12 +141,7 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
   }
   const resolve = input.resolve ?? (() => resolveModel(input.conversation, input.model, input.effort));
   const resolved = await abortable(resolve(), input.signal).catch((error: unknown): Result<Resolved> => fail(errorMessage(error)));
-  const model = resolved.ok ? resolved.data.model : input.model ?? meta.model ?? config.model;
-  const plugins = assembled.plugins.map(p => p.name);
-  const last = transcript.all().findLast(entry => entry.type === "meta");
-  if (resolved.ok && (last?.type !== "meta" || last.model !== model || last.plugins.join(",") !== plugins.join(",")))
-    await transcript.append({ type: "meta", role: assembled.bundle.role, agent: input.agent, model, plugins });
-  input.emit({ kind: "start", agent: input.agent, role: assembled.bundle.role, model });
+  await announce(input, assembled, transcript, resolved, meta.model ?? config.model);
   const agent = createAgent({
     conversation: input.conversation, agent: input.agent, role: assembled.bundle.role, branch: input.branch, cwd, data, trusted,
     pluginSkills: skills, transcript, tools: assembled.tools, system: () => composeSystem(input.conversation, assembled.parts),

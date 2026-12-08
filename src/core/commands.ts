@@ -12,7 +12,7 @@ import { cancel, checkAntigravityDaemon, compactNow, reloadDaemon } from "./daem
 import { renameConversation } from "./lifecycle";
 import { enabledOf, hostRegistry } from "./host/remote";
 import { chooseRunner, runnerNames } from "./runner/runtime";
-import { accountChoices, chooseModel, effortChoices, everyModelChoice, fastChoices, learnModel, modelChoices, modelListing, MODEL_REFUSED, ollamaNote, selectSubscription, setEffort, setFast, subscriptionModels, useAccount, type Choice } from "./settings";
+import { accountChoices, checkModel, effortChoices, everyModelChoice, fastChoices, learnModel, modelChoices, modelListing, ollamaNote, selectSubscription, setEffort, setFast, setModel, subscriptionModels, useAccount, type Choice } from "./settings";
 import { openTranscript } from "./transcript";
 import { setTrust } from "./trust";
 
@@ -31,9 +31,10 @@ export type CommandContext = {
 
 export type Choices = { title: string; choices: Choice<string>[] };
 export type Ask =
-  | { kind: "pick"; choices: (ctx: CommandContext) => Promise<Result<Choices>> }
+  | { kind: "pick"; choices: (ctx: CommandContext) => Promise<Result<Choices>>; bare: "choices" | "run" }
   | { kind: "input"; prompt: string; initial: (ctx: CommandContext) => Promise<string> };
-export type Run = (args: string[], ctx: CommandContext) => Promise<Result<string>>;
+export type CommandResult = Result<string> | { ok: false; error: string; exit: number };
+export type Run = (args: string[], ctx: CommandContext) => Promise<CommandResult>;
 export type CoreCommand = { name: string; args: string; description: string; scoped: boolean; ask: Ask | null; run: Run | null };
 
 const modelOf = async (conversation: Conversation): Promise<string> => conversation.model ?? (await loadConfig()).model;
@@ -60,17 +61,23 @@ function unsupported(model: string, what: "effort" | "fast"): string | null {
   }
 }
 
-const MODEL_USAGE = "usage: model [model|list]\n  model <model>  switch the chat's model from the next request\n  model list     show every model the signed-in accounts offer; nothing changes\n  model          the same list (TUI: pick one)";
+const MODEL_USAGE = "usage: model [model|list [text]]\n  model <model>      switch the chat's model from the next request\n  model list [text]  show the models of the signed-in accounts (only ids that contain text); nothing changes\n  model              the same list (TUI: pick one)";
 const MODEL_PICK = "switch model   (/accounts for another provider)";
 
-async function setModelCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
+async function setModelCommand(args: string[], ctx: CommandContext): Promise<CommandResult> {
+  const [first = "", ...rest] = args.filter(arg => arg.length > 0);
+  if (rest.length === 0 && (first === "--help" || first === "-h" || first === "help")) return ok(MODEL_USAGE);
+  const found = await ctx.conversation();
+  if (!found.ok) return found;
+  const conversation = found.data;
+  if (first.length === 0 || first === "list") return modelListing(conversation, rest.join(" "));
   const wanted = one(args);
-  if (wanted === "--help" || wanted === "-h" || wanted === "help") return ok(MODEL_USAGE);
-  return withConversation(async conversation => {
-    if (wanted.length === 0 || wanted === "list") return modelListing(conversation);
-    const saved = await chooseModel(conversation, wanted);
-    return saved.ok ? ok(`model ${wanted} from the next request${await ollamaNote(wanted)}`) : saved;
-  })(ctx);
+  if (conversation.antigravity === null) {
+    const checked = await checkModel(wanted);
+    if (!checked.ok) return { ...checked, exit: 2 };
+  }
+  const saved = await setModel(conversation, wanted);
+  return saved.ok ? ok(`model ${wanted} from the next request${await ollamaNote(wanted)}`) : saved;
 }
 
 async function modelPick(conversation: Conversation): Promise<Result<Choices>> {
@@ -84,8 +91,6 @@ async function modelPick(conversation: Conversation): Promise<Result<Choices>> {
   const every = await everyModelChoice(model);
   return every.length > 0 ? ok({ title: `switch model   (${JSON.stringify(model)} cannot be used)`, choices: every }) : offered;
 }
-
-export const refusedModel = (error: string): boolean => error.startsWith(MODEL_REFUSED) || error.startsWith("unknown model");
 
 async function effortCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
   const level = one(args);
@@ -246,11 +251,11 @@ async function clearView(conversation: string): Promise<void> {
 
 const turning = async (conversation: string): Promise<boolean> => (await readStatus(conversation).catch(() => null))?.state === "turn";
 
-const pick = (choices: (ctx: CommandContext) => Promise<Result<Choices>>): Ask => ({ kind: "pick", choices });
+const pick = (choices: (ctx: CommandContext) => Promise<Result<Choices>>): Ask => ({ kind: "pick", choices, bare: "choices" });
 
 export const COMMANDS: CoreCommand[] = [
-  { name: "model", args: "[model|list]", description: "switch the chat's model; list shows every available model", scoped: true, run: setModelCommand,
-    ask: pick(withConversation(modelPick)) },
+  { name: "model", args: "[model|list [text]]", description: "switch the chat's model; list shows the available models", scoped: true, run: setModelCommand,
+    ask: { kind: "pick", choices: withConversation(modelPick), bare: "run" } },
   { name: "effort", args: "[level|default]", description: "set the reasoning effort for the chat's model", scoped: true, run: effortCommand,
     ask: pick(withConversation(async conversation => {
       if (conversation.antigravity !== null) return fail("Google manages reasoning effort for this chat. Use /model to choose a model.");

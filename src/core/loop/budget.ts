@@ -56,6 +56,6 @@ export function fits(window: Window, messages: MessageParam[]): boolean {
 export function requireFits(window: Window, messages: MessageParam[], label: string): void {
   if (fits(window, messages)) return;
   const assumed = contextWindow(window.contextLimit === null ? {} : { contextLimit: window.contextLimit }, window.model);
-  const cause = assumed.estimated ? ` orca does not know the model ${JSON.stringify(window.model)} and assumed a ${assumed.limit}-token window; orca model list shows the available models.` : "";
+  const cause = assumed.estimated ? ` No context window is known for the model ${JSON.stringify(window.model)}, so ${assumed.limit} tokens were assumed.` : "";
   throw new ContextBlocked(`context blocked: ${label} does not fit the model's window with room for a reply; choose a larger model or compact. The transcript is unchanged.${cause}`);
 }

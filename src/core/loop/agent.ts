@@ -1,7 +1,7 @@
 import type { ContentBlock, ContentBlockParam, MessageParam, ToolResultBlockParam } from "@anthropic-ai/sdk/resources/messages";
 import type { CompleteRequest, Provider, Turn } from "../../api";
-import { restartable } from "../../api/errors";
-import type { RequestSettings } from "../../api/model";
+import { ModelRequestError, restartable } from "../../api/errors";
+import { listedWithout, someOf, type RequestSettings } from "../../api/model";
 import { errorMessage, fail, ok, type Result } from "../../config";
 import { emitCore } from "../events";
 import { materialize, withImages } from "../images";
@@ -48,6 +48,14 @@ export async function completeRestarting(provider: Provider, request: CompleteRe
       await Bun.sleep(wait);
     }
   }
+}
+
+export function withModelHint(error: unknown, model: Resolved): unknown {
+  if (!(error instanceof ModelRequestError) || (error.reason !== "model-unavailable" && error.reason !== "invalid-request")) return error;
+  const offered = listedWithout(model.model, model.provider.name);
+  if (offered === null) return error;
+  const account = model.provider.account ?? model.provider.name;
+  return new Error(`${error.message} ${account} does not list ${JSON.stringify(model.model)}; it offers ${someOf(offered)}. If the model is the cause, choose one with /model (orca model <model>); orca model list shows the available ones.`, { cause: error });
 }
 
 const asError = (reason: unknown): Error => reason instanceof Error ? reason : new Error(String(reason));
@@ -164,7 +172,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
       });
     } catch (error) {
       asking.end({ error: cut(errorMessage(error), 200) });
-      throw error;
+      throw withModelHint(error, model);
     }
     asking.end(turn.usage === undefined ? { stop: turn.stop } : { stop: turn.stop, input: turn.usage.input, output: turn.usage.output, cached: turn.usage.cachedInput ?? 0 });
     setup.signal.throwIfAborted();

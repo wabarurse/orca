@@ -42,19 +42,14 @@ export const catalogLimitEntries = (): [string, number][] => [...catalogLimits];
 export function prefetchContextLimits(provider: { name: string; models(): Promise<unknown> }): Promise<void> {
   const known = fetching.get(provider.name);
   if (known !== undefined) return known;
-  const run: Promise<void> = Promise.resolve().then(() => provider.models()).then(ids => {
+  const run = Promise.resolve().then(() => provider.models()).then(ids => {
     if (Array.isArray(ids)) catalogIds.set(provider.name, ids.filter((id): id is string => typeof id === "string"));
-  }, () => { if (fetching.get(provider.name) === run) fetching.delete(provider.name); });
+  }, () => { fetching.delete(provider.name); });
   fetching.set(provider.name, run);
   return run;
 }
 
 export const catalogModels = (provider: string): string[] | null => catalogIds.get(provider) ?? null;
-
-export function forgetCatalogModels(provider: string): void {
-  catalogIds.delete(provider);
-  fetching.delete(provider);
-}
 
 export function clearCatalogLimits(): void {
   catalogLimits.clear();

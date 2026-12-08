@@ -4,18 +4,19 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAntigravityProfiles, selectAntigravityProfile } from "../api/auth/antigravity-profiles";
-import { fail, loadConfig, ok, paths, saveConfig } from "../config";
+import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../config";
 import { ensureBubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
-import { command, COMMANDS, commandUsage, type CommandContext } from "../core/commands";
+import { command, COMMANDS, commandUsage, type Choices, type CommandContext } from "../core/commands";
 import { createConversation, markDeleting, readConversation, saveConversation } from "../core/conversations";
 import { pending } from "../core/inbox";
 import { withInstallation } from "../core/install/installation";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
-import { closedPort, fakeOllama } from "../test/ollama";
+import { closedPort, fakeOllama, type FakeModel } from "../test/ollama";
 import { EXAMPLE } from "../test/plugins";
-import { saveApiKey, type ProviderName } from "../api/auth";
+import { saveOllama, type ProviderName } from "../api/auth";
+import { offersModel } from "../api/model";
 import { defaultModel, modelChoices } from "../core/settings";
 import { cliContext, runCommand } from "./commands";
 import { agentGuide, USAGE } from "./guide";
@@ -446,11 +447,9 @@ describe("API-key accounts", () => {
         { value: "acme/coder", label: "acme/coder", detail: "openrouter", current: true },
       ]));
       expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request"));
-      expect(await run("model")(["acme/retired"], ctx(""))).toEqual(fail("model not changed: \"acme/retired\" is not a model of openrouter:work, which offers acme/fresh:free, acme/coder. orca model list shows the available models."));
-      const kept = await readConversation(chat.id);
-      if (kept === null) throw new Error("the chat is gone");
-      expect(kept.model).toBe("acme/coder");
-      await saveConversation({ ...kept, model: "acme/retired" });
+      expect(await run("model")(["acme/retired"], ctx(""))).toEqual({ ...fail("model not changed: \"acme/retired\" is not a model of openrouter:work, which offers acme/fresh:free, acme/coder. orca model list shows the available models."), exit: 2 });
+      expect((await readConversation(chat.id))?.model).toBe("acme/coder");
+      await savedOn(chat.id, "acme/retired");
       expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request; acme/retired is not in this key's model list, pick one with /model"));
       expect(await run("model")(["acme/coder"], ctx(""))).toEqual(ok("model acme/coder from the next request"));
       expect(await run("effort")(["high"], ctx(""))).toEqual(fail("OpenRouter accounts do not support reasoning effort. Use /model to choose a model."));
@@ -464,60 +463,6 @@ describe("API-key accounts", () => {
     expect(messages.at(-1)).toBe("removed API-key account openrouter:work\n");
     expect(await runCommand(logout, ["openrouter", "work", "--conversation", chat.id], write, write)).toBe(1);
     expect(messages.at(-1)).toContain("no API-key account openrouter:work");
-  });
-
-  test("orca model saves only a model an account offers: options, command words and unknown ids exit 2 and change nothing, list and no argument only list, --help prints usage", async () => {
-    const model = command("model");
-    if (model === null) throw new Error("missing model command");
-    const chat = await createConversation(home.path(), "model");
-    const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
-      async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-        const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-        if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
-          { id: "acme/fresh:free", supported_parameters: ["tools"] },
-          { id: "acme/coder", context_length: 100000, supported_parameters: ["tools"] },
-        ] });
-        return new Response("unexpected", { status: 500 });
-      }, { preconnect: fetch.preconnect },
-    ));
-    try {
-      expect(await saveApiKey("openrouter", "work", "sk-or-test", async () => Response.json({ data: {} }), null)).toEqual(ok(null));
-      await saveConfig({ openrouterAccount: "work" });
-      const said: string[] = [];
-      const write = (text: string) => { said.push(text); };
-      const orca = async (args: string[]): Promise<{ code: number; text: string; model: string | null }> => {
-        said.length = 0;
-        const code = await runCommand(model, [...args, "--conversation", chat.id], write, write);
-        return { code, text: said.join(""), model: (await readConversation(chat.id))?.model ?? null };
-      };
-      const before = (await readConversation(chat.id))?.model ?? null;
-      for (const refused of ["--all", "--list", "-x", "acme/retired", "gpt-not-a-model", "two words"]) {
-        const done = await orca([refused]);
-        expect(done.code).toBe(2);
-        expect(done.text).toStartWith(`orca: model not changed: ${JSON.stringify(refused)}`);
-        expect(done.model).toBe(before);
-      }
-      for (const usage of ["--help", "-h", "help"]) {
-        const done = await orca([usage]);
-        expect(done.code).toBe(0);
-        expect(done.text).toStartWith("usage: model [model|list]");
-        expect(done.model).toBe(before);
-      }
-      for (const listing of [["list"], []]) {
-        const done = await orca(listing);
-        expect(done.code).toBe(0);
-        expect(done.text).toContain("openrouter:work: acme/fresh:free, acme/coder\n");
-        expect(done.text).toContain("is not one of these; orca model <model> switches");
-        expect(done.model).toBe(before);
-      }
-      expect(await orca(["acme/coder"])).toEqual({ code: 0, text: "model acme/coder from the next request\n", model: "acme/coder" });
-      const listed = (await orca(["list"])).text;
-      expect(listed).toContain("openrouter:work: acme/fresh:free, acme/coder (current)\n");
-      expect(listed).toEndWith("\norca model <model> switches\n");
-      const logout = command("logout");
-      if (logout === null) throw new Error("missing logout command");
-      expect(await runCommand(logout, ["openrouter", "work", "--conversation", chat.id], write, write)).toBe(0);
-    } finally { mock.mockRestore(); }
   });
 
   test("login ollama asks for the address (default localhost), selects the account, /model lists installed models live and warns about a small context; logout removes it", async () => {
@@ -566,5 +511,118 @@ describe("API-key accounts", () => {
     expect(await runCommand(logout, ["ollama", "home", "--conversation", chat.id], write, write)).toBe(1);
     expect(messages.at(-1)).toContain("no Ollama account ollama:home");
     await saveConfig({ ollamaAccount: "" });
+  });
+});
+
+const INSTALLED: FakeModel[] = [
+  { name: "llama3.1:8b", capabilities: null, numCtx: 65536, maximum: 131072, loaded: null },
+  { name: "qwen3:latest", capabilities: ["completion", "tools"], numCtx: 65536, maximum: 131072, loaded: null },
+  { name: "nomic-embed-text:latest", capabilities: ["embedding"], numCtx: null, maximum: 2048, loaded: null },
+];
+const UNLISTED = "the chat's model \"claude-sonnet-5-5\" is not in these lists; orca model <model> switches\n";
+
+async function savedOn(chat: string, model: string): Promise<void> {
+  const current = await readConversation(chat);
+  if (current === null) throw new Error(`no conversation ${chat}`);
+  await saveConversation({ ...current, model });
+}
+
+async function withOllama(models: FakeModel[], run: () => Promise<void>): Promise<void> {
+  const server = fakeOllama(models, []);
+  try {
+    expect((await saveOllama("home", server.url, fetch, null)).ok).toBe(true);
+    await saveConfig({ ollamaAccount: "home" });
+    await run();
+  } finally { await server.stop(); }
+}
+
+async function orcaModel(chat: string, args: string[]): Promise<{ code: number; text: string; model: string | null }> {
+  const model = command("model");
+  if (model === null) throw new Error("missing model command");
+  const said: string[] = [];
+  const write = (text: string): void => { said.push(text); };
+  const code = await runCommand(model, [...args, "--conversation", chat], write, write);
+  return { code, text: said.join(""), model: (await readConversation(chat))?.model ?? null };
+}
+
+async function modelPicker(chat: string, cwd: string): Promise<Result<Choices>> {
+  const ask = command("model")?.ask ?? null;
+  if (ask === null || ask.kind !== "pick") throw new Error("model has no picker");
+  return ask.choices(cliContext(chat, cwd, () => {}));
+}
+
+describe("orca model", () => {
+  const home = tempHome("cli-model");
+
+  test.each([
+    [["anthropic/claude-sonnet-4.5"], "anthropic/claude-sonnet-4.5", true],
+    [["anthropic/claude-sonnet-4.5"], "anthropic/claude-sonnet-4.5:nitro", true],
+    [["anthropic/claude-sonnet-4.5"], "anthropic/claude-sonnet-4.5:floor", true],
+    [["anthropic/claude-sonnet-4.5"], "anthropic/claude-sonnet-4.5:exacto", true],
+    [["anthropic/claude-sonnet-4.5"], "anthropic/claude-sonnet-4.5:online", true],
+    [["anthropic/claude-sonnet-4.5"], "anthropic/claude-sonnet-4.5:free", false],
+    [["anthropic/claude-sonnet-4.5"], "anthropic/claude-opus-4.5:nitro", false],
+    [["ollama:qwen3:latest"], "ollama:qwen3", true],
+    [["ollama:qwen3:latest"], "ollama:qwen3:latest", true],
+    [["ollama:qwen3:8b"], "ollama:qwen3", false],
+    [["gpt-4o-mini"], "ft:gpt-4o-mini:acme::abc123", true],
+    [["gpt-4o-mini"], "ft:gpt-9:acme::abc123", false],
+    [["claude-opus-4-1-20250805"], "claude-opus-4-1", true],
+    [["claude-opus-4-1-20250805"], "claude-opus-4", false],
+    [[], "gpt-5", false],
+  ] satisfies [string[], string, boolean][])("an account listing %p offers %s: %p", (listed, model, expected) => {
+    expect(offersModel(listed, model)).toBe(expected);
+  });
+
+  test.each(["--all", "--list", "-x", "two words", "ollama:missing", "gpt-not-a-model", "acme/coder"])("orca model %s is refused with exit 2 and the chat keeps its model", async refused => {
+    await withOllama(INSTALLED, async () => {
+      const chat = await createConversation(home.path(), "refused");
+      const done = await orcaModel(chat.id, [refused]);
+      expect({ code: done.code, model: done.model }).toEqual({ code: 2, model: null });
+      expect(done.text).toStartWith(`orca: model not changed: ${JSON.stringify(refused)} `);
+    });
+  });
+
+  test.each(["ollama:llama3.1:8b", "ollama:qwen3:latest", "ollama:qwen3"])("orca model %s is saved: the Ollama server lists it, or lists it as :latest", async accepted => {
+    await withOllama(INSTALLED, async () => {
+      const chat = await createConversation(home.path(), "accepted");
+      const done = await orcaModel(chat.id, [accepted]);
+      expect({ code: done.code, model: done.model }).toEqual({ code: 0, model: accepted });
+    });
+  });
+
+  test("an account whose model list is empty cannot be checked against, so the id is saved", async () => {
+    await withOllama(INSTALLED.filter(model => model.capabilities?.includes("embedding") === true), async () => {
+      const chat = await createConversation(home.path(), "empty");
+      const done = await orcaModel(chat.id, ["ollama:phi4"]);
+      expect({ code: done.code, model: done.model }).toEqual({ code: 0, model: "ollama:phi4" });
+    });
+  });
+
+  test("--help prints usage; list and no argument print the signed-in accounts' models, list <text> only the matching ids, and none of them changes the chat", async () => {
+    await withOllama(INSTALLED, async () => {
+      const chat = await createConversation(home.path(), "listing");
+      const help = await orcaModel(chat.id, ["--help"]);
+      expect({ code: help.code, model: help.model }).toEqual({ code: 0, model: null });
+      expect(help.text).toStartWith("usage: model [model|list [text]]\n");
+      const all = { code: 0, text: `ollama:home\n  ollama:llama3.1:8b\n  ollama:qwen3:latest\n${UNLISTED}`, model: null };
+      expect(await orcaModel(chat.id, ["list"])).toEqual(all);
+      expect(await orcaModel(chat.id, [])).toEqual(all);
+      expect(await orcaModel(chat.id, ["list", "qwen"])).toEqual({ code: 0, text: `ollama:home\n  ollama:qwen3:latest\n${UNLISTED}`, model: null });
+      expect(await orcaModel(chat.id, ["ollama:qwen3:latest"])).toEqual({ code: 0, text: "model ollama:qwen3:latest from the next request\n", model: "ollama:qwen3:latest" });
+      expect((await orcaModel(chat.id, ["list"])).text).toBe("ollama:home\n  ollama:llama3.1:8b\n  ollama:qwen3:latest (current)\norca model <model> switches\n");
+    });
+  });
+
+  test("a chat saved on something that is not a model is offered every signed-in account's models by the picker, and picking one recovers it", async () => {
+    await withOllama(INSTALLED, async () => {
+      const chat = await createConversation(home.path(), "broken");
+      await savedOn(chat.id, "list");
+      expect(await modelPicker(chat.id, home.path())).toEqual(ok({ title: "switch model   (\"list\" cannot be used)", choices: [
+        { value: "ollama:llama3.1:8b", label: "ollama:llama3.1:8b", detail: "ollama:home", current: false },
+        { value: "ollama:qwen3:latest", label: "ollama:qwen3:latest", detail: "ollama:home", current: false },
+      ] }));
+      expect(await orcaModel(chat.id, ["ollama:llama3.1:8b"])).toEqual({ code: 0, text: "model ollama:llama3.1:8b from the next request\n", model: "ollama:llama3.1:8b" });
+    });
   });
 });

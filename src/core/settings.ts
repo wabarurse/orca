@@ -1,14 +1,14 @@
 import { antigravityModels } from "../api/antigravity-models";
 import { checkAntigravityProfile, readAntigravityProfiles } from "../api/auth/antigravity-profiles";
-import { provider } from "../api";
+import { provider, type Provider } from "../api";
 import { accountPatch, accounts, configuredProfile, readApiKey, readOllamaUrl, type Account, type ProviderName } from "../api/auth";
-import { modelCapabilities, modelContextLimit, modelNameProblem, offersModel, OLLAMA_PREFIX, providerFor } from "../api/model";
+import { modelCapabilities, modelContextLimit, modelNameProblem, offersModel, OLLAMA_PREFIX, providerFor, someOf } from "../api/model";
 import { contextWarning, ollamaModel, ollamaToolSupport } from "../api/ollama";
 import { errorMessage, loadConfig, ok, fail, paths, saveConfig, type Result } from "../config";
 import { busy } from "./daemon/client";
 import { readConversation, saveConversation, type Conversation } from "./conversations";
 import { withStorageLock } from "./lock";
-import { learnCatalog, someOf } from "./session";
+import { learnCatalog } from "./session";
 
 export type Choice<T> = { value: T; label: string; detail: string; current: boolean };
 
@@ -26,70 +26,82 @@ export async function selectedAccount(model: string): Promise<{ provider: Provid
   return { provider: name, profile: configured.length > 0 ? configured : "default" };
 }
 
-type Listed = { provider: ProviderName; account: string; ids: string[] };
+type Listed = { account: string; ids: Result<string[]> };
 
 const PROVIDERS: readonly ProviderName[] = ["anthropic", "openai", "openrouter", "ollama"];
+export const MODEL_LIST_WAIT_MS = 15_000;
 
-async function listedBy(name: ProviderName): Promise<Result<Listed>> {
-  const loaded = await provider(name, { profile: configuredProfile(await loadConfig(), name) });
-  if (!loaded.ok) return loaded;
-  const account = loaded.data.account ?? name;
-  return loaded.data.models().then(
-    (ids): Result<Listed> => ok({ provider: name, account, ids }),
-    (error: unknown): Result<Listed> => fail(`${account} did not list its models: ${errorMessage(error)}`));
+async function listModels(loaded: Provider): Promise<Result<string[]>> {
+  const late = Promise.withResolvers<Result<string[]>>();
+  const timer = setTimeout(() => { late.resolve(fail(`no model list after ${MODEL_LIST_WAIT_MS / 1000} s`)); }, MODEL_LIST_WAIT_MS);
+  const listed = loaded.models().then((ids): Result<string[]> => ok(ids), (error: unknown): Result<string[]> => fail(errorMessage(error)));
+  const result = await Promise.race([listed, late.promise]);
+  clearTimeout(timer);
+  return result;
 }
 
-async function everyModel(): Promise<{ listed: Listed[]; missing: string[] }> {
-  const all = await Promise.all(PROVIDERS.map(async name => ({ name, result: await listedBy(name) })));
-  return {
-    listed: all.flatMap(({ result }) => result.ok ? [result.data] : []),
-    missing: all.flatMap(({ name, result }) => result.ok ? [] : [`${name} (${result.error})`]),
-  };
+async function signedIn(): Promise<Listed[]> {
+  const config = await loadConfig();
+  const all = await Promise.all(PROVIDERS.map(async (name): Promise<Listed[]> => {
+    const loaded = await provider(name, { profile: configuredProfile(config, name) });
+    return loaded.ok ? [{ account: loaded.data.account ?? name, ids: await listModels(loaded.data) }] : [];
+  }));
+  return all.flat();
 }
 
-export const MODEL_REFUSED = "model not changed: ";
 const MODEL_LIST_HINT = "orca model list shows the available models.";
+const refused = (model: string, why: string): Result<string> => fail(`model not changed: ${JSON.stringify(model)} ${why}`);
 
 export async function checkModel(model: string): Promise<Result<string>> {
   const problem = modelNameProblem(model);
-  if (problem !== null) return fail(`${MODEL_REFUSED}${JSON.stringify(model)} is not a model (${problem}). ${MODEL_LIST_HINT}`);
+  if (problem !== null) return refused(model, `is not a model (${problem}). ${MODEL_LIST_HINT}`);
   const scripted = process.env.ORCA_SCRIPTED;
   if (scripted !== undefined && scripted.length > 0) return ok(model);
   const name = providerFor(model);
   const loaded = await provider(name, { profile: configuredProfile(await loadConfig(), name) });
-  if (!loaded.ok) return fail(`${MODEL_REFUSED}${JSON.stringify(model)} would use ${name}, and ${loaded.error} ${MODEL_LIST_HINT}`);
+  if (!loaded.ok) return refused(model, `would use ${name}, and ${loaded.error} ${MODEL_LIST_HINT}`);
+  if (modelContextLimit(model) !== undefined) return ok(model);
   const account = loaded.data.account ?? name;
-  const listed = await loaded.data.models().then((ids): Result<string[]> => ok(ids), (error: unknown): Result<string[]> => fail(errorMessage(error)));
-  if (!listed.ok) {
-    if (modelContextLimit(model) !== undefined) return ok(model);
-    return fail(`${MODEL_REFUSED}${JSON.stringify(model)} could not be checked, ${account} did not list its models (${listed.error}).`);
-  }
-  if (offersModel(listed.data, model)) return ok(model);
-  return fail(`${MODEL_REFUSED}${JSON.stringify(model)} is not a model of ${account}, which offers ${someOf(listed.data)}. ${MODEL_LIST_HINT}`);
+  const listed = await listModels(loaded.data);
+  if (!listed.ok) return refused(model, `could not be checked: ${account} did not list its models (${listed.error}).`);
+  if (listed.data.length === 0 || offersModel(listed.data, model)) return ok(model);
+  return refused(model, `is not a model of ${account}, which offers ${someOf(listed.data)}. ${MODEL_LIST_HINT}`);
 }
 
 const SWITCH_HINT = "orca model <model> switches";
+export const LISTED_MODELS = 40;
 
-export async function modelListing(conversation: Conversation): Promise<Result<string>> {
-  if (conversation.antigravity !== null) {
-    const offered = await subscriptionModels(conversation.antigravity);
-    if (!offered.ok) return offered;
-    return ok(`gemini:${conversation.antigravity.profile}: ${offered.data.map(choice => choice.current ? `${choice.value} (current)` : choice.value).join(", ")}\n${SWITCH_HINT}`);
-  }
+function accountLines(account: string, ids: string[], current: string, filter: string): string[] {
+  const matching = ids.filter(id => id.includes(filter));
+  const shown = matching.slice(0, LISTED_MODELS);
+  const kept = matching.includes(current) && !shown.includes(current) ? [...shown, current] : shown;
+  const more = matching.length - kept.length;
+  return [
+    `${account}${ids.length === 0 ? ": no models" : ""}`,
+    ...kept.map(id => `  ${id}${id === current ? " (current)" : ""}`),
+    ...(more > 0 ? [`  and ${more} more; orca model list <text> shows the ids that contain <text>`] : []),
+  ];
+}
+
+async function subscriptionListing(subscription: Subscription): Promise<Result<string>> {
+  const offered = await subscriptionModels(subscription);
+  if (!offered.ok) return offered;
+  return ok([`gemini:${subscription.profile}`, ...offered.data.map(choice => `  ${choice.value}${choice.current ? " (current)" : ""}`), SWITCH_HINT].join("\n"));
+}
+
+export async function modelListing(conversation: Conversation, filter: string): Promise<Result<string>> {
+  if (conversation.antigravity !== null) return subscriptionListing(conversation.antigravity);
   const current = conversation.model ?? (await loadConfig()).model;
-  const { listed, missing } = await everyModel();
-  if (listed.length === 0) return fail(`no account listed its models: ${missing.join("; ")}`);
-  const known = listed.some(l => offersModel(l.ids, current));
-  return ok([
-    ...listed.map(l => `${l.account}: ${l.ids.length > 0 ? l.ids.map(id => id === current ? `${id} (current)` : id).join(", ") : "no models"}`),
-    ...missing.map(reason => `not available: ${reason}`),
-    known ? SWITCH_HINT : `the chat's model ${JSON.stringify(current)} is not one of these; ${SWITCH_HINT}`,
-  ].join("\n"));
+  const accounts = await signedIn();
+  if (accounts.length === 0) return fail("no account is signed in; orca login <provider> signs in");
+  const lines = accounts.flatMap(({ account, ids }) => ids.ok ? accountLines(account, ids.data, current, filter) : [`${account}: no model list (${ids.error})`]);
+  const known = accounts.some(({ ids }) => ids.ok && offersModel(ids.data, current));
+  return ok([...lines, known ? SWITCH_HINT : `the chat's model ${JSON.stringify(current)} is not in these lists; ${SWITCH_HINT}`].join("\n"));
 }
 
 export async function everyModelChoice(current: string): Promise<Choice<string>[]> {
-  const { listed } = await everyModel();
-  return listed.flatMap(l => l.ids.map(id => ({ value: id, label: id, detail: l.account, current: id === current })));
+  const accounts = await signedIn();
+  return accounts.flatMap(({ account, ids }) => ids.ok ? ids.data.map(id => ({ value: id, label: id, detail: account, current: id === current })) : []);
 }
 
 export async function learnModel(model: string): Promise<boolean> {
@@ -184,14 +196,6 @@ export async function selectSubscription(conversation: Conversation, profile: st
   }
   const saved = await saveSubscription(conversation, { profile, model }, signal);
   return saved.ok ? ok(note) : saved;
-}
-
-export async function chooseModel(conversation: Conversation, model: string): Promise<Result<Conversation>> {
-  if (conversation.antigravity === null) {
-    const checked = await checkModel(model);
-    if (!checked.ok) return checked;
-  }
-  return setModel(conversation, model);
 }
 
 export async function setModel(conversation: Conversation, model: string): Promise<Result<Conversation>> {

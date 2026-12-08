@@ -131,6 +131,26 @@ describe("runners and agent launch", () => {
 describe("headless runs", () => {
   const home = tempHome("headless");
 
+  test("a turn whose model cannot be resolved still opens, reads its input and ends failed with that error; an option given as --model is refused before anything is saved", async () => {
+    const chat = await createConversation(home.path(), "unresolved");
+    const error = "unknown model \"list\" saved for this chat: it is a command word, not a model id.";
+    let lines = "";
+    const code = await runHeadless({ prompt: "hello", json: true, model: null, cwd: home.path(), conversation: chat.id, bundle: "orchestrator", yes: false,
+      out: t => { lines += t; }, resolve: async () => fail(error) });
+    expect(code).toBe(1);
+    const Event = z.looseObject({ kind: z.string(), status: z.string().nullable().default(null), error: z.string().nullable().default(null) });
+    const events = lines.trim().split("\n").map(line => Event.parse(JSON.parse(line)));
+    expect(events.filter(e => e.kind === "input" || e.kind === "end").map(e => [e.kind, e.status, e.error])).toEqual([["input", null, null], ["end", "failed", error]]);
+    expect(await pending(chat.id, "orchestrator")).toEqual([]);
+
+    let refusal = "";
+    const refused = await runHeadless({ prompt: "hello", json: false, model: "--help", cwd: home.path(), conversation: chat.id, bundle: "orchestrator", yes: false,
+      out: t => { refusal += t; }, resolve: null });
+    expect(refused).toBe(2);
+    expect(refusal).toBe("--model \"--help\" is not a model: it is an option, not a model id\n");
+    expect((await readConversation(chat.id))?.model).toBeNull();
+  });
+
   test("-p prints the final answer; --json streams every event and ends with the answer", async () => {
     let printed = "";
     const plain = fakeProvider([[text("42")]]);
