@@ -214,9 +214,10 @@ export function earlierItem(hidden: number, cols: number): Item {
   return { kind: "rows", key: EARLIER_KEY, gap: false, rows: [dim(fit(`↑ ${hidden} earlier item${hidden === 1 ? "" : "s"} · scroll up to load them`, Math.max(10, cols - 2)))] };
 }
 
-const SWIMMING: ReadonlySet<SpanKind> = new Set<SpanKind>(["model", "prep", "wait-worker", "wait-inbox", "wait-process"]);
+const SWIMMING: ReadonlySet<SpanKind> = new Set<SpanKind>(["model", "prep"]);
+const WAITING: ReadonlySet<SpanKind> = new Set<SpanKind>(["wait-worker", "wait-inbox", "wait-process"]);
 
-export function tail(events: AgentEvent[], lastDurableText: string, cols: number, now: number, busy: boolean, waiting: OpenSpan | null): string[] {
+export function tail(events: AgentEvent[], lastDurableText: string, cols: number, now: number, busy: boolean): string[] {
   let text = "";
   const running = new Map<string, ToolCall>();
   const open = new Map<string, OpenSpan>();
@@ -234,10 +235,11 @@ export function tail(events: AgentEvent[], lastDurableText: string, cols: number
     const elapsed = span === undefined ? "" : ` (${clock(now - Date.parse(span.startedAt))})`;
     return shimmer(fit(`${TOOL_MARK} ${toolView(call.name, call.input, { ok: true, text: "" }, call.id).tool}${elapsed}`, width), now);
   });
-  if (!busy) return waiting !== null && waiting.kind !== "wait-inbox" ? [...shown, fit(swimming(clock(now - Date.parse(waiting.startedAt)), now), width)] : shown;
+  if (!busy) return shown;
   const phase = [...open.values()].filter(span => span.kind !== "tool").at(-1) ?? null;
   const thinking = phase !== null && SWIMMING.has(phase.kind);
   const activity = thinking ? [fit(swimming(clock(now - Date.parse(phase.startedAt)), now), width)]
+    : phase !== null && WAITING.has(phase.kind) ? []
     : phase !== null ? [dim(shimmer(fit(phaseText(phase, now), width), now))]
     : calls.length === 0 && shown.length === 0 ? [fit(swimming(null, now), width)] : [];
   return [...shown, ...calls, ...activity];

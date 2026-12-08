@@ -24,7 +24,7 @@ import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readB
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
-import type { AgentEvent, Entry, Message, OpenSpan } from "../core/types";
+import type { AgentEvent, Entry, Message } from "../core/types";
 import { dim, editor, fit, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
 import { archivedSection, isHeading, shelved } from "./archive";
@@ -109,7 +109,6 @@ export class App {
   private liveOffset = 0;
   private status: DaemonStatus | null = null;
   private busy = false;
-  private waiting: OpenSpan | null = null;
   private input: TextInput;
   private drafts = new Map<string, { input: TextInput; history: Browse }>();
   private box: { top: number; box: ComposerBox } | null = null;
@@ -296,7 +295,6 @@ export class App {
     this.foldsFrom = chat.foldsFrom;
     this.status = chat.status;
     this.busy = known?.busy ?? false;
-    this.waiting = null;
     this.queued = [];
     this.events = [];
     this.liveTurn = -1;
@@ -416,7 +414,6 @@ export class App {
     const pid = await daemonPid(id);
     if (left()) return;
     this.busy = this.status !== null && this.status.state === "turn" && pid !== null;
-    this.waiting = pid !== null && this.status !== null && this.status.state === "idle" ? this.status.phase : null;
     this.alerts.turn({ ...this.chat(), busy: this.busy, error: turnError, gist: gistOf(chat.lastText) });
     if (this.busy && this.status !== null) {
       if (this.status.turns !== this.liveTurn) { this.liveTurn = this.status.turns; this.liveOffset = 0; this.events = []; }
@@ -586,7 +583,7 @@ export class App {
   }
 
   private animating(): boolean {
-    return this.page === null && this.modal === null && (this.busy || (this.waiting !== null && this.waiting.kind !== "wait-inbox"));
+    return this.page === null && this.modal === null && this.busy;
   }
 
   private learn(model: string): void {
@@ -1224,7 +1221,7 @@ export class App {
     const header: screens.ScreenHeader = { tabs: this.openTabs.map(tab => ({ label: tab.name, active: tab.id === this.conversation.id, busy: tab.id === this.conversation.id ? this.busy : tab.busy })), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
       account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null, details: [this.conversation.directory], fin };
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
-    t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy, this.waiting),
+    t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy),
       welcome: whaleRows(cols, t.rows - HEADER_ROWS - footer.length), footer, cursor });
   }
 
