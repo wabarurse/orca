@@ -81,6 +81,11 @@ What the core is:
 - The plain runner (`src/core/runner/`): agents are detached child processes with a log and a run record
   (`runs/<agent>.json`); workers in a Git checkout get a worktree under `~/.orca/worktrees/`. Runner plugins (tmux,
   rex) start agents through the core's `launchCommand`; `/mux` saves the choice as `runner` in config.toml.
+- One default model: the chat's `/model` (`meta.model ?? config.model`) with its effort and fast mode, for the
+  orchestrator and every agent (there are no per-role models; an old `workerModel` key in config.toml is ignored).
+  `subagent` spawn takes optional `model` and `effort`, checked before launch (`src/core/agent-model.ts`: account,
+  model list, effort levels) and stored in the run record, so a respawn of the branch keeps them unless new ones are
+  given; `resolveModel(conversation, model, effort)` gives an agent on its own model only the effort it was given.
 - Started once: an agent process holds the storage lock `runs/<agent>.holder` while it runs, and a second process
   for the same agent exits with 70. A run record changes only under `runs/<agent>.json.lock`; the launcher adds the
   runner's handle, the agent its own pid, and a process writes only the record whose `run` id it was started with

@@ -170,7 +170,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
               if (event.kind === "usage") { status = { ...status, contextTokens: event.input + event.output }; void writeStatus(conversation, status).catch(() => undefined); }
             }, signal: turnAbort.signal,
             runtime: runtimeFor(conversation, "orchestrator", fileConfirm(conversation, "orchestrator", turnAbort.signal)),
-            compactRequested: () => manual, model: options.model, keep: { transcript, rolling }, resolve: null });
+            compactRequested: () => manual, model: options.model, effort: null, keep: { transcript, rolling }, resolve: null });
           if (!opened.ok) { await setStatus({ error: opened.error }); ended = { status: "failed", error: opened.error }; }
           else {
             rolling = opened.data.rolling;

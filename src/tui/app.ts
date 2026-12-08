@@ -68,6 +68,9 @@ type Opened = {
   pluginsKey: string;
 };
 
+const modelNote = (run: { model: string | null; effort: string | null }): string =>
+  run.model === null && run.effort === null ? "" : ` · ${run.model ?? "default"}${run.effort !== null ? ` ${run.effort}` : ""}`;
+
 export type AppDeps = {
   terminal: Terminal;
   directory: string;
@@ -1065,7 +1068,7 @@ export class App {
         page.rows = bubbleRows(this.bubbles, this.conversation.id);
       } else if (tab.plugin === null) {
         const runs = await listRuns(this.conversation.id);
-        page.rows = runs.map(r => ({ id: r.agent, name: r.agent, status: r.state === "running" && !live(r) ? "exited" : r.state, info: `${r.bundle} · ${r.lastTool ?? "-"} · ${r.startedAt.slice(11, 16)}`,
+        page.rows = runs.map(r => ({ id: r.agent, name: r.agent, status: r.state === "running" && !live(r) ? "exited" : r.state, info: `${r.bundle}${modelNote(r)} · ${r.lastTool ?? "-"} · ${r.startedAt.slice(11, 16)}`,
           tone: live(r) ? "good" : r.state === "failed" ? "bad" : "dim" }));
       } else {
         const def = tab.plugin.ui.tabs.find(t => t.id === tab.id);

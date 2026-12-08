@@ -21,6 +21,8 @@ What to keep in mind beyond that guide:
   (`reload` is not on this list).
 - The TUI's slash commands that change something (`/model`, `/effort`, `/fast`, `/mux`, `/compact`, ...) are orca
   commands too, with the same code; run them only when the user asks for that change.
+- There is one default model, the chat's (`orca model`, `orca effort`, `orca fast`); every agent follows it. A single
+  agent gets another model or effort only through `subagent` spawn's `model`/`effort`, when the user asks for it.
 - Bubbles: `orca bubbles` lists them; `orca bubble rename <name|id> <new name>`, `orca bubble merge` and
   `orca bubble <name|id> --dir <folder>` change them, only when the user asks; `orca bubble remove` only on an
   explicit request.

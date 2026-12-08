@@ -18,9 +18,11 @@ export type AgentInfo = {
   endedAt: string | null;
   log: string;
   lastTool: string | null;
+  model: string | null;
+  effort: string | null;
 };
 
-export type SpawnRequest = { bundle: string; branch: string; brief: string; fresh: boolean; images: string[]; runner: string | null };
+export type SpawnRequest = { bundle: string; branch: string; brief: string; fresh: boolean; images: string[]; runner: string | null; model: string | null; effort: string | null };
 
 export type Spawned = AgentInfo & { delivered: boolean };
 
