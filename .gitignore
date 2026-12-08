@@ -2,3 +2,9 @@ node_modules/
 dist/
 .*.bun-build
 .DS_Store
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt

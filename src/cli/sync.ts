@@ -1,0 +1,97 @@
+import { existsSync } from "node:fs";
+import { hostname } from "node:os";
+import { join } from "node:path";
+import { paths } from "../config";
+import { findBubble, listBubbles } from "../core/bubbles";
+import { builtinPlugins } from "../core/plugins";
+import {
+  describeCounts, login, logout, markInstalled, readSettings, saveSettings, scopesWithLocalChanges, syncAll, type ScopeResult,
+} from "../core/sync/client";
+import { PLUGIN, SCOPE, USER_SCOPE } from "../core/sync/items";
+import { installStaged } from "./plugin";
+
+type Out = (text: string) => void;
+type Ask = (question: string) => Promise<boolean>;
+
+export const SYNC_USAGE = `orca sync [--yes]                     push and pull every bubble with the sync server; lists only bubbles that changed
+  orca sync login <url> | logout       pair this device (asks for a code from: bun server/main.ts device add <name>) or forget its token
+  orca sync off|on <bubble|user>       stop or resume syncing one bubble (user = your behavior lines and system prompt)
+  orca sync plugins off|on <name>      stop or resume syncing one plugin's code`;
+
+const result = (r: ScopeResult): string => {
+  const up = Object.keys(r.pushed).length > 0, down = Object.keys(r.pulled).length > 0;
+  switch (r.outcome) {
+    case "removed": return "removed (deleted everywhere)";
+    case "kept": return "deleted elsewhere, kept";
+    case "failed": return "failed";
+    case "unchanged": return "unchanged";
+    case "synced": return up && down ? "pushed + pulled" : up ? "pushed" : "pulled";
+  }
+};
+
+async function toggle(list: "off" | "pluginsOff", state: string, name: string, out: Out): Promise<number> {
+  const settings = await readSettings();
+  if (settings === null) { out("not logged in: orca sync login <url>\n"); return 1; }
+  let id = name;
+  if (list === "off" && name !== USER_SCOPE) {
+    const found = await findBubble(name);
+    if (!found.ok && !SCOPE.test(name)) { out(`${found.error}\n`); return 1; }
+    id = found.ok ? found.data.id : name;
+  }
+  if (list === "pluginsOff" && !PLUGIN.test(name)) { out(`invalid plugin name ${name}\n`); return 2; }
+  const rest = settings[list].filter(entry => entry !== id);
+  await saveSettings({ ...settings, [list]: state === "off" ? [...rest, id] : rest });
+  out(`${state === "off" ? "no longer syncing" : "syncing"} ${name}\n`);
+  return 0;
+}
+
+export async function runSync(args: string[], out: Out, ask: Ask, interactive: boolean): Promise<number> {
+  const [action, first, second] = args;
+  if (action === "login") {
+    if (first === undefined || !URL.canParse(first)) { out(`usage:\n  ${SYNC_USAGE}\n`); return 2; }
+    const code = prompt("pairing code (from: bun server/main.ts device add <name>):")?.trim() ?? "";
+    if (code.length === 0) { out("no code entered; nothing saved\n"); return 1; }
+    const done = await login(first, code, hostname().split(".")[0] ?? "device");
+    if (!done.ok) { out(`login failed: ${done.error.message}\n`); return 1; }
+    out(`paired as ${done.data.name} (${done.data.device}); token saved in ${join(paths.root, "sync.json")}\n`);
+    return 0;
+  }
+  if (action === "logout") { out(await logout() ? "token removed from this device; revoke it on the server with: bun server/main.ts device revoke <name>\n" : "not logged in\n"); return 0; }
+  if ((action === "off" || action === "on") && first !== undefined && second === undefined) return toggle("off", action, first, out);
+  if (action === "plugins" && (first === "off" || first === "on") && second !== undefined) return toggle("pluginsOff", first, second, out);
+  if (action !== undefined && action !== "--yes") { out(`usage:\n  ${SYNC_USAGE}\n`); return 2; }
+
+  const settings = await readSettings();
+  if (settings === null) { out("not logged in: orca sync login <url>\n"); return 1; }
+  const report = await syncAll(settings, 120_000);
+  if (!report.ok) {
+    if (report.error.kind !== "unreachable") { out(`sync failed: ${report.error.message}\n`); return 1; }
+    const waiting = await scopesWithLocalChanges(settings);
+    out(`server unreachable: ${waiting.length} bubble${waiting.length === 1 ? " has" : "s have"} local changes, will push next sync\n`);
+    return 1;
+  }
+  const shown = report.data.scopes.filter(r => r.outcome !== "unchanged");
+  if (shown.length === 0) out("everything is up to date\n");
+  for (const r of shown) {
+    const moved = [Object.keys(r.pushed).length > 0 ? `↑ ${describeCounts(r.pushed)}` : "", Object.keys(r.pulled).length > 0 ? `↓ ${describeCounts(r.pulled)}` : ""].filter(s => s !== "").join(" · ");
+    out(`${r.name.padEnd(20)} ${result(r).padEnd(16)} ${r.error ?? moved}\n`);
+  }
+  const warnings = [...report.data.scopes.flatMap(r => r.warnings), ...report.data.warnings];
+  for (const warning of warnings) out(`warning: ${warning}\n`);
+  if (report.data.uploaded.length > 0) out(`plugins uploaded: ${report.data.uploaded.join(", ")}\n`);
+  const bubbles = await listBubbles(), pending = report.data.plugins;
+  for (const b of bubbles.filter(b => b.directory === null && shown.some(r => r.scope === b.id))) out(`${b.name} has no folder on this device: run orca bubble join ${b.id} from its folder\n`);
+  const missing = bubbles.flatMap(b => b.plugins.on.filter(name => !existsSync(join(paths.plugins, name)) && !builtinPlugins().some(p => p.name === name) && !pending.some(p => p.name === name)).map(name => `${name} (on in ${b.name})`));
+  if (missing.length > 0) out(`switched on but not installed here: ${missing.join(", ")}\n`);
+  for (const p of pending) {
+    const where = bubbles.filter(b => b.plugins.on.includes(p.name)).map(b => b.name);
+    out(`${p.name.padEnd(20)} ${p.isNew ? `new${where.length > 0 ? `, switched on in ${where.join(", ")}` : ""}` : `changed → ${p.hash.slice(0, 8)}`} (from ${p.from})\n`);
+  }
+  if (pending.length === 0) return report.data.scopes.some(r => r.outcome === "failed") ? 1 : 0;
+  const from = [...new Set(pending.map(p => p.from))].join(", ");
+  const installed = await installStaged(pending, from, args.includes("--yes"), out, ask, interactive);
+  if (installed !== 0) return installed;
+  for (const p of pending) await markInstalled(p);
+  out(`installed ${pending.map(p => p.name).join(", ")}; run orca reload in a running chat to load them\n`);
+  return 0;
+}

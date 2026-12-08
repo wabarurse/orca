@@ -143,6 +143,17 @@ export async function renameBubble(id: string, name: string): Promise<Result<Bub
   return ok(next);
 }
 
+export async function adoptBubble(id: string, name: string): Promise<Result<Bubble>> {
+  if (!ID.test(id)) return fail(`invalid bubble id ${JSON.stringify(id)}`);
+  return withStorageLock(join(bubbleDir(id), ".plugins-lock"), async (): Promise<Result<Bubble>> => {
+    const existing = await readBubble(id);
+    if (existing !== null) return ok(existing);
+    const bubble: Bubble = { id, name, directory: null, createdAt: new Date().toISOString(), plugins: { on: [], off: [] } };
+    await writeBubble(bubble);
+    return ok(bubble);
+  });
+}
+
 export async function removeBubble(id: string): Promise<void> {
   await rm(bubbleDir(id), { recursive: true, force: true });
 }

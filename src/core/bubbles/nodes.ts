@@ -1,4 +1,4 @@
-import { mkdir, readdir } from "node:fs/promises";
+import { mkdir, readdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { withStorageLock } from "../lock";
@@ -155,5 +155,17 @@ export async function replaceNodes(bubble: string, nodes: readonly MemoryNode[])
     loaded.delete(bubble);
     await writeIndex(bubble);
     return ok(nodes.length);
+  });
+}
+export async function removeNodes(bubble: string, ids: readonly string[]): Promise<Result<number>> {
+  const bad = ids.find(id => nodeIdProblem(id) !== null);
+  if (bad !== undefined) return fail(nodeIdProblem(bad) ?? "invalid node");
+  return withStorageLock(join(bubbleDir(bubble), ".memory-lock"), async (): Promise<Result<number>> => {
+    for (const id of ids) await rm(nodeFile(bubble, id), { force: true });
+    await mkdir(memoryDir(bubble), { recursive: true });
+    await writeFileAtomic(versionFile(bubble), crypto.randomUUID());
+    loaded.delete(bubble);
+    await writeIndex(bubble);
+    return ok(ids.length);
   });
 }

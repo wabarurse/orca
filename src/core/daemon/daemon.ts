@@ -19,6 +19,7 @@ import { ANTIGRAVITY_REVISION, lockPath, reloadSummary, takeCommands, takeReload
 import { liveWriter } from "./live";
 import { runBackgroundHooks } from "../lifecycle";
 import { flushSpans, phaseTracker, spanRecorder } from "../spans";
+import { autoSync } from "../sync/auto";
 
 export const POLL_MS = 1000;
 const WATCH_MS = 2000;
@@ -118,8 +119,10 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
     return draining;
   };
   const lastEvents = async (): Promise<void> => { await draining; await events(); };
+  const syncTick = autoSync(conversation, options.log);
   const maintenance = async (): Promise<void> => {
     await events();
+    void syncTick();
     if (Date.now() - lastWatch < WATCH_MS) return;
     lastWatch = Date.now();
     if (!archiving && Date.now() - lastArchive >= ARCHIVE_MS) {

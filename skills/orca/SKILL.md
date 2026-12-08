@@ -23,5 +23,10 @@ What to keep in mind beyond that guide:
   commands too, with the same code; run them only when the user asks for that change.
 - Bubbles: `orca bubbles` lists them; `orca bubble rename <name|id> <new name>`, `orca bubble merge` and
   `orca bubble <name|id> --dir <folder>` change them, only when the user asks; `orca bubble remove` only on an
-  explicit request.
+  explicit request (`--everywhere` also deletes it on the sync server and the user's other devices).
+- Sync: `orca sync` pushes and pulls every bubble, the user's behavior lines and `~/.orca/system-prompt.md` with the
+  user's sync server and lists only bubbles that changed; pulled plugin code is installed only after the user confirms.
+  Run it, `orca sync off|on <bubble|user>`, `orca sync plugins off|on <name>` or `orca bubble join <name|id>` (link a
+  chat to a pulled bubble) only when the user asks; never `orca sync login`/`logout`. The server lives in `server/` of
+  the orca repository (`server/README.md`).
 - To write or change a plugin, load the `orca-plugin` skill.

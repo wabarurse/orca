@@ -134,6 +134,34 @@ export async function copyPages(from: string, into: string, renames: ReadonlyMap
     return ok(added);
   });
 }
+export type SyncedPage = { id: string; title: string; summary: string; author: string; createdAt: string; content: string };
+export async function pageContent(bubble: string, page: Page): Promise<string | null> {
+  const file = Bun.file(pageFile(bubble, page));
+  return await file.exists() ? file.text() : null;
+}
+export async function storeSyncedPage(bubble: string, input: SyncedPage, now = new Date().toISOString()): Promise<Result<Page>> {
+  return locked(bubble, async pages => {
+    const old = pages.find(p => p.id === input.id);
+    if (old !== undefined) await rm(pageFile(bubble, old), { force: true });
+    const page: Page = { id: input.id, title: input.title, summary: input.summary, bytes: Buffer.byteLength(input.content), author: input.author, createdAt: input.createdAt, usedAt: old?.usedAt ?? now, archivedAt: null };
+    await mkdir(join(dir(bubble), "archive"), { recursive: true });
+    await Bun.write(pageFile(bubble, page), input.content);
+    const rest = pages.filter(p => p.id !== input.id);
+    rest.push(page);
+    await evict(bubble, rest, page.id, now);
+    await save(bubble, rest);
+    return ok(page);
+  });
+}
+export async function dropPage(bubble: string, id: string): Promise<Result<null>> {
+  return locked(bubble, async pages => {
+    const old = pages.find(p => p.id === id);
+    if (old === undefined) return ok(null);
+    await rm(pageFile(bubble, old), { force: true });
+    await save(bubble, pages.filter(p => p.id !== id));
+    return ok(null);
+  });
+}
 export function renderPages(pages: Page[], limit = 30): string {
   const rows = pages.slice(0, limit).map(p => `- ${p.id} — ${p.title}: ${p.summary} (${p.bytes} bytes${p.archivedAt !== null ? ", archived: reading it restores it" : ""})`);
   return [...rows, ...(pages.length > limit ? [`(${pages.length - limit} older pages: notebook list)`] : [])].join("\n");
