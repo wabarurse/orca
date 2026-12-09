@@ -12,7 +12,7 @@ import { agentProcess } from "../core/process/agent";
 import { command as coreCommand } from "../core/commands";
 import { runCommand } from "./commands";
 import { runMcp } from "./mcp";
-import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, USAGE } from "./guide";
+import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, HEADLESS_USAGE, USAGE } from "./guide";
 import { runPlugin } from "./plugin";
 import { runSpans } from "./spans";
 import { runPrompt } from "./prompt";
@@ -43,16 +43,25 @@ async function conversationArg(args: string[]): Promise<Result<string>> {
   return ok((await conversationFor(process.cwd())).id);
 }
 
+const err = (text: string): void => { process.stderr.write(text); };
+
 function refuse(error: string): number {
-  process.stderr.write(`orca: ${error}\n`);
+  err(`orca: ${error}\n`);
   return 1;
+}
+
+const mergeProblem = (unknown: string[]): string => unknown.length > 0 ? `unknown flag ${unknown.join(", ")} for orca bubble merge` : "bubble merge needs two bubbles: <from> <into>";
+
+function misuse(reason: string, usage: string): number {
+  err(`orca: ${reason}\nusage: ${usage}\n`);
+  return 2;
 }
 
 export async function main(argv: string[]): Promise<number> {
   const [command, ...args] = argv;
   if (command === "-p" || command === "--print") {
     const prompt = args[0];
-    if (prompt === undefined || prompt.length === 0) { out(`usage:\n  ${USAGE}\n`); return 2; }
+    if (prompt === undefined || prompt.length === 0) return misuse(`${command} needs a task`, HEADLESS_USAGE);
     return runHeadless({ prompt, json: args.includes("--json"), model: option(args, "--model"), cwd: option(args, "--cwd") ?? process.cwd(),
       conversation: option(args, "--conversation"), bundle: option(args, "--bundle") ?? "orchestrator", yes: args.includes("--yes"), out, resolve: null });
   }
@@ -70,7 +79,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "msg") {
     const text = args[0] ?? "";
-    if (text.length === 0) { out("usage: orca msg \"text\" [--conversation id]\n"); return 2; }
+    if (text.length === 0) return misuse("msg needs the text to send", 'orca msg "text" [--conversation id]');
     const picked = await conversationArg(args);
     if (!picked.ok) return refuse(picked.error);
     const conversation = picked.data;
@@ -83,7 +92,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "delete") {
     const conversation = option(args, "--conversation");
-    if (conversation === null) { out("usage: orca delete --conversation <id>  (stops its agents, removes its folder, $ORCA_DATA and worktrees)\n"); return 2; }
+    if (conversation === null) return misuse("delete needs --conversation <id>", "orca delete --conversation <id>  (stops its agents, removes its folder, $ORCA_DATA and worktrees)");
     const removed = await removeConversation(conversation, out);
     if (!removed.ok) return refuse(removed.error);
     out(`deleted ${conversation}\n`);
@@ -96,7 +105,7 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "bubble" && args[0] === "merge" && option(args, "--dir") === null) {
     const names = args.slice(1).filter(a => !a.startsWith("--")), unknown = args.slice(1).filter(a => a.startsWith("--") && a !== "--dry-run" && a !== "--force");
     const [from, into] = names;
-    if (from === undefined || into === undefined || names.length !== 2 || unknown.length > 0) { out(`usage: ${BUBBLE_MERGE_USAGE}\n`); return 2; }
+    if (from === undefined || into === undefined || names.length !== 2 || unknown.length > 0) return misuse(mergeProblem(unknown), BUBBLE_MERGE_USAGE);
     const dryRun = args.includes("--dry-run");
     const merged = await mergeBubbles(from, into, { dryRun, force: args.includes("--force"), now: new Date().toISOString() });
     if (!merged.ok) return refuse(merged.error);
@@ -105,7 +114,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "bubble" && args[0] === "remove" && option(args, "--dir") === null) {
     const which = args[1];
-    if (which === undefined || args.length !== 2) { out("usage: orca bubble remove <name|id>\n"); return 2; }
+    if (which === undefined || args.length !== 2) return misuse("bubble remove needs one bubble", "orca bubble remove <name|id>");
     const removed = await removeUnusedBubble(which);
     if (!removed.ok) return refuse(removed.error);
     out(`removed ${removed.data.name} (${removed.data.id})\n`);
@@ -113,7 +122,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "bubble" && args[0] === "rename" && option(args, "--dir") === null) {
     const which = args[1], name = args[2];
-    if (which === undefined || name === undefined || args.length !== 3) { out(`usage: ${BUBBLE_RENAME_USAGE}\n`); return 2; }
+    if (which === undefined || name === undefined || args.length !== 3) return misuse("bubble rename needs a bubble and one new name (quote a name with spaces)", BUBBLE_RENAME_USAGE);
     const renamed = await renameNamedBubble(which, name);
     if (!renamed.ok) return refuse(renamed.error);
     out(`${renamed.data.from} → ${renamed.data.bubble.name} (${renamed.data.bubble.id})\n`);
@@ -121,7 +130,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "bubble") {
     const which = args[0], dir = option(args, "--dir");
-    if (which === undefined || which.startsWith("--") || dir === null) { out(`usage: orca bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  ${BUBBLE_RENAME_USAGE}\n  orca bubble remove <name|id>\n`); return 2; }
+    if (which === undefined || which.startsWith("--") || dir === null) return misuse("bubble needs a bubble name or id, then --dir <folder>", `orca bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  ${BUBBLE_RENAME_USAGE}\n  orca bubble remove <name|id>`);
     const matches = (await listBubbles()).filter(b => b.id === which || b.name === which);
     if (matches.length !== 1) return refuse(matches.length === 0 ? `no bubble ${which}` : `${matches.length} bubbles are named ${which}; use its id`);
     const target = matches[0];
@@ -148,7 +157,7 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "list") { for (const c of await listConversations()) out(`${c.id}  ${c.name.padEnd(16)} ${c.directory}\n`); return 0; }
   if (command === "prompt") return runPrompt(args, out);
   if (command === "mcp") return runMcp(args, line => { out(`${line}\n`); });
-  if (command === "plugin") return runPlugin(args, out, ask, process.stdin.isTTY === true);
+  if (command === "plugin") return runPlugin(args, out, err, ask, process.stdin.isTTY === true);
   if (command === "clean") return runClean(args, out);
   if (command === "pull") {
     if (args.length > 0) { out("pull takes no arguments; it only updates ~/.orca/.runtime/app\n"); return 2; }
@@ -164,7 +173,7 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "version" || command === "--version") { out(`orca ${BUILD_ID}\n`); return 0; }
   if (command === "help" || command === "--help" || command === "-h") { out(`usage:\n  ${USAGE}\n`); return 0; }
   const core = command === undefined ? null : coreCommand(command);
-  if (core !== null) return runCommand(core, args, out, text => { process.stderr.write(text); });
+  if (core !== null) return runCommand(core, args, out, err);
   if (command !== undefined && args.length > 0 && /^[a-z][a-z0-9-]{0,39}$/.test(command) && !existsSync(command)) {
     const picked = await conversationArg(args);
     if (picked.ok) {

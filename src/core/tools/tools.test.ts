@@ -13,11 +13,13 @@ import { commands } from "./bash/guard/shell";
 import { HINT_LIMIT, hintFor, limitedHints } from "./bash/hints";
 import { readOnly } from "./bash/readonly";
 import { read } from "./read";
+import { SKILL_BYTES, skill } from "./skill";
 import type { ToolContext } from "./registry";
 import { write } from "./write";
 import { behaviorTool } from "./behavior";
 import { createConversation } from "../conversations";
 import { leaveBubbles } from "../bubbles";
+import { ensureBuiltinSkills } from "../builtin-skills";
 
 describe("the bash guard", () => {
   const root = mkdtempSync(join(tmpdir(), "orca-guard-"));
@@ -275,6 +277,72 @@ describe("the read tool", () => {
       expect(z.object({ content: z.string() }).parse(JSON.parse(typeof text === "string" ? text : "")).content).toBe("1: one\n2: two\n3: ");
       expect(await write.run({ path: ".env.local", content: "A=1\n" }, ctx())).toContain("\"previous_revision\":null");
     });
+  });
+});
+
+describe("the skill tool", () => {
+  const home = tempHome("skill");
+  const elsewhere = mkdtempSync(join(tmpdir(), "orca-skill-cwd-"));
+  afterAll(() => { rmSync(elsewhere, { recursive: true, force: true }); });
+
+  const ctx = (cwd: string, pluginSkills: string[]): ToolContext => ({ conversation: "c-00000000", agent: "worker", role: "worker", branch: null, cwd, data: cwd, trusted: false, pluginSkills, guard: [],
+    callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+    runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks });
+  const load = async (name: string, skills: string[]): Promise<string> => {
+    const result = await skill.run({ name }, ctx(home.path(), skills));
+    return typeof result === "string" ? result : "";
+  };
+  const lines = async (input: Record<string, unknown>, context: ToolContext): Promise<string> => {
+    const result = await read.run(input, context);
+    return z.object({ content: z.string() }).parse(JSON.parse(typeof result === "string" ? result : "")).content;
+  };
+  const folder = (name: string, files: Record<string, string>): string => {
+    const dir = join(home.path(), "plugin", "skills", name);
+    mkdirSync(dir, { recursive: true });
+    for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text);
+    return dir;
+  };
+
+  test("a SKILL.md over the limit is cut at a line, says which lines are missing and names the read call that continues it", async () => {
+    const steps = Array.from({ length: 700 }, (_, i) => `step ${String(i + 1).padStart(3, "0")}: ${"x".repeat(60)}`);
+    const dir = folder("big", { "SKILL.md": ["---", "description: a big skill", "---", ...steps].join("\n") });
+    const file = join(dir, "SKILL.md");
+    expect(SKILL_BYTES).toBe(32000);
+    const loaded = await load("big", [dir]);
+    expect(loaded).toStartWith(`Skill source: ${file}\n---\ndescription: a big skill\n---\nstep 001: `);
+    expect(loaded).toEndWith(`step 450: ${"x".repeat(60)}\n[cut here: lines 1-453 of 703 are above (31983 of 49732 bytes); the rest is not in this result. Read it with read({"path": ${JSON.stringify(file)}, "start_line": 454, "lines": 500}) and go on from its next_line.]`);
+    expect(await lines({ path: file, start_line: 454, lines: 500 }, ctx(home.path(), [dir]))).toStartWith("454: step 451: ");
+  });
+
+  test("a skill's other .md files load by <skill>/<file>, with or without .md, and a wrong name lists the ones it has", async () => {
+    const dir = folder("guide", { "SKILL.md": "---\ndescription: a guide\n---\nthe steps\n", "details.md": "the details\n", "more.md": "more\n", "notes.txt": "not a reference\n" });
+    const bare = folder("bare", { "SKILL.md": "---\ndescription: bare\n---\nall of it\n" });
+    expect(await load("guide", [dir, bare])).toBe(`Skill source: ${join(dir, "SKILL.md")}\n---\ndescription: a guide\n---\nthe steps\n`);
+    expect(await load("guide/details", [dir, bare])).toBe(`Skill source: ${join(dir, "details.md")}\nthe details\n`);
+    expect(await load("guide/more.md", [dir, bare])).toBe(`Skill source: ${join(dir, "more.md")}\nmore\n`);
+    for (const name of ["guide/nothing", "guide/notes", "guide/SKILL", "guide/../bare/SKILL"]) {
+      await expect(skill.run({ name }, ctx(home.path(), [dir, bare]))).rejects.toThrow('skill guide has the reference files details, more; load one with skill({"name": "guide/<file>"})');
+    }
+    await expect(skill.run({ name: "bare/details" }, ctx(home.path(), [dir, bare]))).rejects.toThrow('skill bare has no reference files; load it with skill({"name": "bare"})');
+    await expect(skill.run({ name: "nothing/details" }, ctx(home.path(), [dir, bare]))).rejects.toThrow("unknown skill");
+  });
+
+  test("the shipped orca-plugin skill loads whole in one result, and so does each reference file its index names, by skill or by read", async () => {
+    const dirs = await ensureBuiltinSkills();
+    const index = await load("orca-plugin", dirs);
+    expect(index).not.toContain("[cut here");
+    expect(index).toContain("## The loop");
+    expect(index).toContain("## Mistakes to avoid");
+    const named = [...index.matchAll(/skill\(\{"name": "(orca-plugin\/[a-z-]+)"\}\)/g)].map(match => match[1] ?? "");
+    const holds = ["## plugin.json", "## index.ts: the Plugin", "## background.ts: the PluginBackground"];
+    expect(named).toEqual(["orca-plugin/manifest", "orca-plugin/older-shape", "orca-plugin/older-shape-ui-background"]);
+    for (const [i, name] of named.entries()) {
+      const part = await load(name, dirs);
+      expect(part).not.toContain("[cut here");
+      expect(part).toContain(holds[i] ?? "missing");
+    }
+    const manifest = join(dirs.find(dir => dir.endsWith("orca-plugin")) ?? "", "manifest.md");
+    expect(await lines({ path: manifest }, ctx(elsewhere, dirs))).toStartWith("1: # plugin.json and main.ts");
   });
 });
 
