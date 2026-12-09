@@ -1548,8 +1548,8 @@ describe("the agents list", () => {
   const names = (rows: Row[]): string[] => rows.map(row => row.name);
   const listed = (runs: RunRecord[], logs: Record<string, number> = {}): AgentRun[] => runs.map(record => ({ run: record, running: record.agent.startsWith("live"), logAt: logs[record.agent] ?? null }));
   const row = (name: string): Row => ({ id: name, name, status: "exited", info: "", tone: "dim" });
-  const table = (rows: Row[], index: number, top: number): string[] => renderWork({ tabs: [{ id: "agents", title: "Agents", count: null }], active: 0, rows, index, top, pick: null,
-    details: [{ title: "Log", lines: Array.from({ length: 40 }, (_, i) => `line ${i}`) }], detailTop: 0, status: "status", error: null }, 80, 24).map(line => Bun.stripANSI(line).slice(0, 16).trim());
+  const table = (rows: Row[], index: number, top: number, cols = 80, height = 24): string[] => renderWork({ tabs: [{ id: "agents", title: "Agents", count: null }], active: 0, rows, index, top, pick: null,
+    details: [{ title: "Log", lines: Array.from({ length: 40 }, (_, i) => `line ${i}`) }], detailTop: 0, status: "status", error: null }, cols, height).map(line => Bun.stripANSI(line).slice(0, 16).trim());
   const info = (rows: Row[], id: string): string => rows.find(row => row.id === id)?.info ?? "";
 
   test("running agents come first under Active whatever their start date, then the rest by last use, newest first", () => {
@@ -1645,38 +1645,48 @@ describe("the agents list", () => {
     expect(shown.slice(3, 9).every(line => line.length <= 80)).toBe(true);
   });
 
-  test("a long list takes half the screen and a short one only its rows; the window leaves two rows of context below and above the selection and moves only when it must", () => {
+  test("a long list takes up to half the screen and leaves the details nine lines, a short one takes only its rows; the window leaves two rows of context below and above the selection and moves only when it must", () => {
     const plainRows = Array.from({ length: 30 }, (_, i) => row(`p${i}`));
     const few = table(plainRows.slice(0, 4), 0, 0);
     expect(few.length).toBe(24);
     expect(few.slice(3, 8)).toEqual(["› p0", "p1", "p2", "p3", "── p0 ──────────"]);
     expect(few.at(-1)).toBe("status");
     const first = table(plainRows, 0, 0);
-    expect(first.slice(3, 16)).toEqual(["› p0", ...Array.from({ length: 11 }, (_, i) => `p${i + 1}`), "── p0 ──────────"]);
-    expect(first.slice(16, 23)).toEqual(["Log", "line 0", "line 1", "line 2", "line 3", "line 4", "line 5"]);
+    expect(first.slice(3, 14)).toEqual(["› p0", ...Array.from({ length: 9 }, (_, i) => `p${i + 1}`), "── p0 ──────────"]);
+    expect(first.slice(14)).toEqual(["Log", ...Array.from({ length: 8 }, (_, i) => `line ${i}`), "status"]);
+    const wide = table(plainRows, 0, 0, 100, 30);
+    expect(wide.slice(3, 19)).toEqual(["› p0", ...Array.from({ length: 14 }, (_, i) => `p${i + 1}`), "── p0 ──────────"]);
+    expect(wide.slice(19)).toEqual(["Log", ...Array.from({ length: 9 }, (_, i) => `line ${i}`), "status"]);
+    const split = (height: number): number[] => {
+      const shown = table(plainRows, 0, 0, 80, height), rule = shown.findIndex(line => line.startsWith("── "));
+      return [rule - 3, shown.length - rule - 2];
+    };
+    expect([16, 24, 30, 50].map(split)).toEqual([[5, 6], [10, 9], [15, 10], [25, 20]]);
 
     const walk = (from: number, path: number[]): number[] => path.reduce<number[]>((tops, index) => [...tops, workTop({ rows: plainRows, index, top: tops.at(-1) ?? from }, 24)], []);
-    expect(walk(0, [1, 5, 9, 10, 11, 15])).toEqual([0, 0, 0, 1, 2, 6]);
-    expect(table(plainRows, 15, 6).slice(3, 15)).toEqual(["p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "› p15", "p16", "p17"]);
-    expect(walk(6, [14, 9, 8, 7, 1, 0])).toEqual([6, 6, 6, 5, 0, 0]);
-    expect(walk(6, [27, 28, 29])).toEqual([18, 18, 18]);
-    expect(table(plainRows, 29, 18).slice(13, 15)).toEqual(["p28", "› p29"]);
+    expect(walk(0, [1, 5, 7, 8, 9, 15])).toEqual([0, 0, 0, 1, 2, 8]);
+    expect(table(plainRows, 15, 8).slice(3, 13)).toEqual(["p8", "p9", "p10", "p11", "p12", "p13", "p14", "› p15", "p16", "p17"]);
+    expect(walk(8, [14, 11, 10, 9, 1, 0])).toEqual([8, 8, 8, 7, 0, 0]);
+    expect(walk(8, [27, 28, 29])).toEqual([20, 20, 20]);
+    expect(table(plainRows, 29, 20).slice(11, 13)).toEqual(["p28", "› p29"]);
     expect(workTop({ rows: plainRows.slice(0, 4), index: 3, top: 9 }, 24)).toBe(0);
   });
 
   test("the heading of the group at the top of the window stays as the first table line once its own row has scrolled out, until the next heading reaches it", () => {
     const group = (name: string, short: string, count: number): Row[] => [groupHeading(name), ...Array.from({ length: count }, (_, i) => row(`${short}${i + 1}`))];
     const rows = [...group("Active", "a", 3), ...group("Today", "t", 6), ...group("Yesterday", "y", 6), ...group("Mon 7 Dec", "m", 6)];
-    expect(table(rows, 1, 0).slice(3, 15)).toEqual(["Active", "› a1", "a2", "a3", "Today", "t1", "t2", "t3", "t4", "t5", "t6", "Yesterday"]);
-    expect(workTop({ rows, index: 10, top: 0 }, 24)).toBe(1);
-    expect(table(rows, 10, 1).slice(3, 15)).toEqual(["Active", "a2", "a3", "Today", "t1", "t2", "t3", "t4", "t5", "› t6", "Yesterday", "y1"]);
-    expect(workTop({ rows, index: 19, top: 1 }, 24)).toBe(10);
-    expect(table(rows, 19, 10).slice(3, 15)).toEqual(["t6", "Yesterday", "y1", "y2", "y3", "y4", "y5", "y6", "Mon 7 Dec", "› m1", "m2", "m3"]);
-    expect(workTop({ rows, index: 21, top: 10 }, 24)).toBe(12);
-    expect(table(rows, 21, 12).slice(3, 15)).toEqual(["Yesterday", "y2", "y3", "y4", "y5", "y6", "Mon 7 Dec", "m1", "m2", "› m3", "m4", "m5"]);
-    expect(workTop({ rows, index: 13, top: 12 }, 24)).toBe(11);
+    expect(table(rows, 1, 0).slice(3, 13)).toEqual(["Active", "› a1", "a2", "a3", "Today", "t1", "t2", "t3", "t4", "t5"]);
+    expect(workTop({ rows, index: 8, top: 0 }, 24)).toBe(1);
+    expect(table(rows, 8, 1).slice(3, 13)).toEqual(["Active", "a2", "a3", "Today", "t1", "t2", "t3", "› t4", "t5", "t6"]);
+    expect(workTop({ rows, index: 17, top: 1 }, 24)).toBe(10);
+    expect(table(rows, 17, 10).slice(3, 13)).toEqual(["t6", "Yesterday", "y1", "y2", "y3", "y4", "y5", "› y6", "Mon 7 Dec", "m1"]);
+    expect(workTop({ rows, index: 21, top: 10 }, 24)).toBe(14);
+    expect(table(rows, 21, 14).slice(3, 13)).toEqual(["Yesterday", "y4", "y5", "y6", "Mon 7 Dec", "m1", "m2", "› m3", "m4", "m5"]);
+    expect(workTop({ rows, index: 13, top: 14 }, 24)).toBe(11);
     expect(table(rows, 13, 11).slice(3, 6)).toEqual(["Yesterday", "y1", "› y2"]);
-    expect(workTop({ rows, index: 24, top: 12 }, 24)).toBe(13);
-    expect(table(rows, 24, 13).slice(3, 15)).toEqual(["Yesterday", "y3", "y4", "y5", "y6", "Mon 7 Dec", "m1", "m2", "m3", "m4", "m5", "› m6"]);
+    expect(workTop({ rows, index: 24, top: 14 }, 24)).toBe(15);
+    expect(table(rows, 24, 15).slice(3, 13)).toEqual(["Yesterday", "y5", "y6", "Mon 7 Dec", "m1", "m2", "m3", "m4", "m5", "› m6"]);
+    expect(workTop({ rows, index: 21, top: 0 }, 30)).toBe(9);
+    expect(table(rows, 21, 9, 100, 30).slice(3, 20)).toEqual(["Today", "t6", "Yesterday", "y1", "y2", "y3", "y4", "y5", "y6", "Mon 7 Dec", "m1", "m2", "› m3", "m4", "m5", "── m3 ──────────", "Log"]);
   });
 });
