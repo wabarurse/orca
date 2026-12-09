@@ -1,9 +1,10 @@
 # orca sync server
 
-Keeps bubbles (memory, notebook pages, behavior lines, plugin switches, bubble names), your user-level behavior lines
-and `~/.orca/system-prompt.md` in sync between your devices, plus approved plugin code as `name@hash` bundles.
-Plugin data never leaves a device. Each item is merged on its own and the later write wins (hybrid clock stamps;
-deletes are tombstones). Client: `orca sync` (see `orca help`).
+Keeps bubbles (memory, notebook pages, behavior lines, plugin switches, bubble names) and `~/.orca/system-prompt.md`
+in sync between your devices, plus approved plugin code as `name@hash` bundles.
+Plugin data never leaves a device. Each item is merged on its own and the later write wins (a stamp taken when the
+item was edited or deleted on its device, not when it synced; deletes are tombstones). A device's first sync of an
+existing bubble takes the server's value for items that differ and first saves its own in `~/.orca/sync/backups/`. Client: `orca sync` (see `orca help`).
 
 ```
 orca (laptop, desktop) ──Tailscale──▶ tailscale serve ──▶ 127.0.0.1:8787 orca-sync ──dokploy-network──▶ infra-postgres:5432
@@ -48,7 +49,23 @@ The infra's nightly backups cover both: `pg_dump` of `infra-postgres` and the co
 (14-day retention). Every night at `CLEANUP_HOUR` (server time, default 4) the server first writes a snapshot row
 (`snapshots` table: the rows it is about to remove, kept 14 days), then purges tombstones and deleted bubbles older
 than 30 days, plugin versions replaced more than 30 days ago, and file contents no remaining version uses (from Postgres
-and the bucket). A device offline longer than that does a full resync on its next sync.
+and the bucket). A device offline longer than that does a full resync on its next sync. A deleted bubble keeps its
+(item-less) row so a device that was offline cannot bring it back. File contents no version uses any more are marked
+first and removed only 15 days later, so a snapshot's plugin versions can still be restored while it is kept.
+
+## Limits and safety
+
+JSON bodies are read with a cap (4 KiB for pairing, 18 MiB for a sync batch, 8 MiB for a plugin file list) while they
+stream in; file contents are capped by `PLUGIN_MAX_BYTES`. Pairing is limited to 10 attempts per address and 40 in
+total per 10 minutes. A sync reply holds at most 1000 items or 8 MiB, chosen from item sizes before any body is loaded.
+A file is uploaded under its own object name and only becomes the stored copy once its sha256 checked out, so a failed
+or racing upload cannot damage a good one. Devices refuse a server URL that is not `https://` (plain `http://` only
+for localhost). The image is built from an explicit file list (`server/Dockerfile.dockerignore` as a second guard), so
+`server/.env` never enters it.
+
+Migration `0002_plugin_blobs_in_s3.sql` replaced plugin bytes stored in Postgres by S3 files. It stops with an error
+instead of dropping bundles when the old tables hold data: back them up if you need them, run
+`delete from plugins; delete from plugin_blobs;` yourself, and restart; the next `orca sync` re-uploads each plugin.
 
 ## Rollback
 
