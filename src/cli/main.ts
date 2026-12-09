@@ -16,7 +16,7 @@ import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, USAGE } from "./gu
 import { runPlugin } from "./plugin";
 import { runSpans } from "./spans";
 import { runPrompt } from "./prompt";
-import { listBubbles, mergeBubbles, removeUnusedBubble, renderMerge, setBubbleDirectory } from "../core/bubbles";
+import { listBubbles, mergeBubbles, renderMerge, setBubbleDirectory } from "../core/bubbles";
 import { runBubbleSync, runSync, syncsBubble } from "./sync";
 import { runClean } from "./scripts/clean";
 import { pull } from "./scripts/pull";
