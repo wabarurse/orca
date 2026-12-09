@@ -125,6 +125,29 @@ What the core is:
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% (~50k verbatim tail). Everything compaction replaces is archived in `archive.sqlite`; `memory search`
   finds it. Bubbles share memory nodes, notebook pages, behavior lines and plugin switches.
+- Sync (`src/core/sync/`, `src/cli/sync.ts`, `server/`): `orca sync` pushes and pulls each bubble and the user's
+  `system-prompt.md` (scope `user`; behavior lines are bubble-only) with a self-hosted server, one item at a time (memory entry,
+  node head, page, behavior line, plugin switch, bubble name); the later hybrid-clock stamp wins, deletes are
+  tombstones, and each device keeps a manifest and cursor per scope in `~/.orca/sync/` (token in `~/.orca/sync.json`,
+  0600; the server URL must be https except loopback). Items are stamped when they were edited or deleted
+  (`stampPending`, `manifest.ts`: the item's own edit time, a deletion when first seen, always above the last known
+  stamp) and kept as `pending` until the server accepts them; only accepted items count as pushed. A first sync of an
+  existing bubble takes the server's value for items that differ after saving the local value in `~/.orca/sync/backups/`.
+  An apply that fails keeps the cursor; a body that cannot be read is skipped, never a deletion; a page id must match
+  `PAGE_ID`. `items.ts` is pure and shared with the server; `local.ts` flattens and applies through the bubble writers
+  (memory and behavior are read, merged and written under their locks: `updateNodes`, `updateBehavior`); `auto.ts` runs in
+  the daemon maintenance check (pull at start, then after 5 idle minutes since the last chat activity, never while a turn
+  or a live agent is running in the bubble, under `.runtime/sync-locks/<scope>`). A bubble deleted elsewhere is removed
+  here except its plugin data (`removeBubbleShared`). Approved plugins (`plugins.ts`, `stage.ts`) are uploaded as
+  `name@hash` bundles: a file list whose contents are content-addressed blobs (sha256), leaving out dependency/build
+  folders, dotfiles, symlinks, `.gitignore` matches and the git repos `plugin.json` pins under `repos` (url + commit + path).
+  They are pulled into `~/.orca/sync/plugins/` (staging only, size and path checked first); only `orca sync` installs
+  them: it lists each plugin, hash and pinned repo (url, commit), asks (or needs `--yes`; a non-interactive sync without
+  it never fetches), and only then clones (`repos.ts`: https/ssh only, isolated git config, no hooks or prompts, no
+  symlinks, no nested or overlapping destinations, no `.git` path parts) before `installStaged` in `cli/plugin.ts`.
+  Plugin data never syncs. `server/` (Bun; metadata in Postgres in the shared `infra-postgres`, file contents in the
+  `infra-minio` bucket `orca` through Bun's S3 client; SQL migrations in `server/migrations/`; Dokploy compose, Tailscale
+  only) imports only `src/core/sync/items.ts` and `src/config/result.ts`; see `server/README.md`.
 - Spans: model requests, tool calls, waits, launches and compactions go to the conversation's `spans.jsonl`
   (`orca spans`). The 12 tools: `bash`, `read`, `write`, `edit` (orchestrator: `read` only), `subagent`, `inbox`,
   `memory`, `notebook`, `behavior`, `skill`, `web_search`, `mcp`.
@@ -145,9 +168,10 @@ What the core is:
 
 Layout: `src/config` (paths, config.toml, state.sqlite, usage.jsonl), `src/api` (providers, accounts, OAuth),
 `src/core` (transcript, inbox, bubbles, archive, images, `loop/`, `tools/`, `plugins/`, `runner/`, `daemon/`,
-session, headless, trust, knowledge), `src/tui` (OpenTUI view, app shell, work page), `src/cli`, `src/test` (shared
-fixtures), `skills/` (shipped with orca). Home: `config.toml`, `system-prompt.md`, `mcp.json`, `usage.jsonl`, `archive.sqlite`,
-`plugins/`, `skills/`, `global/<plugin>/`, `bubbles/<id>/`, `conversations/<id>/{meta.json, transcript/, inbox/,
+`sync/`, session, headless, trust, knowledge), `src/tui` (OpenTUI view, app shell, work page), `src/cli`, `src/test`
+(shared fixtures), `skills/` (shipped with orca), `server/` (the sync server; secrets such as `server/.env` are
+gitignored). Home: `config.toml`, `system-prompt.md`, `mcp.json`, `usage.jsonl`, `archive.sqlite`,
+`sync.json`, `sync/`, `plugins/`, `skills/`, `global/<plugin>/`, `bubbles/<id>/`, `conversations/<id>/{meta.json, transcript/, inbox/,
 runs/, logs/, daemon/, host/, data/, images/}`, `worktrees/<conversation>/<branch>`, `.runtime/`.
 
 Tests: `bunfig.toml` preloads a temporary `ORCA_HOME` for every test file. `ORCA_SCRIPTED=<folder>` swaps the model

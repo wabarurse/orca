@@ -16,7 +16,8 @@ import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, HEADLESS_USAGE, US
 import { runPlugin } from "./plugin";
 import { runSpans } from "./spans";
 import { runPrompt } from "./prompt";
-import { listBubbles, mergeBubbles, removeUnusedBubble, renderMerge, setBubbleDirectory } from "../core/bubbles";
+import { listBubbles, mergeBubbles, renderMerge, setBubbleDirectory } from "../core/bubbles";
+import { runBubbleSync, runSync, syncsBubble } from "./sync";
 import { runClean } from "./scripts/clean";
 import { pull } from "./scripts/pull";
 import { reloadRunningDaemons } from "../core/install";
@@ -112,14 +113,7 @@ export async function main(argv: string[]): Promise<number> {
     out(renderMerge(merged.data, dryRun));
     return 0;
   }
-  if (command === "bubble" && args[0] === "remove" && option(args, "--dir") === null) {
-    const which = args[1];
-    if (which === undefined || args.length !== 2) return misuse("bubble remove needs one bubble", "orca bubble remove <name|id>");
-    const removed = await removeUnusedBubble(which);
-    if (!removed.ok) return refuse(removed.error);
-    out(`removed ${removed.data.name} (${removed.data.id})\n`);
-    return 0;
-  }
+  if (command === "bubble" && syncsBubble(args)) return runBubbleSync(args, out, err, () => conversationArg(args));
   if (command === "bubble" && args[0] === "rename" && option(args, "--dir") === null) {
     const which = args[1], name = args[2];
     if (which === undefined || name === undefined || args.length !== 3) return misuse("bubble rename needs a bubble and one new name (quote a name with spaces)", BUBBLE_RENAME_USAGE);
@@ -130,7 +124,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "bubble") {
     const which = args[0], dir = option(args, "--dir");
-    if (which === undefined || which.startsWith("--") || dir === null) return misuse("bubble needs a bubble name or id, then --dir <folder>", `orca bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  ${BUBBLE_RENAME_USAGE}\n  orca bubble remove <name|id>`);
+    if (which === undefined || which.startsWith("--") || dir === null) return misuse("bubble needs a bubble name or id, then --dir <folder>", `orca bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  ${BUBBLE_RENAME_USAGE}\n  orca bubble remove <name|id> [--everywhere]\n  orca bubble join <name|id> [--conversation id]`);
     const matches = (await listBubbles()).filter(b => b.id === which || b.name === which);
     if (matches.length !== 1) return refuse(matches.length === 0 ? `no bubble ${which}` : `${matches.length} bubbles are named ${which}; use its id`);
     const target = matches[0];
@@ -157,6 +151,7 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "list") { for (const c of await listConversations()) out(`${c.id}  ${c.name.padEnd(16)} ${c.directory}\n`); return 0; }
   if (command === "prompt") return runPrompt(args, out);
   if (command === "mcp") return runMcp(args, line => { out(`${line}\n`); });
+  if (command === "sync") return runSync(args, out, err, ask, process.stdin.isTTY === true);
   if (command === "plugin") return runPlugin(args, out, err, ask, process.stdin.isTTY === true);
   if (command === "clean") return runClean(args, out);
   if (command === "pull") {

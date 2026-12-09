@@ -28,8 +28,10 @@ export async function addUserPrompt(line: string): Promise<Result<string>> {
   const text = line.replace(/\s+/g, " ").trim();
   if (text.length === 0) return fail("nothing to add: give the line to append");
   const path = await ensureUserPrompt();
-  const current = await Bun.file(path).text();
-  await appendFile(path, `${current.length > 0 && !current.endsWith("\n") ? "\n" : ""}- ${text}\n`);
+  await withStorageLock(`${path}.lock`, async () => {
+    const current = await Bun.file(path).text();
+    await appendFile(path, `${current.length > 0 && !current.endsWith("\n") ? "\n" : ""}- ${text}\n`);
+  });
   return ok(path);
 }
 

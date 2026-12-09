@@ -1,4 +1,4 @@
-import { mkdir, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { withStorageLock } from "../lock";
@@ -6,7 +6,8 @@ import { bubbleDir, readJson, rows as validRows, writeFileAtomic } from "./store
 import { fail, ok, type Result } from "../../config";
 
 export type Page = { id: string; title: string; summary: string; bytes: number; author: string; createdAt: string; usedAt: string; archivedAt: string | null };
-const PageRow = z.object({ id: z.string(), title: z.string(), summary: z.string(), bytes: z.number(), author: z.string(), createdAt: z.string(), usedAt: z.string(), archivedAt: z.string().nullable() });
+export const PAGE_ID = /^page-[a-f0-9]{8}$/;
+const PageRow = z.object({ id: z.string().regex(PAGE_ID), title: z.string(), summary: z.string(), bytes: z.number(), author: z.string(), createdAt: z.string(), usedAt: z.string(), archivedAt: z.string().nullable() });
 export const NOTEBOOK = { pages: 200, bytes: 256 * 1024 * 1024, page: 8 * 1024 * 1024, title: 120, summary: 240, read: 24_000, matches: 60 };
 export const ARCHIVE_DAYS = 14;
 
@@ -132,6 +133,48 @@ export async function copyPages(from: string, into: string, renames: ReadonlyMap
     await evict(into, pages, "", now);
     await save(into, pages);
     return ok(added);
+  });
+}
+export async function pageInfo(bubble: string, page: Page): Promise<{ size: number; mtimeMs: number } | null> {
+  const info = await stat(pageFile(bubble, page)).catch(() => null);
+  return info === null || !info.isFile() ? null : { size: info.size, mtimeMs: info.mtimeMs };
+}
+export type SyncedPage = { id: string; title: string; summary: string; author: string; createdAt: string; content: string };
+export async function pageContent(bubble: string, page: Page): Promise<string | null> {
+  const file = Bun.file(pageFile(bubble, page));
+  return await file.exists() ? file.text() : null;
+}
+async function regularOrAbsent(file: string): Promise<boolean> {
+  const info = await lstat(file).catch(() => null);
+  return info === null || info.isFile();
+}
+export async function storeSyncedPage(bubble: string, input: SyncedPage, now = new Date().toISOString()): Promise<Result<Page>> {
+  if (!PAGE_ID.test(input.id)) return fail(`invalid notebook page id ${JSON.stringify(input.id)}`);
+  return locked(bubble, async pages => {
+    const old = pages.find(p => p.id === input.id) ?? null;
+    const page: Page = { id: input.id, title: input.title, summary: input.summary, bytes: Buffer.byteLength(input.content), author: input.author, createdAt: input.createdAt, usedAt: old?.usedAt ?? now, archivedAt: null };
+    const target = pageFile(bubble, page), previous = old === null ? null : pageFile(bubble, old);
+    if (!await regularOrAbsent(target)) return fail(`${input.id}: the page file is not a regular file`);
+    await mkdir(join(dir(bubble), "archive"), { recursive: true });
+    const temp = `${target}.${crypto.randomUUID()}.tmp`;
+    await Bun.write(temp, input.content);
+    await rename(temp, target);
+    if (previous !== null && previous !== target) await rm(previous, { force: true });
+    const rest = pages.filter(p => p.id !== input.id);
+    rest.push(page);
+    await evict(bubble, rest, page.id, now);
+    await save(bubble, rest);
+    return ok(page);
+  });
+}
+export async function dropPage(bubble: string, id: string): Promise<Result<null>> {
+  if (!PAGE_ID.test(id)) return fail(`invalid notebook page id ${JSON.stringify(id)}`);
+  return locked(bubble, async pages => {
+    const old = pages.find(p => p.id === id);
+    if (old === undefined) return ok(null);
+    await rm(pageFile(bubble, old), { force: true });
+    await save(bubble, pages.filter(p => p.id !== id));
+    return ok(null);
   });
 }
 export function renderPages(pages: Page[], limit = 30): string {

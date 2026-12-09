@@ -339,6 +339,16 @@ async function installAndApprove(locals: LocalPlugin[], confirm: Confirm): Promi
   return null;
 }
 
+export async function installStaged(plugins: { name: string; folder: string }[], from: string, yes: boolean, out: Out, ask: Ask, interactive: boolean): Promise<number> {
+  const locals: LocalPlugin[] = [];
+  for (const plugin of plugins) {
+    const local = await pluginAt(plugin.name, plugin.folder);
+    if (!local.ok) { out(`${plugin.name}: ${local.error}\n`); return 1; }
+    locals.push(local.data);
+  }
+  return await installAndApprove(locals, { from, yes, out, ask, interactive }) ?? 0;
+}
+
 async function enable(names: string[], flags: string[], scope: Scope, out: Out, err: Out, ask: Ask, interactive: boolean): Promise<number> {
   const from = option(flags, "--from");
   const locals: LocalPlugin[] = [];

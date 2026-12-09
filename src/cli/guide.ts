@@ -1,6 +1,7 @@
 import { COMMANDS, commandUsage, pluginCommands, type PluginCommand } from "../core/commands";
 import { MCP_USAGE } from "./mcp";
 import { PLUGIN_USAGE } from "./plugin";
+import { SYNC_USAGE } from "./sync";
 import { PROMPT_USAGE } from "./prompt";
 
 const line = (usage: string, about: string): string => `${usage.padEnd(37)} ${about}`;
@@ -21,7 +22,9 @@ export const USAGE = `orca [start] [folder]            open the TUI for a folder
   orca bubble <name|id> --dir <folder>  set a bubble's home folder (chats there see it first)
   ${BUBBLE_MERGE_USAGE}  merge memory, notebook, behavior, chats, plugins; keep <from> as a backup
   ${BUBBLE_RENAME_USAGE}  rename a bubble (no other bubble may have the name)
-  orca bubble remove <name|id>         remove a bubble no chat uses (e.g. a merge backup)
+  orca bubble remove <name|id> [--everywhere]  remove a bubble no chat uses from this device; --everywhere also from the sync server and other devices
+  orca bubble join <name|id> [--conversation id]  link a chat to a bubble (e.g. one pulled by orca sync); sets its home folder if it has none
+  ${SYNC_USAGE}
   orca daemon stop [--conversation id]  shut down the chat's orchestrator daemon (to load changed plugins use orca reload instead)
   ${CHAT_COMMANDS}
   ${PROMPT_USAGE.padEnd(36)} your prompt (~/.orca/system-prompt.md), appended to orca's built-in one
@@ -56,9 +59,9 @@ const GUIDANCE = `How to use it as an agent:
   plugin config without --set/--unset, mcp, mcp test, clean --preview, and model, effort, fast, accounts, mux or
   notifications without an argument (they list the choices, the current one marked *).
 - Change state; only when the user asks: model/effort/fast/accounts/mux/notifications with an argument, compact, stop,
-  clear-chat, msg, rename, bubble, bubble rename, bubble merge, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
+  clear-chat, msg, rename, bubble, bubble rename, bubble merge, bubble join, sync, sync off/on, sync plugins off/on, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
   --set/--unset, mcp login/logout, prompt add. A running TUI shows a changed model, effort or account within a few seconds.
-- Never without an explicit request, and never on your own conversation: delete, bubble remove, daemon stop, kill, clean (without --preview),
+- Never without an explicit request, and never on your own conversation: delete, bubble remove (and --everywhere), sync login/logout, daemon stop, kill, clean (without --preview),
   pull, login, logout (orca reload is the exception above: use it, not daemon stop, to load plugins). They end agents, remove data, replace the binary or change sign-in.
 - orca login gemini <name> saves a Google account label. Select it with
   orca accounts gemini:<name>. orca model lists its available models.
