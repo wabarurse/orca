@@ -130,21 +130,26 @@ async function folderForRemote(remote: string): Promise<string | null> {
   return null;
 }
 
-async function applyBehavior(scope: string, items: Item[], sink: Sink): Promise<void> {
-  if (items.length === 0) return;
+function behaviorChanges(scope: string, items: Item[], sink: Sink): Map<string, BehaviorLine | null> {
   const changes = new Map<string, BehaviorLine | null>();
   for (const item of items) {
     const key = item.key.slice("beh:".length), line = body(item, LineBody);
     if (line.state === "invalid") refuse(sink, scope, item, "unreadable behavior line; kept as it was");
     else changes.set(key, line.state === "value" ? { key, ...line.value } : null);
   }
+  return changes;
+}
+
+async function applyBehavior(scope: string, items: Item[], sink: Sink): Promise<void> {
+  if (items.length === 0) return;
+  const changes = behaviorChanges(scope, items, sink);
   const done = await updateBehavior({ kind: "bubble", bubble: scope }, current => {
     const rows = new Map(current.map(row => [row.key, row]));
     for (const [key, line] of changes) { if (line === null) rows.delete(key); else rows.set(key, line); }
     if (rows.size > BEHAVIOR.lines) sink.warnings.push(`${scope}: ${rows.size} behavior lines, over the limit of ${BEHAVIOR.lines}; all were kept, forget some`);
     return [...rows.values()];
   });
-  if (!done.ok) { sink.warnings.push(`${scope}: behavior: ${done.error}`); sink.failed.push(...items.filter(item => !sink.skipped.includes(item.key)).map(item => item.key)); }
+  if (!done.ok) { sink.warnings.push(`${scope}: behavior: ${done.error}`); sink.failed.push(...items.map(item => item.key).filter(key => !sink.skipped.includes(key))); }
 }
 
 type NodeChange = { id: string; items: Item[] };
@@ -159,27 +164,30 @@ function nodeChanges(items: Item[], sink: Sink, scope: string): NodeChange[] {
   return [...byNode].map(([id, list]) => ({ id, items: list }));
 }
 
-function mergeNode(old: MemoryNode | null, change: NodeChange, sink: Sink, scope: string, at: string): MemoryNode | "remove" | null {
-  let head: z.infer<typeof Head> | null = old === null ? null : { title: old.title, summary: old.summary, keywords: old.keywords };
-  const entries = new Map((old?.entries ?? []).map(e => [entryKey(e), e]));
-  for (const item of change.items) {
-    const part = item.key.slice(`mem:${change.id}#`.length);
-    if (part === "head") {
-      const next = body(item, Head);
-      if (next.state === "invalid") refuse(sink, scope, item, "unreadable node head; kept as it was");
-      else head = next.state === "value" ? next.value : null;
-      continue;
-    }
-    const entry = body(item, EntryBody), name = part.slice("e:".length);
-    if (entry.state === "invalid") refuse(sink, scope, item, "unreadable memory entry; kept as it was");
-    else if (entry.state === "deleted") entries.delete(name);
-    else entries.set(name, entry.value);
+type Parts = { head: z.infer<typeof Head> | null; entries: Map<string, MemoryNode["entries"][number]> };
+
+function foldItem(parts: Parts, id: string, item: Item, sink: Sink, scope: string): void {
+  const part = item.key.slice(`mem:${id}#`.length);
+  if (part === "head") {
+    const next = body(item, Head);
+    if (next.state === "invalid") refuse(sink, scope, item, "unreadable node head; kept as it was");
+    else parts.head = next.state === "value" ? next.value : null;
+    return;
   }
-  if (head === null && entries.size === 0) return old === null ? null : "remove";
-  const sorted = [...entries.values()].sort((a, b) => a.at.localeCompare(b.at));
+  const entry = body(item, EntryBody), name = part.slice("e:".length);
+  if (entry.state === "invalid") refuse(sink, scope, item, "unreadable memory entry; kept as it was");
+  else if (entry.state === "deleted") parts.entries.delete(name);
+  else parts.entries.set(name, entry.value);
+}
+
+function mergeNode(old: MemoryNode | null, change: NodeChange, sink: Sink, scope: string, at: string): MemoryNode | "remove" | null {
+  const parts: Parts = { head: old === null ? null : { title: old.title, summary: old.summary, keywords: old.keywords }, entries: new Map((old?.entries ?? []).map(e => [entryKey(e), e])) };
+  for (const item of change.items) foldItem(parts, change.id, item, sink, scope);
+  if (parts.head === null && parts.entries.size === 0) return old === null ? null : "remove";
+  const sorted = [...parts.entries.values()].sort((a, b) => a.at.localeCompare(b.at));
   const active = sorted.filter(e => e.retired === null).length;
   if (active > LIMITS.active) sink.warnings.push(`${scope}: ${change.id} holds ${active} current entries (limit ${LIMITS.active}); all were kept`);
-  return { id: change.id, title: head?.title ?? change.id, summary: head?.summary ?? "", keywords: head?.keywords ?? [], updated: at, revision: (old?.revision ?? 0) + 1, entries: sorted };
+  return { id: change.id, title: parts.head?.title ?? change.id, summary: parts.head?.summary ?? "", keywords: parts.head?.keywords ?? [], updated: at, revision: (old?.revision ?? 0) + 1, entries: sorted };
 }
 
 async function applyMemory(scope: string, items: Item[], sink: Sink): Promise<void> {

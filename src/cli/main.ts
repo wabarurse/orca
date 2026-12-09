@@ -16,9 +16,8 @@ import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, USAGE } from "./gu
 import { runPlugin } from "./plugin";
 import { runSpans } from "./spans";
 import { runPrompt } from "./prompt";
-import { findBubble, joinBubble, listBubbles, mergeBubbles, removeUnusedBubble, renderMerge, setBubbleDirectory } from "../core/bubbles";
-import { deleteEverywhere } from "../core/sync/client";
-import { runSync } from "./sync";
+import { listBubbles, mergeBubbles, removeUnusedBubble, renderMerge, setBubbleDirectory } from "../core/bubbles";
+import { runBubbleSync, runSync, syncsBubble } from "./sync";
 import { runClean } from "./scripts/clean";
 import { pull } from "./scripts/pull";
 import { reloadRunningDaemons } from "../core/install";
@@ -105,37 +104,7 @@ export async function main(argv: string[]): Promise<number> {
     out(renderMerge(merged.data, dryRun));
     return 0;
   }
-  if (command === "bubble" && args[0] === "remove" && option(args, "--dir") === null) {
-    const which = args[1], everywhere = args[2] === "--everywhere";
-    if (which === undefined || args.length !== (everywhere ? 3 : 2)) { out("usage: orca bubble remove <name|id> [--everywhere]\n"); return 2; }
-    const found = await findBubble(which);
-    if (!found.ok && !(everywhere && /^bubble-[a-f0-9]{8}$/.test(which))) return refuse(found.error);
-    if (found.ok) {
-      const removed = await removeUnusedBubble(found.data.id);
-      if (!removed.ok) return refuse(removed.error);
-      out(`removed ${removed.data.name} (${removed.data.id}) from this device\n`);
-    }
-    if (!everywhere) return 0;
-    const id = found.ok ? found.data.id : which;
-    const remote = await deleteEverywhere(id);
-    if (!remote.ok) return refuse(`${remote.error.message}; retry with: orca bubble remove ${id} --everywhere`);
-    out(`deleted ${id} on the sync server; other devices remove it at their next sync\n`);
-    return 0;
-  }
-  if (command === "bubble" && args[0] === "join" && option(args, "--dir") === null) {
-    const which = args[1];
-    if (which === undefined || which.startsWith("--")) { out("usage: orca bubble join <name|id> [--conversation id]\n"); return 2; }
-    const found = await findBubble(which);
-    if (!found.ok) return refuse(found.error);
-    const picked = await conversationArg(args);
-    if (!picked.ok) return refuse(picked.error);
-    const joined = await joinBubble(picked.data, found.data.id);
-    if (!joined.ok) return refuse(joined.error);
-    const chat = await readConversation(picked.data);
-    if (found.data.directory === null && chat !== null) await setBubbleDirectory(found.data.id, chat.directory);
-    out(`${picked.data} joined ${found.data.name} (${found.data.id})\n`);
-    return 0;
-  }
+  if (command === "bubble" && syncsBubble(args)) return runBubbleSync(args, out, () => conversationArg(args));
   if (command === "bubble" && args[0] === "rename" && option(args, "--dir") === null) {
     const which = args[1], name = args[2];
     if (which === undefined || name === undefined || args.length !== 3) { out(`usage: ${BUBBLE_RENAME_USAGE}\n`); return 2; }

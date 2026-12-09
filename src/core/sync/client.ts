@@ -66,31 +66,38 @@ async function removedHere(scope: string, name: string, manifest: Manifest): Pro
 
 const problem = (message: string): Problem => ({ kind: "setup", message });
 
+type Base = { local: Map<string, LocalItem>; items: Record<string, Known>; replaced: number; backup: string | null; part: number };
+
+async function takeServerPage(scope: string, changes: readonly Item[], base: Base, result: ScopeResult): Promise<Result<null, Problem>> {
+  const wanted = changes.filter(item => syncsKey(scope, item.key));
+  const differs = wanted.filter(item => base.local.get(item.key)?.hash !== (item.deleted ? undefined : item.hash));
+  const saved: Saved[] = [];
+  for (const item of differs) { const mine = base.local.get(item.key); if (mine !== undefined) saved.push({ key: item.key, body: await mine.body() }); }
+  const kept = await saveBackup(scope, saved, base.part++);
+  if (!kept.ok) return fail(problem(kept.error));
+  base.backup = kept.data ?? base.backup;
+  base.replaced += saved.length;
+  const applied = await applyItems(scope, differs);
+  result.warnings.push(...applied.warnings);
+  if (applied.failed.length > 0) return fail(problem(`could not apply the server's copy of ${applied.failed.length} item(s); nothing was marked as synced`));
+  for (const item of differs.filter(i => !applied.skipped.includes(i.key))) count(result.pulled, item.key);
+  for (const item of wanted.filter(i => !applied.skipped.includes(i.key))) base.items[item.key] = { hash: item.hash, stamp: item.stamp, deleted: item.deleted };
+  return ok(null);
+}
+
 async function baseline(settings: Settings, scope: string, timeoutMs: number, result: ScopeResult): Promise<Result<Manifest, Problem>> {
-  const local = new Map((await localItems(scope)).map(item => [item.key, item]));
-  const items: Record<string, Known> = {};
-  let cursor = 0, more = true, part = 0, replaced = 0, backup: string | null = null;
+  const base: Base = { local: new Map((await localItems(scope)).map(item => [item.key, item])), items: {}, replaced: 0, backup: null, part: 0 };
+  let cursor = 0, more = true;
   while (more) {
     const res = await call(settings, settings.server, "POST", `/v1/bubbles/${scope}/sync`, { cursor, changes: [] }, SyncResponse, timeoutMs);
     if (!res.ok) return res;
-    const wanted = res.data.changes.filter(item => syncsKey(scope, item.key));
-    const differs = wanted.filter(item => local.get(item.key)?.hash !== (item.deleted ? undefined : item.hash));
-    const saved: Saved[] = [];
-    for (const item of differs) { const mine = local.get(item.key); if (mine !== undefined) saved.push({ key: item.key, body: await mine.body() }); }
-    const kept = await saveBackup(scope, saved, part++);
-    if (!kept.ok) return fail(problem(kept.error));
-    backup = kept.data ?? backup;
-    replaced += saved.length;
-    const applied = await applyItems(scope, differs);
-    result.warnings.push(...applied.warnings);
-    if (applied.failed.length > 0) return fail(problem(`could not apply the server's copy of ${applied.failed.length} item(s); nothing was marked as synced`));
-    for (const item of differs.filter(i => !applied.skipped.includes(i.key))) count(result.pulled, item.key);
-    for (const item of wanted.filter(i => !applied.skipped.includes(i.key))) items[item.key] = { hash: item.hash, stamp: item.stamp, deleted: item.deleted };
+    const taken = await takeServerPage(scope, res.data.changes, base, result);
+    if (!taken.ok) return taken;
     cursor = res.data.rev;
     more = res.data.more;
   }
-  if (replaced > 0 && backup !== null) result.warnings.push(`first sync of ${scope}: ${replaced} local value(s) differed from the server's and were replaced by the server's copy; the previous values are saved in ${backup.replace(/-\d+\.json$/, "-*.json")}`);
-  return ok({ cursor, items, pending: {}, syncedAt: 0, checkedAt: 0 });
+  if (base.replaced > 0 && base.backup !== null) result.warnings.push(`first sync of ${scope}: ${base.replaced} local value(s) differed from the server's and were replaced by the server's copy; the previous values are saved in ${base.backup.replace(/-\d+\.json$/, "-*.json")}`);
+  return ok({ cursor, items: base.items, pending: {}, syncedAt: 0, checkedAt: 0 });
 }
 
 type Run = {
@@ -190,6 +197,22 @@ async function firstContact(settings: Settings, scope: string, server: BubbleRow
   return first.ok ? ok({ ...first.data, pending: loaded.pending }) : first;
 }
 
+const moved = (result: ScopeResult): boolean => Object.keys(result.pushed).length + Object.keys(result.pulled).length > 0;
+
+async function settle(run: Run, server: BubbleRow | null, name: string): Promise<ScopeResult> {
+  const { scope, result } = run;
+  const remoteSame = server === null ? run.local.size === 0 && run.manifest.cursor === 0 : server.rev === run.manifest.cursor;
+  if (run.queue.length === 0 && remoteSame) {
+    await saveManifest(scope, { ...run.manifest, syncedAt: Date.now(), checkedAt: Date.now() });
+    return { ...result, outcome: moved(result) ? "synced" : "unchanged" };
+  }
+  const done = await exchange(run);
+  if (!done.ok) return done.error.kind === "gone" ? dropDeleted(scope, name) : failed(result, done.error.message);
+  if (run.resync) await finishResync(run);
+  await saveManifest(scope, { ...run.manifest, syncedAt: Date.now(), checkedAt: Date.now() });
+  return { ...result, outcome: moved(result) ? "synced" : "unchanged" };
+}
+
 async function syncScope(settings: Settings, scope: string, server: BubbleRow | null, timeoutMs: number): Promise<ScopeResult> {
   const name = await scopeName(scope, server), result = blank(scope, name);
   if (server?.deleted === true) return dropDeleted(scope, name);
@@ -201,18 +224,7 @@ async function syncScope(settings: Settings, scope: string, server: BubbleRow | 
   if (!first.ok) return first.error.kind === "gone" ? dropDeleted(scope, name) : failed(result, first.error.message);
   const run: Run = { settings, scope, timeoutMs, result, manifest: first.data, local: new Map(), queue: [], tried: new Map(), seen: new Set(), resync: false };
   await observe(run);
-  const remoteSame = server === null ? run.local.size === 0 && run.manifest.cursor === 0 : server.rev === run.manifest.cursor;
-  if (run.queue.length === 0 && remoteSame) {
-    await saveManifest(scope, { ...run.manifest, syncedAt: Date.now(), checkedAt: Date.now() });
-    return { ...result, outcome: Object.keys(result.pulled).length > 0 ? "synced" : "unchanged" };
-  }
-  const done = await exchange(run);
-  if (!done.ok && done.error.kind === "gone") return dropDeleted(scope, name);
-  if (!done.ok) return failed(result, done.error.message);
-  if (run.resync) await finishResync(run);
-  await saveManifest(scope, { ...run.manifest, syncedAt: Date.now(), checkedAt: Date.now() });
-  const moved = Object.keys(result.pushed).length + Object.keys(result.pulled).length > 0;
-  return { ...result, outcome: moved ? "synced" : "unchanged" };
+  return settle(run, server, name);
 }
 
 export async function listServerBubbles(settings: Settings, timeoutMs: number): Promise<Result<BubbleRow[], Problem>> {

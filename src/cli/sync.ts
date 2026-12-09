@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { loadConfig, paths } from "../config";
-import { findBubble, listBubbles } from "../core/bubbles";
+import { loadConfig, paths, type Result } from "../config";
+import { findBubble, joinBubble, listBubbles, removeUnusedBubble, setBubbleDirectory } from "../core/bubbles";
+import { readConversation } from "../core/conversations";
 import { builtinPlugins, pluginHash } from "../core/plugins";
 import {
-  cloneStaged, describeCounts, login, logout, markInstalled, readSettings, saveSettings, scopesWithLocalChanges, serverProblem, syncAll, type PendingPlugin, type ScopeResult, type SyncReport,
+  cloneStaged, deleteEverywhere, describeCounts, login, logout, markInstalled, readSettings, saveSettings, scopesWithLocalChanges, serverProblem, syncAll, type PendingPlugin, type ScopeResult, type Settings, type SyncReport,
 } from "../core/sync/client";
 import { PLUGIN, SCOPE, USER_SCOPE } from "../core/sync/items";
 import { installStaged } from "./plugin";
@@ -99,40 +100,84 @@ async function showPending(shown: readonly ScopeResult[], pending: readonly Pend
 async function installPending(pending: readonly PendingPlugin[], yes: boolean, out: Out, ask: Ask, interactive: boolean): Promise<number> {
   const declined = await consent(pending, yes, out, ask, interactive);
   if (declined !== null) return declined;
-  const notes: string[] = [];
   for (const p of pending.filter(plugin => plugin.repos.length > 0)) {
     out(`${p.name}: fetching ${p.repos.length} pinned repo${p.repos.length === 1 ? "" : "s"} into the staging folder (nothing runs yet)\n`);
     const cloned = await cloneStaged(p);
     if (!cloned.ok) { out(`${p.name}: ${cloned.error}; not installed\n`); return 1; }
-    notes.push(`${p.name} includes code from: ${cloned.data.map(r => `${r.url} @ ${r.commit.slice(0, 12)} (${r.path})`).join(", ")}`);
+    out(`${p.name}: fetched ${cloned.data.map(r => `${r.url} @ ${r.commit.slice(0, 12)}`).join(", ")}\n`);
   }
   const from = [...new Set(pending.map(p => p.from))].join(", ");
-  const installed = await installStaged([...pending], from, notes, true, out, ask, interactive);
+  const installed = await installStaged([...pending], from, true, out, ask, interactive);
   if (installed !== 0) return installed;
   for (const p of pending) await markInstalled(p);
   out(`installed ${pending.map(p => p.name).join(", ")}; run orca reload in a running chat to load them\n`);
   return 0;
 }
 
-export async function runSync(args: string[], out: Out, ask: Ask, interactive: boolean): Promise<number> {
+async function admin(args: string[], out: Out): Promise<number | null> {
   const [action, first, second] = args;
   if (action === "login") return pair(first, out);
   if (action === "logout") { out(await logout() ? "token removed from this device; revoke it on the server with: bun server/main.ts device revoke <name>\n" : "not logged in\n"); return 0; }
   if ((action === "off" || action === "on") && first !== undefined && second === undefined) return toggle("off", action, first, out);
   if (action === "plugins" && (first === "off" || first === "on") && second !== undefined) return toggle("pluginsOff", first, second, out);
   if (action !== undefined && action !== "--yes") { out(`usage:\n  ${SYNC_USAGE}\n`); return 2; }
+  return null;
+}
 
+async function unreachable(settings: Settings, out: Out): Promise<number> {
+  const waiting = await scopesWithLocalChanges(settings);
+  out(`server unreachable: ${waiting.length} bubble${waiting.length === 1 ? " has" : "s have"} local changes, will push next sync\n`);
+  return 1;
+}
+
+export async function runSync(args: string[], out: Out, ask: Ask, interactive: boolean): Promise<number> {
+  const handled = await admin(args, out);
+  if (handled !== null) return handled;
   const settings = await readSettings();
   if (settings === null) { out("not logged in: orca sync login <url>\n"); return 1; }
   const report = await syncAll(settings, 120_000);
-  if (!report.ok) {
-    if (report.error.kind !== "unreachable") { out(`sync failed: ${report.error.message}\n`); return 1; }
-    const waiting = await scopesWithLocalChanges(settings);
-    out(`server unreachable: ${waiting.length} bubble${waiting.length === 1 ? " has" : "s have"} local changes, will push next sync\n`);
-    return 1;
-  }
+  if (!report.ok && report.error.kind === "unreachable") return unreachable(settings, out);
+  if (!report.ok) { out(`sync failed: ${report.error.message}\n`); return 1; }
   const shown = showScopes(report.data, out);
   await showPending(shown, report.data.plugins, out);
   if (report.data.plugins.length === 0) return report.data.scopes.some(r => r.outcome === "failed") ? 1 : 0;
   return installPending(report.data.plugins, args.includes("--yes"), out, ask, interactive);
 }
+
+export const syncsBubble = (args: string[]): boolean => (args[0] === "remove" || args[0] === "join") && !args.includes("--dir");
+
+const stop = (error: string): number => { process.stderr.write(`orca: ${error}\n`); return 1; };
+
+async function removeBubble(args: string[], out: Out): Promise<number> {
+  const which = args[1], everywhere = args[2] === "--everywhere";
+  if (which === undefined || args.length !== (everywhere ? 3 : 2)) { out("usage: orca bubble remove <name|id> [--everywhere]\n"); return 2; }
+  const found = await findBubble(which);
+  if (!found.ok && !(everywhere && SCOPE.test(which))) return stop(found.error);
+  if (found.ok) {
+    const removed = await removeUnusedBubble(found.data.id);
+    if (!removed.ok) return stop(removed.error);
+    out(`removed ${removed.data.name} (${removed.data.id}) from this device\n`);
+  }
+  if (!everywhere) return 0;
+  const id = found.ok ? found.data.id : which, remote = await deleteEverywhere(id);
+  if (!remote.ok) return stop(`${remote.error.message}; retry with: orca bubble remove ${id} --everywhere`);
+  out(`deleted ${id} on the sync server; other devices remove it at their next sync\n`);
+  return 0;
+}
+
+async function joinBubbleHere(args: string[], out: Out, conversation: () => Promise<Result<string>>): Promise<number> {
+  const which = args[1];
+  if (which === undefined || which.startsWith("--")) { out("usage: orca bubble join <name|id> [--conversation id]\n"); return 2; }
+  const found = await findBubble(which);
+  if (!found.ok) return stop(found.error);
+  const picked = await conversation();
+  if (!picked.ok) return stop(picked.error);
+  const joined = await joinBubble(picked.data, found.data.id);
+  if (!joined.ok) return stop(joined.error);
+  const chat = await readConversation(picked.data);
+  if (found.data.directory === null && chat !== null) await setBubbleDirectory(found.data.id, chat.directory);
+  out(`${picked.data} joined ${found.data.name} (${found.data.id})\n`);
+  return 0;
+}
+
+export const runBubbleSync = (args: string[], out: Out, conversation: () => Promise<Result<string>>): Promise<number> => args[0] === "remove" ? removeBubble(args, out) : joinBubbleHere(args, out, conversation);

@@ -55,27 +55,31 @@ async function syncDue(settings: Settings, conversation: string, due: readonly s
   return ok(null);
 }
 
+type Gate = { started: boolean };
+
+async function autoOnce(gate: Gate, conversation: string, log: (text: string) => void): Promise<Result<null, string>> {
+  const settings = await readSettings();
+  if (settings === null) return ok(null);
+  const bubble = (await readConversation(conversation))?.bubble ?? null;
+  const state = bubble === null ? { busy: false, lastMs: 0 } : await activity(bubble);
+  const due = await dueScopes(settings, conversation, bubble, state, !gate.started);
+  gate.started = gate.started || !state.busy;
+  if (due.length === 0) return ok(null);
+  const synced = await syncDue(settings, conversation, due, log);
+  if (!synced.ok) return synced;
+  const staged = await withStorageLock(syncLock("plugins"), () => syncPluginsOnly(settings, TIMEOUT_MS));
+  if (!staged.ok) return fail(staged.error.message);
+  if (staged.data.length > 0) log(`sync: plugins staged, waiting for orca sync to approve: ${staged.data.join(", ")}\n`);
+  return ok(null);
+}
+
 export function autoSync(conversation: string, log: (text: string) => void): () => Promise<void> {
-  let next = 0, backoff = CHECK_MS, started = false, running = false;
-  const once = async (): Promise<Result<null, string>> => {
-    const settings = await readSettings();
-    if (settings === null) return ok(null);
-    const bubble = (await readConversation(conversation))?.bubble ?? null;
-    const state = bubble === null ? { busy: false, lastMs: 0 } : await activity(bubble);
-    const first = !started, due = await dueScopes(settings, conversation, bubble, state, first);
-    started = started || !state.busy;
-    if (due.length === 0) return ok(null);
-    const synced = await syncDue(settings, conversation, due, log);
-    if (!synced.ok) return synced;
-    const staged = await withStorageLock(syncLock("plugins"), () => syncPluginsOnly(settings, TIMEOUT_MS));
-    if (!staged.ok) return fail(staged.error.message);
-    if (staged.data.length > 0) log(`sync: plugins staged, waiting for orca sync to approve: ${staged.data.join(", ")}\n`);
-    return ok(null);
-  };
+  const gate: Gate = { started: false };
+  let next = 0, backoff = CHECK_MS, running = false;
   return async () => {
     if (running || Date.now() < next) return;
     running = true;
-    const done = await once().catch((error: unknown) => fail(errorMessage(error)));
+    const done = await autoOnce(gate, conversation, log).catch((error: unknown) => fail(errorMessage(error)));
     running = false;
     if (done.ok) { backoff = CHECK_MS; next = Date.now() + CHECK_MS; return; }
     log(`sync: ${done.error}; retrying in ${Math.round(backoff / 1000)} s\n`);

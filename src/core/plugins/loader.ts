@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync } from "node:fs";
+import { createReadStream, existsSync, type Stats } from "node:fs";
 import { lstat, readdir, readlink, realpath } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { asRecord, errorMessage, fail, loadConfig, ok, paths, type Result } from "../../config";
@@ -47,8 +47,13 @@ export function builtinPlugins(): BuiltinPlugin[] { return builtins; }
 
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 
-async function hashFile(hash: ReturnType<typeof createHash>, path: string): Promise<void> {
+async function hashLeaf(hash: ReturnType<typeof createHash>, dir: string, path: string, info: Stats): Promise<void> {
+  const name = relative(dir, path);
+  if (info.isSymbolicLink()) hash.update(name).update("\0link:").update(await readlink(path)).update("\0");
+  if (!info.isFile()) return;
+  hash.update(name).update("\0");
   for await (const chunk of createReadStream(path)) hash.update(typeof chunk === "string" ? chunk : new Uint8Array(chunk));
+  hash.update("\0");
 }
 
 export async function pluginHash(dir: string): Promise<string> {
@@ -56,15 +61,9 @@ export async function pluginHash(dir: string): Promise<string> {
   const walk = async (folder: string): Promise<void> => {
     for (const name of (await readdir(folder).catch((): string[] => [])).sort()) {
       if (name === "node_modules" || name.startsWith(".")) continue;
-      const path = join(folder, name);
-      const info = await lstat(path);
-      if (info.isSymbolicLink()) hash.update(relative(dir, path)).update("\0link:").update(await readlink(path)).update("\0");
-      else if (info.isDirectory()) await walk(path);
-      else if (info.isFile()) {
-        hash.update(relative(dir, path)).update("\0");
-        await hashFile(hash, path);
-        hash.update("\0");
-      }
+      const path = join(folder, name), info = await lstat(path);
+      if (info.isDirectory()) await walk(path);
+      else await hashLeaf(hash, dir, path, info);
     }
   };
   await walk(dir);
