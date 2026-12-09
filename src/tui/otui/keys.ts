@@ -32,7 +32,7 @@ export function mouseFrom(event: MouseEvent): Key | null {
   const x = event.x + 1, y = event.y + 1;
   if (event.type === "scroll") {
     const direction = event.scroll?.direction;
-    return direction === "up" ? { name: "wheelup" } : direction === "down" ? { name: "wheeldown" } : null;
+    return direction === "up" ? { name: "wheelup", x, y } : direction === "down" ? { name: "wheeldown", x, y } : null;
   }
   if (event.button !== 0) return null;
   if (event.type === "down") return { name: "mousedown", x, y };

@@ -16,17 +16,21 @@ import { removeConversation } from "../core/lifecycle";
 import { pluginHash } from "../core/plugins/loader";
 import { say } from "../core/daemon/client";
 import { builtinPlugins, defineBackground, definePlugin, defineUi, noHooks, registerBuiltins, type BuiltinPlugin } from "../core/plugins";
+import type { Row } from "../core/plugins/types";
+import { newRun, updateRun, writeRun, type RunRecord } from "../core/runner/runs";
 import { openTranscript } from "../core/transcript";
 import { setTrust } from "../core/trust";
 import { tempHome } from "../test/home";
 import { fakeOllama } from "../test/ollama";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
 import type { NewEntry } from "../core/types";
+import { agentRows, type Clock } from "./agents";
 import { App } from "./app";
+import { isHeading } from "./archive";
 import { toolLabel } from "../core/toolview";
 import { keyLogRedacted, type Key, type screens, selectionMarks, type Terminal } from "./components";
 import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
-import { renderWork } from "./work";
+import { renderWork, settleRow, stepRow, wheelWork } from "./work";
 
 describe("the app", () => {
   const home = tempHome("tui");
@@ -813,6 +817,76 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       t.app.stop();
     });
 
+    test("the Agents page lists running agents under Active, then the rest by last use under date headings; keys and the wheel pass over the headings, the wheel moves the list or the details and never the chat, and the selection follows its agent", async () => {
+      const now = Date.parse("2026-12-09T12:30:00.000Z"), ago = (minutes: number): string => new Date(now - minutes * 60_000).toISOString();
+      const t = fakeTerminal();
+      const scrolled: string[] = [];
+      const sleeper = Bun.spawn(["sleep", "60"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-agents-")), now: () => now, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }),
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      await a.start();
+      await t.dismiss();
+      const id = a.conversationId();
+      const add = async (agent: string, patch: Partial<RunRecord>): Promise<RunRecord> => {
+        const record: RunRecord = { ...newRun({ conversation: id, agent, role: "worker", bundle: "worker", branch: agent, runner: "plain" }), state: "exited", ...patch };
+        await writeRun(record);
+        return record;
+      };
+      await add("worker-old", { startedAt: ago(3 * 24 * 60 + 60), endedAt: ago(3 * 24 * 60) });
+      const early = await add("worker-early", { startedAt: ago(120), endedAt: ago(60) });
+      await add("worker-live", { state: "running", pid: sleeper.pid, startedAt: ago(2 * 24 * 60) });
+      await add("worker-late", { state: "failed", startedAt: ago(180), endedAt: ago(10) });
+      await add("worker-yesterday", { state: "reported", startedAt: ago(25 * 60), endedAt: ago(24 * 60) });
+      mkdirSync(dirname(early.log), { recursive: true });
+      writeFileSync(early.log, Array.from({ length: 40 }, (_, i) => `log line ${i}`).join("\n"));
+      const listed = (count: number): string[] => t.text().split("\n").slice(3, 3 + count).map(line => line.slice(0, 30).trim());
+      const table = { x: 10, y: 5 }, details = { x: 10, y: 20 };
+
+      try {
+        t.terminal.scroll = by => { scrolled.push(by); };
+        await t.press({ name: "a", ctrl: true });
+        await t.shows("› worker-live");
+        expect(listed(7)).toEqual(["Active", "› worker-live", "Today", "worker-late", "worker-early", "Yesterday", "worker-yesterday"]);
+        expect(listed(9).slice(7).join(" · ")).toMatch(/^\w{3} \d Dec · worker-old$/);
+        expect(t.text()).toContain("1 of 5");
+        await t.press({ name: "up" });
+        expect(listed(2)).toEqual(["Active", "› worker-live"]);
+        await t.press({ name: "char", text: "j" });
+        await t.shows("› worker-late");
+        expect(listed(4)).toEqual(["Active", "worker-live", "Today", "› worker-late"]);
+        await t.press({ name: "enter" });
+        expect(await t.shows("worker-late is not running")).toContain("› worker-late");
+
+        await t.press({ name: "wheeldown", ...table });
+        await t.shows("› worker-early");
+        await t.press({ name: "wheeldown", ...table });
+        await t.shows("› worker-yesterday");
+        expect(listed(7).slice(4)).toEqual(["worker-early", "Yesterday", "› worker-yesterday"]);
+        await t.press({ name: "wheelup", ...table });
+        await t.shows("› worker-early");
+        expect(await t.shows("log line 18")).not.toContain("log line 19");
+        expect(t.text()).toContain("3 of 5");
+        await t.press({ name: "wheeldown", ...details });
+        expect(await t.shows("log line 19")).toContain("› worker-early");
+        await t.press({ name: "wheelup", ...details }, { name: "wheelup", ...details });
+        expect(t.text()).not.toContain("log line 19");
+        await t.press({ name: "wheeldown", ...details }, { name: "wheeldown", ...table });
+        await t.shows("› worker-yesterday");
+        await t.press({ name: "wheelup", ...table });
+        await t.shows("› worker-early");
+        expect(await t.shows("log line 18")).not.toContain("log line 19");
+        expect(scrolled).toEqual([]);
+
+        await updateRun(id, "worker-old", { endedAt: ago(1) });
+        await t.press({ name: "char", text: "r" });
+        await t.shows("4 of 5");
+        expect(listed(8)).toEqual(["Active", "worker-live", "Today", "worker-old", "worker-late", "› worker-early", "Yesterday", "worker-yesterday"]);
+      } finally {
+        sleeper.kill();
+        a.stop();
+      }
+    });
+
     test("a finished selection is copied to the clipboard and a clicked link opens in the browser; only web and mail links open", async () => {
       const copied: string[] = [], opened: string[] = [];
       const t = fakeTerminal();
@@ -1447,5 +1521,70 @@ describe("the picker", () => {
       expect(rows.slice(at - 3, at).every(r => r.startsWith("word"))).toBe(true);
       expect(rows[at + 1]).toBe("  no");
     });
+  });
+});
+
+describe("the agents list", () => {
+  const run = (agent: string, patch: Partial<RunRecord>): RunRecord => ({ ...newRun({ conversation: "c", agent, role: "worker", bundle: "worker", branch: agent, runner: "plain" }), state: "exited", ...patch });
+  const clock = (now: string, minutes: number): Clock => ({ now: Date.parse(now), offset: () => minutes });
+  const names = (rows: Row[]): string[] => rows.map(row => row.name);
+  const live = (record: RunRecord): boolean => record.agent.startsWith("live");
+  const info = (rows: Row[], id: string): string => rows.find(row => row.id === id)?.info ?? "";
+
+  test("running agents come first under Active whatever their start date, then the rest by last use, newest first", () => {
+    const rows = agentRows([
+      run("ended-early", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "2026-12-09T09:30:00.000Z" }),
+      run("live-old", { state: "running", startedAt: "2026-12-01T08:00:00.000Z" }),
+      run("ended-late", { startedAt: "2026-12-09T08:00:00.000Z", endedAt: "2026-12-09T11:45:00.000Z", lastTool: "bash", model: "claude-x", effort: "high" }),
+      run("never-ended", { state: "failed", startedAt: "2026-12-09T10:00:00.000Z", pidSince: "2026-12-09T10:05:00.000Z" }),
+      run("live-new", { state: "reported", startedAt: "2026-12-09T12:00:00.000Z" }),
+      run("gone", { state: "running", startedAt: "2026-12-09T07:00:00.000Z" }),
+    ], live, clock("2026-12-09T12:30:00.000Z", 0));
+    expect(names(rows)).toEqual(["Active", "live-new", "live-old", "Today", "ended-late", "never-ended", "ended-early", "gone"]);
+    expect(rows.filter(row => !isHeading(row)).map(row => `${row.status} ${row.tone}`)).toEqual(["reported good", "running good", "exited dim", "failed bad", "exited dim", "exited dim"]);
+    expect(info(rows, "live-new")).toBe("worker · - · 12:00");
+    expect(info(rows, "live-old")).toBe("worker · - · Tue 1 Dec 08:00");
+    expect(info(rows, "ended-late")).toBe("worker · claude-x high · bash · 11:45");
+    expect(info(rows, "never-ended")).toBe("worker · - · 10:05");
+  });
+
+  test("the groups follow the local date of the last use: Today, Yesterday, then the date, across midnight and in the local time zone", () => {
+    const runs = [
+      run("a", { startedAt: "2026-12-09T00:00:00.000Z", endedAt: "2026-12-09T00:10:00.000Z" }),
+      run("b", { startedAt: "2026-12-08T23:00:00.000Z", endedAt: "2026-12-08T23:50:00.000Z" }),
+      run("c", { startedAt: "2026-12-07T23:00:00.000Z", endedAt: "2026-12-07T23:50:00.000Z" }),
+      run("d", { startedAt: "2026-12-07T00:00:00.000Z", endedAt: "2026-12-07T00:10:00.000Z" }),
+      run("e", { startedAt: "2025-12-31T11:00:00.000Z", endedAt: "2025-12-31T12:00:00.000Z" }),
+    ];
+    const at = "2026-12-09T00:30:00.000Z";
+    const utc = agentRows(runs, live, clock(at, 0)), newYork = agentRows(runs, live, clock(at, -300)), kolkata = agentRows(runs, live, clock(at, 330));
+    expect(names(utc)).toEqual(["Today", "a", "Yesterday", "b", "Mon 7 Dec", "c", "d", "Wed 31 Dec 2025", "e"]);
+    expect(names(newYork)).toEqual(["Today", "a", "b", "Yesterday", "c", "Sun 6 Dec", "d", "Wed 31 Dec 2025", "e"]);
+    expect(names(kolkata)).toEqual(["Today", "a", "b", "Yesterday", "c", "Mon 7 Dec", "d", "Wed 31 Dec 2025", "e"]);
+    expect([utc, newYork, kolkata].map(rows => info(rows, "a"))).toEqual(["worker · - · 00:10", "worker · - · 19:10", "worker · - · 05:40"]);
+  });
+
+  test("a date heading is never selected: keys and the wheel pass over it, the selection settles on an agent and the count leaves headings out", () => {
+    const rows = agentRows([run("live-one", { state: "running", startedAt: "2026-12-09T12:00:00.000Z" }), run("first", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "2026-12-09T11:00:00.000Z" }),
+      run("second", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "2026-12-09T10:00:00.000Z" })], live, clock("2026-12-09T12:30:00.000Z", 0));
+    expect(rows.map(row => isHeading(row) ? `[${row.name}]` : row.name)).toEqual(["[Active]", "live-one", "[Today]", "first", "second"]);
+    expect([stepRow(rows, 1, 1), stepRow(rows, 3, -1), stepRow(rows, 1, -1), stepRow(rows, 4, 1)]).toEqual([3, 1, 1, 4]);
+    expect([settleRow(rows, 0), settleRow(rows, 2), settleRow(rows, 9), settleRow(rows.slice(0, 1), 0), settleRow([], 0)]).toEqual([1, 3, 4, 0, 0]);
+    const shown = renderWork({ tabs: [{ id: "agents", title: "Agents", count: null }], active: 0, rows, index: 3, pick: null, details: [], detailTop: 0, status: "", error: null }, 80, 30).map(row => Bun.stripANSI(row));
+    expect(shown[0]).toContain("2 of 3");
+    expect(shown.slice(3, 8).map(row => row.slice(0, 12).trim())).toEqual(["Active", "live-one", "Today", "› first", "second"]);
+  });
+
+  test("the wheel over the table moves the selection, over the details it scrolls them, and both stop at their ends", () => {
+    const rows = agentRows([run("live-one", { state: "running", startedAt: "2026-12-09T12:00:00.000Z" }), run("first", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "2026-12-09T11:00:00.000Z" }),
+      run("second", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "2026-12-09T10:00:00.000Z" })], live, clock("2026-12-09T12:30:00.000Z", 0));
+    const view = { rows, index: 1, details: [{ title: "Log", lines: Array.from({ length: 40 }, (_, i) => `line ${i}`) }], detailTop: 0, error: null };
+    expect([4, 0, null].map(row => wheelWork(view, 1, row, 30))).toEqual([{ index: 3, detailTop: 0 }, { index: 3, detailTop: 0 }, { index: 3, detailTop: 0 }]);
+    expect(wheelWork(view, -1, 7, 30)).toEqual({ index: 1, detailTop: 0 });
+    expect(wheelWork({ ...view, index: 4 }, 1, 7, 30)).toEqual({ index: 4, detailTop: 0 });
+    expect(wheelWork(view, 1, 8, 30)).toEqual({ index: 1, detailTop: 1 });
+    expect(wheelWork(view, -1, 20, 30)).toEqual({ index: 1, detailTop: 0 });
+    expect(wheelWork({ ...view, detailTop: 21 }, 1, 20, 30)).toEqual({ index: 1, detailTop: 21 });
+    expect(wheelWork({ ...view, detailTop: 60 }, -1, 20, 30)).toEqual({ index: 1, detailTop: 21 });
   });
 });
