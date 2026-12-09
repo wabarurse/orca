@@ -115,12 +115,19 @@ export async function installPending(pending: readonly PendingPlugin[], yes: boo
   return 0;
 }
 
-async function admin(args: string[], out: Out, err: Out): Promise<number | null> {
+async function toggles(args: string[], out: Out, err: Out): Promise<number | null> {
   const [action, first, second] = args;
-  if (action === "login") return args.length > 2 ? misuse(err, "sync login takes one URL", "orca sync login <url>") : pair(first, out, err);
-  if (action === "logout") { out(await logout() ? "token removed from this device; revoke it on the server with: bun server/main.ts device revoke <name>\n" : "not logged in\n"); return 0; }
   if ((action === "off" || action === "on") && first !== undefined && second === undefined) return toggle("off", action, first, out, err);
   if (action === "plugins" && (first === "off" || first === "on") && second !== undefined) return toggle("pluginsOff", first, second, out, err);
+  return null;
+}
+
+async function admin(args: string[], out: Out, err: Out): Promise<number | null> {
+  const [action, first] = args;
+  if (action === "login") return args.length > 2 ? misuse(err, "sync login takes one URL", "orca sync login <url>") : pair(first, out, err);
+  if (action === "logout") { out(await logout() ? "token removed from this device; revoke it on the server with: bun server/main.ts device revoke <name>\n" : "not logged in\n"); return 0; }
+  const toggled = await toggles(args, out, err);
+  if (toggled !== null) return toggled;
   if (action !== undefined && (action !== "--yes" || args.length > 1)) return misuse(err, `unknown sync arguments: ${args.join(" ")}`, SYNC_USAGE);
   return null;
 }
