@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { ensureBuiltinSkills } from "../core/builtin-skills";
 import { command, COMMANDS, commandUsage, type Choices, type CommandContext } from "../core/commands";
 import { createConversation, markDeleting, readConversation, saveConversation } from "../core/conversations";
 import { pending } from "../core/inbox";
-import { withInstallation } from "../core/install/installation";
+import { HARNESS_ORIGIN, installedApp, pullHarness, updateCommand, withInstallation, type UpdateCommand } from "../core/install";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
 import { closedPort, fakeOllama, type FakeModel } from "../test/ollama";
@@ -428,6 +428,48 @@ describe("orca pull", () => {
   });
 });
 
+describe("orca pull of the runtime clone", () => {
+  const offline: UpdateCommand = async (argv, cwd, env) => argv.includes("fetch") ? { code: 1, out: "", err: "offline" } : updateCommand(argv, cwd, env);
+  const git = (cwd: string, home: string, ...args: string[]): void => {
+    const done = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+    expect(done.exitCode).toBe(0);
+  };
+  const runtime = async (): Promise<{ home: string; app: string; object: string }> => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "orca-pull-")));
+    const app = installedApp(home);
+    mkdirSync(app, { recursive: true, mode: 0o755 });
+    git(app, home, "init", "-q", "-b", "main");
+    git(app, home, "remote", "add", "origin", HARNESS_ORIGIN);
+    writeFileSync(join(app, "README.md"), "orca\n");
+    git(app, home, "add", "README.md");
+    git(app, home, "commit", "-q", "-m", "first");
+    const objects = join(app, ".git", "objects");
+    const folder = readdirSync(objects).find(name => /^[0-9a-f]{2}$/.test(name)) ?? "";
+    const object = join(objects, folder, readdirSync(join(objects, folder))[0] ?? "");
+    const file = join(home, `src-${crypto.randomUUID()}`);
+    writeFileSync(file, "binary");
+    chmodSync(file, 0o755);
+    expect((await withInstallation(home, false, installation => installation.replace(file))).ok).toBe(true);
+    return { home, app, object };
+  };
+
+  test("a git object hard-linked by a local clone passes the safety walk and the pull goes on to fetch", async () => {
+    const { home, object } = await runtime();
+    linkSync(object, join(home, "clone-object"));
+    expect(lstatSync(object).nlink).toBe(2);
+    const pulled = await pullHarness({ home, command: offline });
+    expect(pulled.ok ? "" : pulled.error).toBe("git fetch failed (exit 1): offline");
+  });
+
+  test("a group-writable file in the runtime's .git is refused with that reason", async () => {
+    const { home, app } = await runtime();
+    const description = join(app, ".git", "description");
+    chmodSync(description, 0o664);
+    const pulled = await pullHarness({ home, command: offline });
+    expect(pulled.ok ? "" : pulled.error).toBe(`refusing unsafe file: ${description} (group/world writable (mode 664))`);
+  });
+});
+
 describe("install:local", () => {
   const binary = (dir: string, text: string): string => { const file = join(dir, `src-${crypto.randomUUID()}`); writeFileSync(file, text); chmodSync(file, 0o755); return file; };
 
@@ -448,6 +490,19 @@ describe("install:local", () => {
     writeFileSync(join(fresh, ".local", "bin", "orca"), "#!/bin/sh\n");
     const launcher = await withInstallation(fresh, false, installation => installation.replace(binary(fresh, "x")));
     expect(launcher.ok ? "" : launcher.error).toContain("launcher script you wrote yourself");
+  });
+
+  test("install:local names the failed check: a hard-linked binary, a group-writable binary", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "orca-install-")));
+    expect((await withInstallation(home, false, installation => installation.replace(binary(home, "one")))).ok).toBe(true);
+    const target = join(home, ".local", "bin", "orca"), copy = join(home, "copy");
+    linkSync(target, copy);
+    const linked = await withInstallation(home, true, installation => installation.replace(binary(home, "two")));
+    expect(linked.ok ? "" : linked.error).toBe(`refusing unsafe file: ${target} (hard-linked (nlink 2))`);
+    unlinkSync(copy);
+    chmodSync(target, 0o775);
+    const writable = await withInstallation(home, true, installation => installation.replace(binary(home, "two")));
+    expect(writable.ok ? "" : writable.error).toBe(`refusing unsafe file: ${target} (group/world writable (mode 775))`);
   });
 });
 

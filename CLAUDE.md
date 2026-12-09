@@ -38,6 +38,8 @@ Rules:
   `dist/orca` and installs `~/.local/bin/orca` atomically with a receipt (`src/core/install/installation.ts`).
   `src/cli/scripts/` holds the run-and-exit scripts: `build.ts`, `install.ts`, `pull.ts`, `clean.ts` and
   `migrate-home.ts` (the one-off `~/.orca2` → `~/.orca` cutover; it never runs at startup).
+  Copy the runtime only with `git clone --no-hardlinks ~/.orca/.runtime/app <dir>`: a plain local clone hard-links
+  its objects. `orca pull` accepts hard-linked files inside the runtime's `.git`, but refuses them everywhere else.
 
 From a checkout:
 
