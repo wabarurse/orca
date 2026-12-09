@@ -1,11 +1,11 @@
 import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { paths } from "../config";
+import { loadConfig, paths } from "../config";
 import { findBubble, listBubbles } from "../core/bubbles";
-import { builtinPlugins } from "../core/plugins";
+import { builtinPlugins, pluginHash } from "../core/plugins";
 import {
-  cloneRepos, describeCounts, login, logout, markInstalled, readSettings, saveSettings, scopesWithLocalChanges, syncAll, type ScopeResult,
+  cloneStaged, describeCounts, login, logout, markInstalled, readSettings, saveSettings, scopesWithLocalChanges, serverProblem, syncAll, type PendingPlugin, type ScopeResult, type SyncReport,
 } from "../core/sync/client";
 import { PLUGIN, SCOPE, USER_SCOPE } from "../core/sync/items";
 import { installStaged } from "./plugin";
@@ -47,17 +47,76 @@ async function toggle(list: "off" | "pluginsOff", state: string, name: string, o
   return 0;
 }
 
+async function consent(pending: readonly PendingPlugin[], yes: boolean, out: Out, ask: Ask, interactive: boolean): Promise<number | null> {
+  const approved = (await loadConfig()).approved, needs: PendingPlugin[] = [];
+  for (const p of pending) if (p.repos.length > 0 || !approved.includes(`${p.name}@${await pluginHash(p.folder)}`)) needs.push(p);
+  if (needs.length === 0) return null;
+  for (const p of needs) {
+    out(`${p.name}@${p.hash} (from ${p.from}) would be installed and run with your permissions\n`);
+    for (const repo of p.repos) out(`  repository ${repo.url} @ ${repo.commit} into ${repo.path}\n`);
+  }
+  if (yes) return null;
+  if (!interactive) { out("Approval needed for the plugins above; nothing was fetched. Use --yes to approve.\n"); return 3; }
+  if (await ask(`Fetch the listed repositories and install ${needs.map(p => p.name).join(", ")}?`)) return null;
+  out("Cancelled; nothing was fetched.\n");
+  return 1;
+}
+
+async function pair(url: string | undefined, out: Out): Promise<number> {
+  const problem = url === undefined ? "a server URL is required" : serverProblem(url);
+  if (url === undefined || problem !== null) { out(`${problem ?? ""}\nusage:\n  ${SYNC_USAGE}\n`); return 2; }
+  const code = prompt("pairing code (from: bun server/main.ts device add <name>):")?.trim() ?? "";
+  if (code.length === 0) { out("no code entered; nothing saved\n"); return 1; }
+  const done = await login(url, code, hostname().split(".")[0] ?? "device");
+  if (!done.ok) { out(`login failed: ${done.error.message}\n`); return 1; }
+  out(`paired as ${done.data.name} (${done.data.device}); token saved in ${join(paths.root, "sync.json")}\n`);
+  return 0;
+}
+
+function showScopes(report: SyncReport, out: Out): ScopeResult[] {
+  const shown = report.scopes.filter(r => r.outcome !== "unchanged");
+  if (shown.length === 0) out("everything is up to date\n");
+  for (const r of shown) {
+    const moved = [Object.keys(r.pushed).length > 0 ? `↑ ${describeCounts(r.pushed)}` : "", Object.keys(r.pulled).length > 0 ? `↓ ${describeCounts(r.pulled)}` : ""].filter(s => s !== "").join(" · ");
+    out(`${r.name.padEnd(20)} ${result(r).padEnd(16)} ${r.error ?? moved}\n`);
+  }
+  for (const warning of [...report.scopes.flatMap(r => r.warnings), ...report.warnings]) out(`warning: ${warning}\n`);
+  if (report.uploaded.length > 0) out(`plugins uploaded: ${report.uploaded.join(", ")}\n`);
+  return shown;
+}
+
+async function showPending(shown: readonly ScopeResult[], pending: readonly PendingPlugin[], out: Out): Promise<void> {
+  const bubbles = await listBubbles();
+  for (const b of bubbles.filter(b => b.directory === null && shown.some(r => r.scope === b.id))) out(`${b.name} has no folder on this device: run orca bubble join ${b.id} from its folder\n`);
+  const missing = bubbles.flatMap(b => b.plugins.on.filter(name => !existsSync(join(paths.plugins, name)) && !builtinPlugins().some(p => p.name === name) && !pending.some(p => p.name === name)).map(name => `${name} (on in ${b.name})`));
+  if (missing.length > 0) out(`switched on but not installed here: ${missing.join(", ")}\n`);
+  for (const p of pending) {
+    const where = bubbles.filter(b => b.plugins.on.includes(p.name)).map(b => b.name);
+    out(`${p.name.padEnd(20)} ${formatBytes(p.size).padStart(9)} ${p.isNew ? `new${where.length > 0 ? `, switched on in ${where.join(", ")}` : ""}` : `changed → ${p.hash.slice(0, 8)}`} (from ${p.from})\n`);
+  }
+}
+
+async function installPending(pending: readonly PendingPlugin[], yes: boolean, out: Out, ask: Ask, interactive: boolean): Promise<number> {
+  const declined = await consent(pending, yes, out, ask, interactive);
+  if (declined !== null) return declined;
+  const notes: string[] = [];
+  for (const p of pending.filter(plugin => plugin.repos.length > 0)) {
+    out(`${p.name}: fetching ${p.repos.length} pinned repo${p.repos.length === 1 ? "" : "s"} into the staging folder (nothing runs yet)\n`);
+    const cloned = await cloneStaged(p);
+    if (!cloned.ok) { out(`${p.name}: ${cloned.error}; not installed\n`); return 1; }
+    notes.push(`${p.name} includes code from: ${cloned.data.map(r => `${r.url} @ ${r.commit.slice(0, 12)} (${r.path})`).join(", ")}`);
+  }
+  const from = [...new Set(pending.map(p => p.from))].join(", ");
+  const installed = await installStaged([...pending], from, notes, true, out, ask, interactive);
+  if (installed !== 0) return installed;
+  for (const p of pending) await markInstalled(p);
+  out(`installed ${pending.map(p => p.name).join(", ")}; run orca reload in a running chat to load them\n`);
+  return 0;
+}
+
 export async function runSync(args: string[], out: Out, ask: Ask, interactive: boolean): Promise<number> {
   const [action, first, second] = args;
-  if (action === "login") {
-    if (first === undefined || !URL.canParse(first)) { out(`usage:\n  ${SYNC_USAGE}\n`); return 2; }
-    const code = prompt("pairing code (from: bun server/main.ts device add <name>):")?.trim() ?? "";
-    if (code.length === 0) { out("no code entered; nothing saved\n"); return 1; }
-    const done = await login(first, code, hostname().split(".")[0] ?? "device");
-    if (!done.ok) { out(`login failed: ${done.error.message}\n`); return 1; }
-    out(`paired as ${done.data.name} (${done.data.device}); token saved in ${join(paths.root, "sync.json")}\n`);
-    return 0;
-  }
+  if (action === "login") return pair(first, out);
   if (action === "logout") { out(await logout() ? "token removed from this device; revoke it on the server with: bun server/main.ts device revoke <name>\n" : "not logged in\n"); return 0; }
   if ((action === "off" || action === "on") && first !== undefined && second === undefined) return toggle("off", action, first, out);
   if (action === "plugins" && (first === "off" || first === "on") && second !== undefined) return toggle("pluginsOff", first, second, out);
@@ -72,35 +131,8 @@ export async function runSync(args: string[], out: Out, ask: Ask, interactive: b
     out(`server unreachable: ${waiting.length} bubble${waiting.length === 1 ? " has" : "s have"} local changes, will push next sync\n`);
     return 1;
   }
-  const shown = report.data.scopes.filter(r => r.outcome !== "unchanged");
-  if (shown.length === 0) out("everything is up to date\n");
-  for (const r of shown) {
-    const moved = [Object.keys(r.pushed).length > 0 ? `↑ ${describeCounts(r.pushed)}` : "", Object.keys(r.pulled).length > 0 ? `↓ ${describeCounts(r.pulled)}` : ""].filter(s => s !== "").join(" · ");
-    out(`${r.name.padEnd(20)} ${result(r).padEnd(16)} ${r.error ?? moved}\n`);
-  }
-  const warnings = [...report.data.scopes.flatMap(r => r.warnings), ...report.data.warnings];
-  for (const warning of warnings) out(`warning: ${warning}\n`);
-  if (report.data.uploaded.length > 0) out(`plugins uploaded: ${report.data.uploaded.join(", ")}\n`);
-  const bubbles = await listBubbles(), pending = report.data.plugins;
-  for (const b of bubbles.filter(b => b.directory === null && shown.some(r => r.scope === b.id))) out(`${b.name} has no folder on this device: run orca bubble join ${b.id} from its folder\n`);
-  const missing = bubbles.flatMap(b => b.plugins.on.filter(name => !existsSync(join(paths.plugins, name)) && !builtinPlugins().some(p => p.name === name) && !pending.some(p => p.name === name)).map(name => `${name} (on in ${b.name})`));
-  if (missing.length > 0) out(`switched on but not installed here: ${missing.join(", ")}\n`);
-  for (const p of pending) {
-    const where = bubbles.filter(b => b.plugins.on.includes(p.name)).map(b => b.name);
-    out(`${p.name.padEnd(20)} ${formatBytes(p.size).padStart(9)} ${p.isNew ? `new${where.length > 0 ? `, switched on in ${where.join(", ")}` : ""}` : `changed → ${p.hash.slice(0, 8)}`} (from ${p.from})\n`);
-  }
-  if (pending.length === 0) return report.data.scopes.some(r => r.outcome === "failed") ? 1 : 0;
-  const from = [...new Set(pending.map(p => p.from))].join(", "), notes: string[] = [];
-  for (const p of pending) {
-    if (p.repos.length === 0) continue;
-    out(`${p.name}: fetching ${p.repos.length} pinned repo${p.repos.length === 1 ? "" : "s"} into the staging folder (nothing runs yet)\n`);
-    const cloned = await cloneRepos(p.folder);
-    if (!cloned.ok) { out(`${p.name}: ${cloned.error}; not installed\n`); return 1; }
-    notes.push(`${p.name} includes code from: ${cloned.data.map(r => `${r.url} @ ${r.commit.slice(0, 12)} (${r.path})`).join(", ")}`);
-  }
-  const installed = await installStaged(pending, from, notes, args.includes("--yes"), out, ask, interactive);
-  if (installed !== 0) return installed;
-  for (const p of pending) await markInstalled(p);
-  out(`installed ${pending.map(p => p.name).join(", ")}; run orca reload in a running chat to load them\n`);
-  return 0;
+  const shown = showScopes(report.data, out);
+  await showPending(shown, report.data.plugins, out);
+  if (report.data.plugins.length === 0) return report.data.scopes.some(r => r.outcome === "failed") ? 1 : 0;
+  return installPending(report.data.plugins, args.includes("--yes"), out, ask, interactive);
 }

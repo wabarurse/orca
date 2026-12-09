@@ -1,4 +1,4 @@
-import { lstat, mkdir, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { withStorageLock } from "../lock";
@@ -134,6 +134,10 @@ export async function copyPages(from: string, into: string, renames: ReadonlyMap
     await save(into, pages);
     return ok(added);
   });
+}
+export async function pageInfo(bubble: string, page: Page): Promise<{ size: number; mtimeMs: number } | null> {
+  const info = await stat(pageFile(bubble, page)).catch(() => null);
+  return info === null || !info.isFile() ? null : { size: info.size, mtimeMs: info.mtimeMs };
 }
 export type SyncedPage = { id: string; title: string; summary: string; author: string; createdAt: string; content: string };
 export async function pageContent(bubble: string, page: Page): Promise<string | null> {

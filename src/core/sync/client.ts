@@ -1,33 +1,25 @@
-import { rm } from "node:fs/promises";
-import { join } from "node:path";
 import { z } from "zod";
 import { fail, ok, type Result } from "../../config";
 import { listConversations } from "../conversations";
-import { withStorageLock } from "../lock";
-import { listBubbles, readBubble, removeBubble } from "../bubbles";
-import { BATCH_BYTES, BubbleRow, Paired, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
-import { applyItems, keepsWhenMissing, localItems, type LocalItem } from "./local";
+import { tryStorageLock, withStorageLock } from "../lock";
+import { listBubbles, readBubble, removeBubbleShared } from "../bubbles";
+import { saveBackup, type Saved } from "./backup";
+import { BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Paired, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
+import { applyItems, localItems, syncsKey, type LocalItem } from "./local";
+import { loadManifest, removeManifest, saveManifest, stampPending, type Known, type Manifest } from "./manifest";
 import { syncPlugins, type PendingPlugin } from "./plugins";
-import { call, readParsed, readSettings, saveSettings, settingsFile, stamps, syncDir, syncLock, writeJson, type Problem, type Settings } from "./transport";
+import { call, readSettings, saveSettings, settingsFile, syncLock, type Problem, type Settings } from "./transport";
+import { rm } from "node:fs/promises";
 
-export { readSettings, saveSettings, syncLock, type Problem, type Settings } from "./transport";
-export { cloneRepos, markInstalled, syncPluginsOnly, type PendingPlugin } from "./plugins";
+export { readSettings, saveSettings, serverProblem, syncLock, type Problem, type Settings } from "./transport";
+export { readManifest } from "./manifest";
+export { cloneStaged, markInstalled, syncPluginsOnly, type PendingPlugin } from "./plugins";
 export type Counts = Record<string, number>;
 export type ScopeResult = {
   scope: string; name: string; outcome: "unchanged" | "synced" | "removed" | "kept" | "failed";
   pushed: Counts; pulled: Counts; warnings: string[]; error: string | null;
 };
 export type SyncReport = { scopes: ScopeResult[]; plugins: PendingPlugin[]; uploaded: string[]; warnings: string[] };
-
-const Known = z.object({ hash: z.string(), stamp: z.string(), deleted: z.boolean() });
-type Known = z.infer<typeof Known>;
-const Manifest = z.object({ cursor: z.number(), items: z.record(z.string(), Known), syncedAt: z.number(), checkedAt: z.number() });
-type Manifest = z.infer<typeof Manifest>;
-
-const manifestFile = (scope: string): string => join(syncDir(), `${scope}.json`);
-const EMPTY: Manifest = { cursor: 0, items: {}, syncedAt: 0, checkedAt: 0 };
-
-export const readManifest = async (scope: string): Promise<Manifest> => await readParsed(manifestFile(scope), Manifest) ?? EMPTY;
 
 export async function login(server: string, code: string, name: string): Promise<Result<Settings, Problem>> {
   const paired = await call(null, server, "POST", "/v1/pair", { code: code.trim(), name }, Paired, 15_000);
@@ -51,123 +43,174 @@ const KINDS: [string, (key: string) => boolean][] = [
 ];
 const kindOf = (key: string): string => KINDS.find(([, test]) => test(key))?.[0] ?? "item";
 const count = (counts: Counts, key: string): void => { const kind = kindOf(key); counts[kind] = (counts[kind] ?? 0) + 1; };
-
-type Change = { key: string; hash: string; deleted: boolean; stamp: string; body: LocalItem["body"] };
-
-function localChanges(manifest: Manifest, local: readonly LocalItem[]): { changed: LocalItem[]; gone: string[] } {
-  const present = new Set(local.map(item => item.key));
-  const changed = local.filter(item => { const known = manifest.items[item.key]; return known === undefined || known.deleted || known.hash !== item.hash; });
-  const gone = Object.entries(manifest.items).filter(([key, known]) => !known.deleted && !present.has(key) && !keepsWhenMissing(key)).map(([key]) => key);
-  return { changed, gone };
-}
+const blank = (scope: string, name: string): ScopeResult => ({ scope, name, outcome: "unchanged", pushed: {}, pulled: {}, warnings: [], error: null });
+const failed = (result: ScopeResult, error: string): ScopeResult => ({ ...result, outcome: "failed", error });
 
 async function dropDeleted(scope: string, name: string): Promise<ScopeResult> {
-  const result: ScopeResult = { scope, name, outcome: "removed", pushed: {}, pulled: {}, warnings: [], error: null };
-  if (scope === USER_SCOPE || await readBubble(scope) === null) { await rm(manifestFile(scope), { force: true }); return { ...result, outcome: "unchanged" }; }
+  const result: ScopeResult = { ...blank(scope, name), outcome: "removed" };
+  if (scope === USER_SCOPE || await readBubble(scope) === null) { await removeManifest(scope); return { ...result, outcome: "unchanged" }; }
   const chats = (await listConversations()).filter(c => c.bubble === scope).map(c => c.id);
   if (chats.length > 0) return { ...result, outcome: "kept", warnings: [`${name} was deleted everywhere, but chats here still use it (${chats.join(", ")}); kept on this device`] };
-  await removeBubble(scope);
-  await rm(manifestFile(scope), { force: true });
-  return result;
+  const data = await removeBubbleShared(scope);
+  await removeManifest(scope);
+  return data === null ? result : { ...result, warnings: [`${name}: plugin data of this bubble is not on the server and was kept in ${data}`] };
 }
 
+async function removedHere(scope: string, name: string, manifest: Manifest): Promise<ScopeResult | null> {
+  if (scope === USER_SCOPE || manifest.cursor === 0 || await readBubble(scope) !== null) return null;
+  await removeManifest(scope);
+  const current = await readSettings();
+  if (current !== null && !current.off.includes(scope)) await saveSettings({ ...current, off: [...current.off, scope] });
+  return { ...blank(scope, name), warnings: [`${name} was removed on this device only; it stays on the server (orca sync on ${scope} pulls it back, orca bubble remove ${scope} --everywhere deletes it)`] };
+}
+
+const problem = (message: string): Problem => ({ kind: "setup", message });
+
 async function baseline(settings: Settings, scope: string, timeoutMs: number, result: ScopeResult): Promise<Result<Manifest, Problem>> {
-  const local = new Map((await localItems(scope)).map(item => [item.key, item.hash]));
+  const local = new Map((await localItems(scope)).map(item => [item.key, item]));
   const items: Record<string, Known> = {};
-  let cursor = 0, more = true;
+  let cursor = 0, more = true, part = 0, replaced = 0, backup: string | null = null;
   while (more) {
     const res = await call(settings, settings.server, "POST", `/v1/bubbles/${scope}/sync`, { cursor, changes: [] }, SyncResponse, timeoutMs);
     if (!res.ok) return res;
-    const differs = res.data.changes.filter(item => local.get(item.key) !== (item.deleted ? undefined : item.hash));
+    const wanted = res.data.changes.filter(item => syncsKey(scope, item.key));
+    const differs = wanted.filter(item => local.get(item.key)?.hash !== (item.deleted ? undefined : item.hash));
+    const saved: Saved[] = [];
+    for (const item of differs) { const mine = local.get(item.key); if (mine !== undefined) saved.push({ key: item.key, body: await mine.body() }); }
+    const kept = await saveBackup(scope, saved, part++);
+    if (!kept.ok) return fail(problem(kept.error));
+    backup = kept.data ?? backup;
+    replaced += saved.length;
     const applied = await applyItems(scope, differs);
     result.warnings.push(...applied.warnings);
-    for (const item of differs) count(result.pulled, item.key);
-    for (const item of res.data.changes) items[item.key] = { hash: item.hash, stamp: item.stamp, deleted: item.deleted };
-    if (res.data.changes.length > 0) await stamps(settings.device, 0, res.data.changes.map(item => item.stamp));
+    if (applied.failed.length > 0) return fail(problem(`could not apply the server's copy of ${applied.failed.length} item(s); nothing was marked as synced`));
+    for (const item of differs.filter(i => !applied.skipped.includes(i.key))) count(result.pulled, item.key);
+    for (const item of wanted.filter(i => !applied.skipped.includes(i.key))) items[item.key] = { hash: item.hash, stamp: item.stamp, deleted: item.deleted };
     cursor = res.data.rev;
     more = res.data.more;
   }
-  return ok({ cursor, items, syncedAt: 0, checkedAt: 0 });
+  if (replaced > 0 && backup !== null) result.warnings.push(`first sync of ${scope}: ${replaced} local value(s) differed from the server's and were replaced by the server's copy; the previous values are saved in ${backup.replace(/-\d+\.json$/, "-*.json")}`);
+  return ok({ cursor, items, pending: {}, syncedAt: 0, checkedAt: 0 });
+}
+
+type Run = {
+  settings: Settings; scope: string; timeoutMs: number; result: ScopeResult; manifest: Manifest; local: Map<string, LocalItem>;
+  queue: string[]; tried: Map<string, string>; seen: Set<string>; resync: boolean;
+};
+
+async function observe(run: Run): Promise<void> {
+  const items = await localItems(run.scope);
+  run.local = new Map(items.map(item => [item.key, item]));
+  run.manifest = stampPending(run.manifest, run.scope, items, run.settings.device, Date.now());
+  for (const [key, entry] of Object.entries(run.manifest.pending)) {
+    if (run.tried.get(key) !== entry.stamp && !run.queue.includes(key)) run.queue.push(key);
+  }
+}
+
+async function itemFor(run: Run, key: string, entry: Known): Promise<Item | null> {
+  if (entry.deleted) return { key, stamp: entry.stamp, deleted: true, hash: "", body: null };
+  const body = await run.local.get(key)?.body() ?? null;
+  return body === null ? null : { key, stamp: entry.stamp, deleted: false, hash: entry.hash, body };
+}
+
+async function takeBatch(run: Run): Promise<Item[]> {
+  const batch: Item[] = [];
+  let bytes = 0;
+  while (run.queue.length > 0 && batch.length < MAX_CHANGES && (batch.length === 0 || bytes < BATCH_BYTES)) {
+    const key = run.queue.shift(), entry = key === undefined ? undefined : run.manifest.pending[key];
+    if (key === undefined || entry === undefined) continue;
+    const item = await itemFor(run, key, entry);
+    if (item === null) { delete run.manifest.pending[key]; continue; }
+    if ((item.body?.length ?? 0) > ITEM_MAX_BYTES) { run.result.warnings.push(`${key} is too large to sync`); run.tried.set(key, entry.stamp); continue; }
+    run.tried.set(key, entry.stamp);
+    bytes += item.body?.length ?? 0;
+    batch.push(item);
+  }
+  return batch;
+}
+
+function recordPush(run: Run, batch: readonly Item[], reply: SyncResponse): void {
+  const accepted = new Set(reply.accepted), rejected = new Set(reply.rejected);
+  for (const item of batch) {
+    if (rejected.has(item.key)) run.result.warnings.push(`${item.key} was refused by the server (clock more than 5 minutes ahead, or too large)`);
+    if (!accepted.has(item.key)) continue;
+    run.manifest.items[item.key] = { hash: item.hash, stamp: item.stamp, deleted: item.deleted };
+    delete run.manifest.pending[item.key];
+    run.seen.add(item.key);
+    count(run.result.pushed, item.key);
+  }
+}
+
+async function receive(run: Run, incoming: readonly Item[]): Promise<Result<null, string>> {
+  for (const item of incoming) run.seen.add(item.key);
+  await observe(run);
+  const winners = incoming.filter(item => syncsKey(run.scope, item.key) && wins(item, run.manifest.pending[item.key] ?? run.manifest.items[item.key] ?? null));
+  const applied = await applyItems(run.scope, winners);
+  run.result.warnings.push(...applied.warnings);
+  for (const item of winners.filter(i => !applied.failed.includes(i.key) && !applied.skipped.includes(i.key))) {
+    run.manifest.items[item.key] = { hash: item.hash, stamp: item.stamp, deleted: item.deleted };
+    delete run.manifest.pending[item.key];
+    count(run.result.pulled, item.key);
+  }
+  return applied.failed.length === 0 ? ok(null) : fail(`could not apply ${applied.failed.length} item(s) from the server; they will be retried on the next sync`);
+}
+
+async function exchange(run: Run): Promise<Result<null, Problem>> {
+  let more = true, cursor = run.manifest.cursor;
+  while (run.queue.length > 0 || more) {
+    const batch = await takeBatch(run);
+    const res = await call(run.settings, run.settings.server, "POST", `/v1/bubbles/${run.scope}/sync`, { cursor, changes: batch }, SyncResponse, run.timeoutMs);
+    if (!res.ok) return res;
+    recordPush(run, batch, res.data);
+    if (res.data.full && !run.resync) { run.resync = true; cursor = 0; more = true; continue; }
+    const applied = await receive(run, res.data.changes);
+    if (!applied.ok) { await saveManifest(run.scope, run.manifest); return fail(problem(applied.error)); }
+    cursor = res.data.rev;
+    more = res.data.more;
+    run.manifest = { ...run.manifest, cursor };
+    await saveManifest(run.scope, run.manifest);
+  }
+  return ok(null);
+}
+
+async function finishResync(run: Run): Promise<void> {
+  const local = new Map((await localItems(run.scope)).map(item => [item.key, item.hash]));
+  const missed: Item[] = Object.entries(run.manifest.items).filter(([key, k]) => !k.deleted && !run.seen.has(key) && local.get(key) === k.hash)
+    .map(([key, k]) => ({ key, stamp: k.stamp, deleted: true, hash: "", body: null }));
+  const applied = await applyItems(run.scope, missed);
+  run.result.warnings.push(...applied.warnings);
+  for (const item of missed.filter(i => !applied.failed.includes(i.key))) { delete run.manifest.items[item.key]; count(run.result.pulled, item.key); }
+}
+
+const scopeName = async (scope: string, server: BubbleRow | null): Promise<string> => scope === USER_SCOPE ? "user (system prompt)" : (await readBubble(scope))?.name ?? server?.name ?? scope;
+
+async function firstContact(settings: Settings, scope: string, server: BubbleRow | null, timeoutMs: number, result: ScopeResult, loaded: Manifest): Promise<Result<Manifest, Problem>> {
+  if (loaded.cursor > 0 || server === null || server.rev === 0) return ok(loaded);
+  const first = await baseline(settings, scope, timeoutMs, result);
+  return first.ok ? ok({ ...first.data, pending: loaded.pending }) : first;
 }
 
 async function syncScope(settings: Settings, scope: string, server: BubbleRow | null, timeoutMs: number): Promise<ScopeResult> {
-  const name = scope === USER_SCOPE ? "user (behavior, system prompt)" : (await readBubble(scope))?.name ?? server?.name ?? scope;
-  const result: ScopeResult = { scope, name, outcome: "unchanged", pushed: {}, pulled: {}, warnings: [], error: null };
+  const name = await scopeName(scope, server), result = blank(scope, name);
   if (server?.deleted === true) return dropDeleted(scope, name);
-  let manifest = await readManifest(scope);
-  if (scope !== USER_SCOPE && manifest.cursor > 0 && await readBubble(scope) === null) {
-    await rm(manifestFile(scope), { force: true });
-    const current = await readSettings();
-    if (current !== null && !current.off.includes(scope)) await saveSettings({ ...current, off: [...current.off, scope] });
-    return { ...result, warnings: [`${name} was removed on this device only; it stays on the server (orca sync on ${scope} pulls it back, orca bubble remove ${scope} --everywhere deletes it)`] };
-  }
-  if (manifest.cursor === 0 && server !== null && server.rev > 0) {
-    const first = await baseline(settings, scope, timeoutMs, result);
-    if (!first.ok && first.error.kind === "gone") return dropDeleted(scope, name);
-    if (!first.ok) return { ...result, outcome: "failed", error: first.error.message };
-    manifest = first.data;
-  }
-  const local = await localItems(scope);
-  const { changed, gone } = localChanges(manifest, local);
-  const remoteSame = server === null ? local.length === 0 && manifest.cursor === 0 : server.rev === manifest.cursor;
-  if (changed.length === 0 && gone.length === 0 && remoteSame) {
-    await writeJson(manifestFile(scope), { ...manifest, syncedAt: Date.now(), checkedAt: Date.now() });
+  const loaded = await loadManifest(scope);
+  const removed = await removedHere(scope, name, loaded.manifest);
+  if (removed !== null) return removed;
+  if (loaded.corrupt) result.warnings.push(`${name}: the sync record was unreadable and was set aside; syncing as a first sync`);
+  const first = await firstContact(settings, scope, server, timeoutMs, result, loaded.manifest);
+  if (!first.ok) return first.error.kind === "gone" ? dropDeleted(scope, name) : failed(result, first.error.message);
+  const run: Run = { settings, scope, timeoutMs, result, manifest: first.data, local: new Map(), queue: [], tried: new Map(), seen: new Set(), resync: false };
+  await observe(run);
+  const remoteSame = server === null ? run.local.size === 0 && run.manifest.cursor === 0 : server.rev === run.manifest.cursor;
+  if (run.queue.length === 0 && remoteSame) {
+    await saveManifest(scope, { ...run.manifest, syncedAt: Date.now(), checkedAt: Date.now() });
     return { ...result, outcome: Object.keys(result.pulled).length > 0 ? "synced" : "unchanged" };
   }
-  const fresh = await stamps(settings.device, changed.length + gone.length, []);
-  const pending: Change[] = [
-    ...changed.map((item, n) => ({ key: item.key, hash: item.hash, deleted: false, stamp: fresh[n] ?? "", body: item.body })),
-    ...gone.map((key, n) => ({ key, hash: "", deleted: true, stamp: fresh[changed.length + n] ?? "", body: () => Promise.resolve(null) })),
-  ];
-  const known: Record<string, Known> = { ...manifest.items };
-  let cursor = manifest.cursor, more = true, resync = false;
-  const seen = new Set<string>();
-  while (pending.length > 0 || more) {
-    const batch: Item[] = [];
-    let bytes = 0;
-    while (pending.length > 0 && (batch.length === 0 || bytes < BATCH_BYTES)) {
-      const next = pending.shift();
-      if (next === undefined) break;
-      const body = next.deleted ? null : await next.body();
-      if (!next.deleted && body === null) { known[next.key] = { hash: next.hash, stamp: next.stamp, deleted: false }; continue; }
-      bytes += body?.length ?? 0;
-      batch.push({ key: next.key, stamp: next.stamp, deleted: next.deleted, hash: next.hash, body });
-    }
-    const res = await call(settings, settings.server, "POST", `/v1/bubbles/${scope}/sync`, { cursor, changes: batch }, SyncResponse, timeoutMs);
-    if (!res.ok && res.error.kind === "gone") return dropDeleted(scope, name);
-    if (!res.ok) return { ...result, outcome: "failed", error: res.error.message };
-    const rejected = new Set(res.data.rejected);
-    for (const item of batch) {
-      if (rejected.has(item.key)) { result.warnings.push(`${item.key} was refused by the server (clock more than 5 minutes ahead, or too large)`); continue; }
-      known[item.key] = { hash: item.hash, stamp: item.stamp, deleted: item.deleted };
-      seen.add(item.key);
-      count(result.pushed, item.key);
-    }
-    for (const item of res.data.changes) seen.add(item.key);
-    if (res.data.full && !resync) { resync = true; cursor = 0; more = true; continue; }
-    const stampOf = (key: string): { stamp: string } | null => pending.find(p => p.key === key) ?? known[key] ?? null;
-    const incoming = res.data.changes.filter(item => wins(item, stampOf(item.key)));
-    const applied = await applyItems(scope, incoming);
-    result.warnings.push(...applied.warnings);
-    for (const item of incoming) {
-      known[item.key] = { hash: item.hash, stamp: item.stamp, deleted: item.deleted };
-      count(result.pulled, item.key);
-      const queued = pending.findIndex(p => p.key === item.key);
-      if (queued !== -1) pending.splice(queued, 1);
-    }
-    if (incoming.length > 0) await stamps(settings.device, 0, incoming.map(item => item.stamp));
-    cursor = res.data.rev;
-    more = res.data.more;
-  }
-  if (resync) {
-    const local = new Map((await localItems(scope)).map(item => [item.key, item.hash]));
-    const missed: Item[] = Object.entries(known).filter(([key, k]) => !k.deleted && !seen.has(key) && local.get(key) === k.hash)
-      .map(([key, k]) => ({ key, stamp: k.stamp, deleted: true, hash: "", body: null }));
-    const applied = await applyItems(scope, missed);
-    result.warnings.push(...applied.warnings);
-    for (const item of missed) { delete known[item.key]; count(result.pulled, item.key); }
-  }
-  await writeJson(manifestFile(scope), { cursor, items: known, syncedAt: Date.now(), checkedAt: Date.now() });
+  const done = await exchange(run);
+  if (!done.ok && done.error.kind === "gone") return dropDeleted(scope, name);
+  if (!done.ok) return failed(result, done.error.message);
+  if (run.resync) await finishResync(run);
+  await saveManifest(scope, { ...run.manifest, syncedAt: Date.now(), checkedAt: Date.now() });
   const moved = Object.keys(result.pushed).length + Object.keys(result.pulled).length > 0;
   return { ...result, outcome: moved ? "synced" : "unchanged" };
 }
@@ -176,11 +219,23 @@ export async function listServerBubbles(settings: Settings, timeoutMs: number): 
   return call(settings, settings.server, "GET", "/v1/bubbles", null, z.array(BubbleRow), timeoutMs);
 }
 
+export async function pendingCount(settings: Settings, scope: string, save: boolean): Promise<number> {
+  const loaded = await loadManifest(scope);
+  const manifest = stampPending(loaded.manifest, scope, await localItems(scope), settings.device, Date.now());
+  if (save && JSON.stringify(manifest.pending) !== JSON.stringify(loaded.manifest.pending)) await saveManifest(scope, manifest);
+  return Object.keys(manifest.pending).length;
+}
+
+export async function observeScope(settings: Settings, scope: string, owner: string): Promise<number | null> {
+  const release = await tryStorageLock(syncLock(scope), owner);
+  if (release === null) return null;
+  try { return await pendingCount(settings, scope, true); } finally { await release(); }
+}
+
 export async function scopesWithLocalChanges(settings: Settings): Promise<string[]> {
   const out: string[] = [];
   for (const scope of [USER_SCOPE, ...(await listBubbles()).map(b => b.id)].filter(s => !settings.off.includes(s))) {
-    const { changed, gone } = localChanges(await readManifest(scope), await localItems(scope));
-    if (changed.length + gone.length > 0) out.push(scope);
+    if (await pendingCount(settings, scope, false) > 0) out.push(scope);
   }
   return out;
 }
@@ -209,7 +264,7 @@ export async function deleteEverywhere(id: string): Promise<Result<null, Problem
   if (settings === null) return fail({ kind: "setup", message: "not logged in to a sync server (orca sync login <url>)" });
   const done = await call(settings, settings.server, "DELETE", `/v1/bubbles/${id}`, null, z.unknown(), 30_000);
   if (!done.ok && done.error.kind !== "gone") return done;
-  await rm(manifestFile(id), { force: true });
+  await removeManifest(id);
   return ok(null);
 }
 
@@ -217,4 +272,3 @@ export function describeCounts(counts: Counts): string {
   const plural = (kind: string, n: number): string => n === 1 ? kind : kind.endsWith("y") ? `${kind.slice(0, -1)}ies` : `${kind}s`;
   return Object.entries(counts).map(([kind, n]) => `${n} ${plural(kind, n)}`).join(", ");
 }
-

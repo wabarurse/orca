@@ -30,6 +30,7 @@ const NODE_ID = new RegExp(`^(?:${OVERVIEW}|(?:${Object.keys(BRANCHES).join("|")
 function nodeIdProblem(id: string): string | null {
   return NODE_ID.test(id) ? null : `invalid memory node id ${JSON.stringify(id)}: use "${OVERVIEW}" or <branch>/<slug> with a branch of ${Object.keys(BRANCHES).join(", ")}`;
 }
+export const validNodeId = (id: string): boolean => NODE_ID.test(id);
 const memoryDir = (bubble: string) => join(bubbleDir(bubble), "memory");
 const nodeFile = (bubble: string, id: string) => join(memoryDir(bubble), `${id}.md`);
 const versionFile = (bubble: string) => join(memoryDir(bubble), ".version");
