@@ -97,7 +97,7 @@ async function showPending(shown: readonly ScopeResult[], pending: readonly Pend
   }
 }
 
-async function installPending(pending: readonly PendingPlugin[], yes: boolean, out: Out, ask: Ask, interactive: boolean): Promise<number> {
+export async function installPending(pending: readonly PendingPlugin[], yes: boolean, out: Out, ask: Ask, interactive: boolean): Promise<number> {
   const declined = await consent(pending, yes, out, ask, interactive);
   if (declined !== null) return declined;
   for (const p of pending.filter(plugin => plugin.repos.length > 0)) {
