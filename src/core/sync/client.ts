@@ -4,7 +4,7 @@ import { listConversations } from "../conversations";
 import { tryStorageLock, withStorageLock } from "../lock";
 import { listBubbles, readBubble, removeBubbleShared } from "../bubbles";
 import { saveBackup, type Saved } from "./backup";
-import { BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Paired, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
+import { BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Paired, REQUEST_MAX_BYTES, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
 import { applyItems, localItems, syncsKey, type LocalItem } from "./local";
 import { loadManifest, removeManifest, saveManifest, stampPending, type Known, type Manifest } from "./manifest";
 import { syncPlugins, type PendingPlugin } from "./plugins";
@@ -120,17 +120,21 @@ async function itemFor(run: Run, key: string, entry: Known): Promise<Item | null
   return body === null ? null : { key, stamp: entry.stamp, deleted: false, hash: entry.hash, body };
 }
 
+const sentBytes = (item: Item): number => Buffer.byteLength(JSON.stringify(item));
+const tooLarge = (item: Item): boolean => Buffer.byteLength(item.body ?? "") > ITEM_MAX_BYTES || sentBytes(item) > REQUEST_MAX_BYTES - 4096;
+
 async function takeBatch(run: Run): Promise<Item[]> {
   const batch: Item[] = [];
   let bytes = 0;
-  while (run.queue.length > 0 && batch.length < MAX_CHANGES && (batch.length === 0 || bytes < BATCH_BYTES)) {
+  while (run.queue.length > 0 && batch.length < MAX_CHANGES) {
     const key = run.queue.shift(), entry = key === undefined ? undefined : run.manifest.pending[key];
     if (key === undefined || entry === undefined) continue;
     const item = await itemFor(run, key, entry);
     if (item === null) { delete run.manifest.pending[key]; continue; }
-    if ((item.body?.length ?? 0) > ITEM_MAX_BYTES) { run.result.warnings.push(`${key} is too large to sync`); run.tried.set(key, entry.stamp); continue; }
+    if (tooLarge(item)) { run.result.warnings.push(`${key} is too large to sync`); run.tried.set(key, entry.stamp); continue; }
+    if (batch.length > 0 && bytes + sentBytes(item) > BATCH_BYTES) { run.queue.unshift(key); break; }
     run.tried.set(key, entry.stamp);
-    bytes += item.body?.length ?? 0;
+    bytes += sentBytes(item);
     batch.push(item);
   }
   return batch;

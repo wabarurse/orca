@@ -136,7 +136,7 @@ export async function syncBubble(sql: Db, bubble: string, device: Device, cursor
     await tx`insert into bubbles (id) values (${bubble}) on conflict (id) do nothing`;
     const [head] = await rows(z.object({ name: z.string(), rev: num, purged_rev: num, deleted: z.boolean() }),
       tx`select name, rev, purged_rev, deleted_at is not null as deleted from bubbles where id = ${bubble} for update`);
-    if (head === undefined || head.deleted) return fail("gone" as const);
+    if (head === undefined || head.deleted) return fail<"gone">("gone");
     const written = await writeChanges(tx, bubble, device, head, changes);
     await tx`update bubbles set rev = ${written.rev}, name = ${written.name} where id = ${bubble}`;
     const page = await pageOfChanges(tx, bubble, device, cursor, head.rev);

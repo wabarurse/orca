@@ -13,7 +13,7 @@ import { putPage } from "../bubbles/notebook";
 import { pluginHash } from "../plugins/loader";
 import { idleEnough } from "./auto";
 import { readManifest, syncOne, type ScopeResult } from "./client";
-import { SyncRequest, bundleProblem, hashText, observe, tick, wins, type BundleFile, type Item } from "./items";
+import { REQUEST_MAX_BYTES, SyncRequest, bundleProblem, hashText, observe, tick, wins, type BundleFile, type Item } from "./items";
 import { applyItems, localItems, type LocalItem } from "./local";
 import { saveManifest, stampPending, type Manifest } from "./manifest";
 import { bundleFiles, type PendingPlugin } from "./plugins";
@@ -77,10 +77,10 @@ const manifest = (cursor: number, items: Manifest["items"]): Manifest => ({ curs
 const localItem = (key: string, hash: string, editedMs: number | null): LocalItem => ({ key, hash, editedMs, body: () => Promise.resolve("{}") });
 
 type Stored = { item: Item; rev: number };
-type Fake = { url: string; stop: () => void; put: (scope: string, item: Item) => void; pushed: Item[]; rev: (scope: string) => number };
+type Fake = { url: string; stop: () => void; put: (scope: string, item: Item) => void; pushed: Item[]; sizes: number[]; page: { size: number }; rev: (scope: string) => number };
 
 function fakeServer(): Fake {
-  const scopes = new Map<string, Map<string, Stored>>(), pushed: Item[] = [];
+  const scopes = new Map<string, Map<string, Stored>>(), pushed: Item[] = [], sizes: number[] = [], page = { size: 1000 };
   const table = (scope: string): Map<string, Stored> => {
     const found = scopes.get(scope) ?? new Map<string, Stored>();
     scopes.set(scope, found);
@@ -90,17 +90,20 @@ function fakeServer(): Fake {
   const put = (scope: string, next: Item): void => { table(scope).set(next.key, { item: next, rev: top(scope) + 1 }); };
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async req => {
     const scope = new URL(req.url).pathname.split("/")[3] ?? "";
-    const input = SyncRequest.parse(await req.json());
+    const text = await req.text();
+    sizes.push(Buffer.byteLength(text));
+    const input = SyncRequest.parse(JSON.parse(text));
     const accepted: string[] = [];
     for (const change of input.changes) {
       pushed.push(change);
       const old = table(scope).get(change.key);
       if (old === undefined || change.stamp > old.item.stamp) { put(scope, change); accepted.push(change.key); }
     }
-    const changes = [...table(scope).values()].filter(row => row.rev > input.cursor && !accepted.includes(row.item.key)).map(row => row.item);
-    return Response.json({ rev: top(scope), changes, accepted, rejected: [], more: false, full: false });
+    const rows = [...table(scope).values()].filter(row => row.rev > input.cursor && !accepted.includes(row.item.key)).sort((a, b) => a.rev - b.rev);
+    const shown = rows.slice(0, page.size), more = shown.length < rows.length;
+    return Response.json({ rev: more ? shown.at(-1)?.rev ?? top(scope) : top(scope), changes: shown.map(row => row.item), accepted, rejected: [], more, full: false });
   } });
-  return { url: `http://127.0.0.1:${server.port}`, stop: () => { void server.stop(true); }, put, pushed, rev: top };
+  return { url: `http://127.0.0.1:${server.port}`, stop: () => { void server.stop(true); }, put, pushed, sizes, page, rev: top };
 }
 
 const rowOf = (id: string, rev: number): { id: string; name: string; rev: number; deleted: boolean } => ({ id, name: "shared", rev, deleted: false });
@@ -259,6 +262,41 @@ describe("first sync, failed applies and removals", () => {
     const ids = (await memoryNodes(scope)).map(node => node.id);
     for (let n = 0; n < 6; n++) expect(ids).toContain(`decisions/remote-${n}`);
     for (let n = 0; n < 12; n++) expect(ids).toContain(`decisions/local-${n}`);
+  });
+
+  test("a memory entry that arrives a page before its node's head never makes a placeholder head that is pushed", async () => {
+    const scope = "bubble-0000e6e6", source = "bubble-0000e7e7", fake = fakeServer();
+    try {
+      await adoptBubble(scope, "shared");
+      await adoptBubble(source, "source");
+      await writeNode(source, { node: "decisions/x", title: "Real title", summary: "Real summary", keywords: [], add: [{ text: "a fact", sources: [] }], retire: [], revision: null }, "orchestrator");
+      const from = (await localItems(source)).filter(i => i.key.startsWith("mem:decisions/x#"));
+      const entry = from.find(i => i.key.includes("#e:")), head = from.find(i => i.key.endsWith("#head"));
+      if (entry === undefined || head === undefined) throw new Error("source items missing");
+      fake.page.size = 1;
+      fake.put(scope, item("meta:name", 1000, JSON.stringify("shared")));
+      fake.put(scope, { key: entry.key, stamp: stampAt(3000), deleted: false, hash: entry.hash, body: await entry.body() });
+      fake.put(scope, { key: head.key, stamp: stampAt(3000), deleted: false, hash: head.hash, body: await head.body() });
+      await saveManifest(scope, manifest(1, {}));
+      const done = await sync(fake, scope, 3);
+      expect(done.error).toBeNull();
+      expect(fake.pushed.filter(change => change.key.endsWith("#head"))).toEqual([]);
+      const node = (await memoryNodes(scope)).find(n => n.id === "decisions/x");
+      expect([node?.title, node?.summary, node?.entries.length]).toEqual(["Real title", "Real summary", 1]);
+    } finally { fake.stop(); }
+  });
+
+  test("batches are sized by the UTF-8 bytes sent, so non-ASCII pages never exceed the request limit", async () => {
+    const scope = "bubble-0000e8e8", fake = fakeServer();
+    try {
+      await adoptBubble(scope, "shared");
+      for (let n = 0; n < 5; n++) expect((await putPage(scope, { title: `p${n}`, summary: "wide", content: `${"日".repeat(1_600_000)}${n}` }, "worker")).ok).toBe(true);
+      const done = await sync(fake, scope, 0);
+      expect(done.error).toBeNull();
+      expect(done.pushed.page).toBe(5);
+      expect(fake.sizes.length).toBeGreaterThan(1);
+      expect(fake.sizes.every(size => size <= REQUEST_MAX_BYTES)).toBe(true);
+    } finally { fake.stop(); }
   });
 
   test("a bubble deleted elsewhere is removed here but its plugin data stays", async () => {

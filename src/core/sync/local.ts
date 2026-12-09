@@ -56,7 +56,7 @@ function memoryItems(nodes: readonly MemoryNode[]): LocalItem[] {
   const items: LocalItem[] = [];
   for (const node of nodes) {
     const edited = when(node.updated);
-    items.push(textItem(`mem:${node.id}#head`, JSON.stringify({ title: node.title, summary: node.summary, keywords: node.keywords }), edited));
+    if (node.summary !== "") items.push(textItem(`mem:${node.id}#head`, JSON.stringify({ title: node.title, summary: node.summary, keywords: node.keywords }), edited));
     for (const e of node.entries) items.push(textItem(`mem:${node.id}#e:${entryKey(e)}`, JSON.stringify({ text: e.text, at: e.at, author: e.author, sources: e.sources, retired: e.retired }), edited));
   }
   return items;
