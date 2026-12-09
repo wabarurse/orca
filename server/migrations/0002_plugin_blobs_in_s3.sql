@@ -1,3 +1,9 @@
+do $$
+begin
+  if exists (select 1 from plugin_blobs) or exists (select 1 from plugins) then
+    raise exception 'plugin bundles stored in Postgres (tarball bytea) cannot be converted automatically: this migration would drop them. Back up plugin_blobs if you need the bytes, run "delete from plugins; delete from plugin_blobs;" yourself once every device has the plugin installed (the next orca sync uploads it again as files), then start the server again';
+  end if;
+end $$;
 delete from plugins;
 delete from plugin_blobs;
 alter table plugin_blobs drop column tarball;

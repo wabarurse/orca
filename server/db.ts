@@ -3,7 +3,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { BATCH_BYTES, BundleFile, SKEW_MS, TOMBSTONE_DAYS, bundleHash, stampMs, wins, type BubbleRow, type Item, type SyncResponse } from "../src/core/sync/items";
+import { fail, ok, type Result } from "../src/config/result";
+import { BATCH_BYTES, BundleFile, ITEM_MAX_BYTES, MAX_CHANGES, SKEW_MS, TOMBSTONE_DAYS, bundleHash, bundleProblem, stampMs, type BubbleRow, type Item, type SyncResponse } from "../src/core/sync/items";
 import type { BlobStore } from "./blobs";
 
 export type Db = SQL;
@@ -11,7 +12,7 @@ export type Device = { id: string; name: string };
 type Tx = SQL | TransactionSQL;
 
 const MIGRATIONS_DIR = join(import.meta.dir, "migrations");
-const ITEM_MAX = 9 * 1024 * 1024, SNAPSHOT_DAYS = 14;
+const SNAPSHOT_DAYS = 14, LIST_LIMIT = 5000;
 const num = z.coerce.number();
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 
@@ -77,7 +78,7 @@ export async function revokeDevice(sql: Db, name: string): Promise<boolean> {
 
 export async function listBubbles(sql: Db): Promise<BubbleRow[]> {
   return rows(z.object({ id: z.string(), name: z.string(), rev: num, deleted: z.boolean() }),
-    sql`select id, name, rev, deleted_at is not null as deleted from bubbles order by id`);
+    sql`select id, name, rev, deleted_at is not null as deleted from bubbles order by id limit ${LIST_LIMIT}`);
 }
 
 export async function deleteBubble(sql: Db, id: string): Promise<void> {
@@ -85,54 +86,71 @@ export async function deleteBubble(sql: Db, id: string): Promise<void> {
 }
 
 const ItemRow = z.object({ key: z.string(), stamp: z.string(), deleted: z.boolean(), hash: z.string(), body: z.string().nullable(), rev: num, size: num });
+const ItemMeta = z.object({ key: z.string(), stamp: z.string(), deleted: z.boolean(), hash: z.string(), rev: num, size: num });
 
-async function store(tx: Tx, bubble: string, device: Device, change: Item, rev: number): Promise<void> {
-  const size = change.body?.length ?? 0;
-  await tx`insert into items (bubble_id, key, stamp, rev, deleted, hash, body, size, device_id)
-    values (${bubble}, ${change.key}, ${change.stamp}, ${rev}, ${change.deleted}, ${change.hash}, ${change.body}, ${size}, ${device.id})
+const bodySize = (change: Item): number => change.body === null ? 0 : Buffer.byteLength(change.body);
+
+async function store(tx: Tx, bubble: string, device: Device, change: Item, rev: number): Promise<boolean> {
+  const stored = await rows(z.object({ key: z.string() }), tx`insert into items (bubble_id, key, stamp, rev, deleted, hash, body, size, device_id)
+    values (${bubble}, ${change.key}, ${change.stamp}, ${rev}, ${change.deleted}, ${change.hash}, ${change.body}, ${bodySize(change)}, ${device.id})
     on conflict (bubble_id, key) do update set stamp = excluded.stamp, rev = excluded.rev, deleted = excluded.deleted, hash = excluded.hash,
-      body = excluded.body, size = excluded.size, device_id = excluded.device_id, updated_at = now()`;
+      body = excluded.body, size = excluded.size, device_id = excluded.device_id, updated_at = now()
+    where items.stamp < excluded.stamp returning key`);
+  return stored.length > 0;
 }
 
-export async function syncBubble(sql: Db, bubble: string, device: Device, cursor: number, changes: Item[]): Promise<SyncResponse | "gone"> {
+const refused = (change: Item, device: Device): boolean => stampMs(change.stamp) > Date.now() + SKEW_MS || bodySize(change) > ITEM_MAX_BYTES || !change.stamp.endsWith(device.id);
+
+type Written = { rev: number; name: string; accepted: string[]; rejected: string[] };
+
+async function writeChanges(tx: Tx, bubble: string, device: Device, head: { name: string; rev: number }, changes: readonly Item[]): Promise<Written> {
+  const out: Written = { rev: head.rev, name: head.name, accepted: [], rejected: [] };
+  for (const change of changes) {
+    if (refused(change, device)) { out.rejected.push(change.key); continue; }
+    if (!await store(tx, bubble, device, change, out.rev + 1)) continue;
+    out.rev += 1;
+    out.accepted.push(change.key);
+    if (change.key === "meta:name" && !change.deleted && change.body !== null) out.name = z.string().catch(out.name).parse(jsonOrNull(change.body));
+  }
+  return out;
+}
+
+async function pageOfChanges(tx: Tx, bubble: string, device: Device, cursor: number, before: number): Promise<{ changes: SyncResponse["changes"]; last: number; more: boolean }> {
+  const meta = await rows(ItemMeta, tx`select key, stamp, deleted, hash, rev, size from items
+    where bubble_id = ${bubble} and rev > ${cursor} and not (device_id = ${device.id} and rev > ${before}) order by rev limit ${MAX_CHANGES + 1}`);
+  const chosen: typeof meta = [];
+  let bytes = 0;
+  for (const row of meta.slice(0, MAX_CHANGES)) {
+    if (chosen.length > 0 && bytes + row.size > BATCH_BYTES) break;
+    bytes += row.size;
+    chosen.push(row);
+  }
+  const bodies = chosen.length === 0 ? [] : await rows(z.object({ rev: num, body: z.string().nullable() }), tx`select rev, body from items where bubble_id = ${bubble} and rev in ${tx(chosen.map(row => row.rev))}`);
+  const byRev = new Map(bodies.map(row => [row.rev, row.body]));
+  const changes = chosen.map(row => ({ key: row.key, stamp: row.stamp, deleted: row.deleted, hash: row.hash, body: byRev.get(row.rev) ?? null }));
+  return { changes, last: chosen.at(-1)?.rev ?? cursor, more: chosen.length < meta.length };
+}
+
+export async function syncBubble(sql: Db, bubble: string, device: Device, cursor: number, changes: Item[]): Promise<Result<SyncResponse, "gone">> {
   return sql.begin(async tx => {
     await tx`insert into bubbles (id) values (${bubble}) on conflict (id) do nothing`;
     const [head] = await rows(z.object({ name: z.string(), rev: num, purged_rev: num, deleted: z.boolean() }),
       tx`select name, rev, purged_rev, deleted_at is not null as deleted from bubbles where id = ${bubble} for update`);
-    if (head === undefined || head.deleted) return "gone";
-    const before = head.rev, rejected: string[] = [];
-    let rev = head.rev, name = head.name;
-    for (const change of changes) {
-      if (stampMs(change.stamp) > Date.now() + SKEW_MS || (change.body?.length ?? 0) > ITEM_MAX || !change.stamp.endsWith(device.id)) { rejected.push(change.key); continue; }
-      const [stored] = await rows(z.object({ stamp: z.string() }), tx`select stamp from items where bubble_id = ${bubble} and key = ${change.key}`);
-      if (!wins(change, stored ?? null)) continue;
-      rev += 1;
-      await store(tx, bubble, device, change, rev);
-      if (change.key === "meta:name" && !change.deleted && change.body !== null) name = z.string().catch(name).parse(jsonOrNull(change.body));
-    }
-    await tx`update bubbles set rev = ${rev}, name = ${name} where id = ${bubble}`;
-    const found = await rows(ItemRow, tx`select key, stamp, deleted, hash, body, rev, size from items
-      where bubble_id = ${bubble} and rev > ${cursor} and not (device_id = ${device.id} and rev > ${before}) order by rev limit 1000`);
-    const out: SyncResponse["changes"] = [];
-    let bytes = 0, last = cursor;
-    for (const row of found) {
-      if (out.length > 0 && bytes + row.size > BATCH_BYTES) break;
-      bytes += row.size;
-      last = row.rev;
-      out.push({ key: row.key, stamp: row.stamp, deleted: row.deleted, hash: row.hash, body: row.body });
-    }
-    const more = out.length < found.length || found.length === 1000;
-    const reply = more ? last : rev;
+    if (head === undefined || head.deleted) return fail("gone" as const);
+    const written = await writeChanges(tx, bubble, device, head, changes);
+    await tx`update bubbles set rev = ${written.rev}, name = ${written.name} where id = ${bubble}`;
+    const page = await pageOfChanges(tx, bubble, device, cursor, head.rev);
+    const reply = page.more ? page.last : written.rev;
     await tx`insert into cursors (device_id, scope, rev) values (${device.id}, ${bubble}, ${reply})
       on conflict (device_id, scope) do update set rev = excluded.rev, synced_at = now()`;
-    return { rev: reply, changes: out, rejected, more, full: cursor > 0 && cursor < head.purged_rev };
+    return ok({ rev: reply, changes: page.changes, accepted: written.accepted, rejected: written.rejected, more: page.more, full: cursor > 0 && cursor < head.purged_rev });
   });
 }
 
 export async function listPlugins(sql: Db): Promise<{ name: string; hash: string; stamp: string; size: number; from: string }[]> {
   return rows(z.object({ name: z.string(), hash: z.string(), stamp: z.string(), size: num, from: z.string() }),
     sql`select p.name, p.hash, p.stamp, coalesce(v.size, 0) as size, coalesce(d.name, p.device_id) as "from" from plugins p
-      left join plugin_versions v on v.name = p.name and v.hash = p.hash left join devices d on d.id = p.device_id order by p.name`);
+      left join plugin_versions v on v.name = p.name and v.hash = p.hash left join devices d on d.id = p.device_id order by p.name limit ${LIST_LIMIT}`);
 }
 
 export async function pluginFiles(sql: Db, name: string, hash: string): Promise<BundleFile[] | null> {
@@ -140,69 +158,76 @@ export async function pluginFiles(sql: Db, name: string, hash: string): Promise<
   return found?.files ?? null;
 }
 
-export async function hasBlob(sql: Db, sha256: string): Promise<number | null> {
-  const [found] = await rows(z.object({ size: num }), sql`select size from blobs where sha256 = ${sha256}`);
-  return found?.size ?? null;
+export async function findBlob(sql: Db, sha256: string): Promise<{ size: number; object: string } | null> {
+  const [found] = await rows(z.object({ size: num, object: z.string() }), sql`select size, object from blobs where sha256 = ${sha256}`);
+  return found ?? null;
 }
 
-export async function addBlob(sql: Db, sha256: string, size: number): Promise<void> {
-  await sql`insert into blobs (sha256, size) values (${sha256}, ${size}) on conflict (sha256) do nothing`;
+export async function addBlob(sql: Db, sha256: string, object: string, size: number): Promise<boolean> {
+  const added = await rows(z.object({ sha256: z.string() }), sql`insert into blobs (sha256, object, size) values (${sha256}, ${object}, ${size}) on conflict (sha256) do nothing returning sha256`);
+  return added.length > 0;
 }
 
-export type PutResult = { result: "stored" | "older" | "missing"; missing: string[] } | { result: "rejected"; error: string };
+export type Put = { result: "stored" | "older" | "missing"; missing: string[] };
 
-export async function putPlugin(sql: Db, device: Device, name: string, hash: string, stamp: string, files: BundleFile[], max: number): Promise<PutResult> {
-  if (stampMs(stamp) > Date.now() + SKEW_MS || !stamp.endsWith(device.id)) return { result: "rejected", error: "stamp refused (clock ahead or not this device's)" };
-  if (bundleHash(files) !== hash) return { result: "rejected", error: "the file list does not match the hash" };
-  const size = files.reduce((sum, file) => sum + file.size, 0);
-  if (size > max) return { result: "rejected", error: `${name} is ${size} bytes; the limit is ${max} (PLUGIN_MAX_BYTES)` };
-  const wanted = [...new Set(files.map(file => file.sha256))];
-  const stored = new Map((await rows(z.object({ sha256: z.string(), size: num }), sql`select sha256, size from blobs where sha256 in ${sql(wanted)}`)).map(b => [b.sha256, b.size]));
-  const missing = wanted.filter(sha => !stored.has(sha));
-  if (missing.length > 0) return { result: "missing", missing };
-  if (files.some(file => stored.get(file.sha256) !== file.size)) return { result: "rejected", error: "a file's size does not match the stored content" };
-  return sql.begin(async tx => {
+export async function putPlugin(sql: Db, device: Device, name: string, hash: string, stamp: string, files: BundleFile[], max: number): Promise<Result<Put, string>> {
+  if (stampMs(stamp) > Date.now() + SKEW_MS || !stamp.endsWith(device.id)) return fail("stamp refused (clock ahead or not this device's)");
+  if (bundleHash(files) !== hash) return fail("the file list does not match the hash");
+  const wrong = bundleProblem(files, max);
+  if (wrong !== null) return fail(`${name}: ${wrong} (PLUGIN_MAX_BYTES)`);
+  const size = files.reduce((sum, file) => sum + file.size, 0), wanted = [...new Set(files.map(file => file.sha256))];
+  return sql.begin(async (tx): Promise<Result<Put, string>> => {
+    const held = await rows(z.object({ sha256: z.string(), size: num }), tx`update blobs set unused_since = null where sha256 in ${tx(wanted)} returning sha256, size`);
+    const stored = new Map(held.map(b => [b.sha256, b.size])), missing = wanted.filter(sha => !stored.has(sha));
+    if (missing.length > 0) return ok({ result: "missing", missing });
+    if (files.some(file => stored.get(file.sha256) !== file.size)) return fail("a file's size does not match the stored content");
     await tx`insert into plugin_versions (name, hash, size, device_id, stamp, files) values (${name}, ${hash}, ${size}, ${device.id}, ${stamp}, ${JSON.stringify(files)}::jsonb)
       on conflict (name, hash) do nothing`;
-    const [current] = await rows(z.object({ hash: z.string(), stamp: z.string() }), tx`select hash, stamp from plugins where name = ${name} for update`);
-    if (!wins({ stamp }, current ?? null)) return { result: "older", missing: [] };
-    if (current !== undefined && current.hash !== hash) await tx`update plugin_versions set replaced_at = now() where name = ${name} and hash = ${current.hash}`;
+    const swapped = await rows(z.object({ name: z.string() }), tx`insert into plugins (name, hash, stamp, device_id) values (${name}, ${hash}, ${stamp}, ${device.id})
+      on conflict (name) do update set hash = excluded.hash, stamp = excluded.stamp, device_id = excluded.device_id where plugins.stamp < excluded.stamp returning name`);
+    if (swapped.length === 0) return ok({ result: "older", missing: [] });
+    await tx`update plugin_versions set replaced_at = now() where name = ${name} and hash <> ${hash} and replaced_at is null`;
     await tx`update plugin_versions set replaced_at = null where name = ${name} and hash = ${hash}`;
-    await tx`insert into plugins (name, hash, stamp, device_id) values (${name}, ${hash}, ${stamp}, ${device.id})
-      on conflict (name) do update set hash = excluded.hash, stamp = excluded.stamp, device_id = excluded.device_id`;
-    return { result: "stored", missing: [] };
+    return ok({ result: "stored", missing: [] });
   });
 }
 
-export async function cleanup(sql: Db, blobs: BlobStore): Promise<{ snapshot: number; items: number; bubbles: number; versions: number; blobs: number }> {
-  const days = `${TOMBSTONE_DAYS} days`;
+const Purged = ItemRow.extend({ bubble_id: z.string() });
+const SnapshotVersion = z.object({ name: z.string(), hash: z.string(), size: num, device_id: z.string(), stamp: z.string(), files: z.array(BundleFile) });
+
+
+export type Cleaned = { snapshot: number; items: number; bubbles: number; versions: number; blobs: number };
+
+async function takeSnapshot(tx: Tx, payload: object): Promise<number> {
+  const [row] = await rows(z.object({ id: num }), tx`insert into snapshots (reason, payload) values ('cleanup', ${JSON.stringify(payload)}::jsonb) returning id`);
+  return row?.id ?? 0;
+}
+
+export async function cleanup(sql: Db, blobs: BlobStore): Promise<Cleaned> {
+  const days = `${TOMBSTONE_DAYS} days`, keep = `${SNAPSHOT_DAYS + 1} days`;
   const done = await sql.begin(async tx => {
-    const items = await rows(ItemRow.extend({ bubble_id: z.string() }), tx`select bubble_id, key, stamp, deleted, hash, body, rev, size from items
+    const items = await rows(Purged, tx`select bubble_id, key, stamp, deleted, hash, body, rev, size from items
       where deleted and updated_at < now() - ${days}::interval and bubble_id in (select id from bubbles where deleted_at is null)`);
-    const bubbles = await rows(z.object({ id: z.string(), name: z.string() }), tx`select id, name from bubbles where deleted_at < now() - ${days}::interval`);
-    const bubbleItems = bubbles.length === 0 ? [] : await rows(ItemRow.extend({ bubble_id: z.string() }),
-      tx`select bubble_id, key, stamp, deleted, hash, body, rev, size from items where bubble_id in ${tx(bubbles.map(b => b.id))}`);
-    const versions = await rows(z.object({ name: z.string(), hash: z.string(), size: num, device_id: z.string(), stamp: z.string(), files: z.array(BundleFile) }),
-      tx`select name, hash, size, device_id, stamp, files from plugin_versions where replaced_at < now() - ${days}::interval`);
+    const bubbles = await rows(z.object({ id: z.string(), name: z.string() }), tx`select id, name from bubbles b where deleted_at < now() - ${days}::interval
+      and exists (select 1 from items i where i.bubble_id = b.id)`);
+    const bubbleItems = bubbles.length === 0 ? [] : await rows(Purged, tx`select bubble_id, key, stamp, deleted, hash, body, rev, size from items where bubble_id in ${tx(bubbles.map(b => b.id))}`);
+    const versions = await rows(SnapshotVersion, tx`select name, hash, size, device_id, stamp, files from plugin_versions where replaced_at < now() - ${days}::interval`);
     for (const version of versions) await tx`delete from plugin_versions where name = ${version.name} and hash = ${version.hash}`;
-    const orphans = (await rows(z.object({ sha256: z.string() }), tx`select b.sha256 from blobs b where b.created_at < now() - interval '1 day'
-      and not exists (select 1 from plugin_versions v, jsonb_array_elements(v.files) f where f->>'sha256' = b.sha256)`)).map(b => b.sha256);
-    let snapshot = 0;
-    if (items.length + bubbles.length + versions.length + orphans.length > 0) {
-      const payload = JSON.stringify({ items, bubbles, bubbleItems, versions, orphanBlobs: orphans });
-      const [row] = await rows(z.object({ id: num }), tx`insert into snapshots (reason, payload) values ('cleanup', ${payload}::jsonb) returning id`);
-      snapshot = row?.id ?? 0;
-    }
+    await tx`update blobs set unused_since = null where unused_since is not null and exists (select 1 from plugin_versions v, jsonb_array_elements(v.files) f where f->>'sha256' = blobs.sha256)`;
+    const unused = (await rows(z.object({ sha256: z.string() }), tx`update blobs set unused_since = now() where unused_since is null and created_at < now() - interval '1 day'
+      and not exists (select 1 from plugin_versions v, jsonb_array_elements(v.files) f where f->>'sha256' = blobs.sha256) returning sha256`)).map(b => b.sha256);
+    const snapshot = items.length + bubbles.length + versions.length + unused.length > 0 ? await takeSnapshot(tx, { items, bubbles, bubbleItems, versions, unusedBlobs: unused }) : 0;
     for (const item of items) {
       await tx`update bubbles set purged_rev = greatest(purged_rev, ${item.rev}) where id = ${item.bubble_id}`;
       await tx`delete from items where bubble_id = ${item.bubble_id} and key = ${item.key} and rev = ${item.rev}`;
     }
-    if (bubbles.length > 0) await tx`delete from bubbles where id in ${tx(bubbles.map(b => b.id))}`;
-    if (orphans.length > 0) await tx`delete from blobs where sha256 in ${tx(orphans)}`;
+    if (bubbles.length > 0) await tx`delete from items where bubble_id in ${tx(bubbles.map(b => b.id))}`;
+    const expired = await rows(z.object({ object: z.string() }), tx`delete from blobs where unused_since < now() - ${keep}::interval and not exists
+      (select 1 from plugin_versions v, jsonb_array_elements(v.files) f where f->>'sha256' = blobs.sha256) returning object`);
     await tx`delete from snapshots where taken_at < now() - ${`${SNAPSHOT_DAYS} days`}::interval`;
     await tx`delete from pairings where expires_at < now()`;
-    return { snapshot, items: items.length, bubbles: bubbles.length, versions: versions.length, orphans };
+    return { snapshot, items: items.length, bubbles: bubbles.length, versions: versions.length, expired: expired.map(b => b.object) };
   });
-  for (const sha of done.orphans) await blobs.remove(sha).catch(() => undefined);
-  return { snapshot: done.snapshot, items: done.items, bubbles: done.bubbles, versions: done.versions, blobs: done.orphans.length };
+  for (const object of done.expired) await blobs.remove(object).catch(() => undefined);
+  return { snapshot: done.snapshot, items: done.items, bubbles: done.bubbles, versions: done.versions, blobs: done.expired.length };
 }

@@ -1,10 +1,12 @@
 import { SQL } from "bun";
 import { z } from "zod";
-import { BLOB, PLUGIN, PLUGIN_HASH, PutPlugin, SCOPE, SyncRequest } from "../src/core/sync/items";
+import { fail, ok, parseJson, type Result } from "../src/config/result";
+import { BLOB, BUNDLE_LIST_MAX_BYTES, PLUGIN, PLUGIN_HASH, PutPlugin, REQUEST_MAX_BYTES, SCOPE, SyncRequest } from "../src/core/sync/items";
 import { s3Blobs, type BlobStore } from "./blobs";
 import {
-  addBlob, addPairing, authenticate, cleanup, deleteBubble, hasBlob, listBubbles, listDevices, listPlugins, migrate, pair, pluginFiles, putPlugin, revokeDevice, syncBubble, type Db,
+  addBlob, addPairing, authenticate, cleanup, deleteBubble, findBlob, listBubbles, listDevices, listPlugins, migrate, pair, pluginFiles, putPlugin, revokeDevice, syncBubble, type Db, type Device,
 } from "./db";
+import { limiter, readBounded, type Limiter } from "./limits";
 
 const Env = z.object({
   DATABASE_URL: z.string().min(1, "set DATABASE_URL, e.g. postgres://orca:<pw>@infra-postgres:5432/orca?sslmode=disable"),
@@ -18,75 +20,95 @@ const Env = z.object({
   PLUGIN_MAX_BYTES: z.coerce.number().int().positive().default(2 * 1024 ** 3),
 });
 const DAY_MS = 86_400_000;
+const PAIR_BODY_MAX = 4096, PAIR_WINDOW_MS = 10 * 60_000;
 const Pair = z.object({ code: z.string().min(1).max(64), name: z.string().max(60) });
 
 const json = (body: unknown, status = 200): Response => Response.json(body, { status });
 const problem = (status: number, message: string): Response => json({ error: message }, status);
 
-async function body<T>(req: Request, schema: z.ZodType<T>): Promise<T | null> {
-  const text = await req.text();
-  try { const raw: unknown = JSON.parse(text); const parsed = schema.safeParse(raw); return parsed.success ? parsed.data : null; }
-  catch { return null; }
+type Ctx = { sql: Db; blobs: BlobStore; max: number; pairIp: Limiter; pairAll: Limiter };
+type Request3 = { req: Request; device: Device; id: string; hash: string; parts: string[] };
+type Route = (ctx: Ctx, call: Request3) => Promise<Response>;
+
+async function body<T>(req: Request, schema: z.ZodType<T>, max: number): Promise<Result<T, Response>> {
+  const text = await readBounded(req, max);
+  if (!text.ok) return fail(problem(text.error.status, text.error.error));
+  const raw = parseJson(text.data);
+  const parsed = raw.ok ? schema.safeParse(raw.data) : null;
+  return parsed !== null && parsed.success ? ok(parsed.data) : fail(problem(400, "unexpected body"));
 }
 
-export function handler(sql: Db, blobs: BlobStore, max: number): (req: Request) => Promise<Response> {
-  return async req => {
+async function pairRoute(ctx: Ctx, req: Request, peer: string): Promise<Response> {
+  if (!ctx.pairIp.allow(peer) || !ctx.pairAll.allow("all")) return problem(429, "too many pairing attempts; wait a few minutes");
+  const input = await body(req, Pair, PAIR_BODY_MAX);
+  if (!input.ok) return input.error;
+  const paired = await pair(ctx.sql, input.data.code);
+  return paired === null ? problem(403, "unknown or expired pairing code") : json(paired);
+}
+
+const syncRoute: Route = async (ctx, { req, device, id, parts }) => {
+  if (!SCOPE.test(id) || parts[3] !== "sync") return problem(404, "no such route");
+  const input = await body(req, SyncRequest, REQUEST_MAX_BYTES);
+  if (!input.ok) return input.error;
+  const done = await syncBubble(ctx.sql, id, device, input.data.cursor, input.data.changes);
+  return done.ok ? json(done.data) : problem(410, `${id} was deleted`);
+};
+
+const deleteRoute: Route = async (ctx, { id }) => {
+  if (!SCOPE.test(id)) return problem(400, "invalid bubble id");
+  await deleteBubble(ctx.sql, id);
+  return json({ ok: true });
+};
+
+const putPluginRoute: Route = async (ctx, { req, device, id, hash }) => {
+  if (!PLUGIN.test(id) || !PLUGIN_HASH.test(hash)) return problem(400, "expected /v1/plugins/<name>/<hash>");
+  const input = await body(req, PutPlugin, BUNDLE_LIST_MAX_BYTES);
+  if (!input.ok) return input.error;
+  const stored = await putPlugin(ctx.sql, device, id, hash, input.data.stamp, input.data.files, ctx.max);
+  return stored.ok ? json(stored.data) : problem(400, stored.error);
+};
+
+const getPluginRoute: Route = async (ctx, { id, hash }) => {
+  if (!PLUGIN.test(id) || !PLUGIN_HASH.test(hash)) return problem(400, "invalid plugin name or hash");
+  const files = await pluginFiles(ctx.sql, id, hash);
+  return files === null ? problem(404, `no ${id}@${hash}`) : json({ files });
+};
+
+const putBlobRoute: Route = async (ctx, { req, id }) => {
+  if (!BLOB.test(id)) return problem(400, "expected /v1/blobs/<sha256>");
+  if (await findBlob(ctx.sql, id) !== null) { await req.body?.cancel(); return json({ ok: true }); }
+  if (req.body === null) return problem(400, "empty body");
+  const put = await ctx.blobs.put(id, req.body, ctx.max);
+  if (!put.ok) return problem(put.error.status, put.error.error);
+  if (!await addBlob(ctx.sql, id, put.data.object, put.data.size)) await ctx.blobs.remove(put.data.object).catch(() => undefined);
+  return json({ ok: true });
+};
+
+const getBlobRoute: Route = async (ctx, { id }) => {
+  if (!BLOB.test(id)) return problem(400, "expected /v1/blobs/<sha256>");
+  const found = await findBlob(ctx.sql, id);
+  return found === null ? problem(404, `no blob ${id}`) : new Response(ctx.blobs.stream(found.object), { headers: { "content-type": "application/octet-stream", "content-length": String(found.size) } });
+};
+
+const ROUTES = new Map<string, Route>([
+  ["GET /v1/bubbles", async ctx => json(await listBubbles(ctx.sql))],
+  ["POST /v1/bubbles/:/:", syncRoute], ["DELETE /v1/bubbles/:", deleteRoute],
+  ["GET /v1/plugins", async ctx => json(await listPlugins(ctx.sql))],
+  ["PUT /v1/plugins/:/:", putPluginRoute], ["GET /v1/plugins/:/:", getPluginRoute], ["PUT /v1/blobs/:", putBlobRoute], ["GET /v1/blobs/:", getBlobRoute],
+]);
+
+export function handler(sql: Db, blobs: BlobStore, max: number): (req: Request, peer: string) => Promise<Response> {
+  const ctx: Ctx = { sql, blobs, max, pairIp: limiter(10, PAIR_WINDOW_MS), pairAll: limiter(40, PAIR_WINDOW_MS) };
+  return async (req, peer) => {
     const url = new URL(req.url), parts = url.pathname.split("/").filter(p => p !== "");
     const route = `${req.method} /${parts.map((p, n) => n >= 2 ? ":" : p).join("/")}`;
     if (route === "GET /v1/health") return json({ ok: true });
-    if (route === "POST /v1/pair") {
-      const input = await body(req, Pair);
-      if (input === null) return problem(400, "expected {code, name}");
-      const paired = await pair(sql, input.code);
-      return paired === null ? problem(403, "unknown or expired pairing code") : json(paired);
-    }
+    if (route === "POST /v1/pair") return pairRoute(ctx, req, peer);
     const token = /^Bearer (\S+)$/.exec(req.headers.get("authorization") ?? "")?.[1] ?? null;
     const device = token === null ? null : await authenticate(sql, token);
     if (device === null) return problem(401, "missing, unknown or revoked device token");
-    const [, , id = "", hash = ""] = parts;
-    switch (route) {
-      case "GET /v1/bubbles": return json(await listBubbles(sql));
-      case "POST /v1/bubbles/:/:": {
-        if (!SCOPE.test(id) || parts[3] !== "sync") return problem(404, "no such route");
-        const input = await body(req, SyncRequest);
-        if (input === null) return problem(400, "expected {cursor, changes}");
-        const done = await syncBubble(sql, id, device, input.cursor, input.changes);
-        return done === "gone" ? problem(410, `${id} was deleted`) : json(done);
-      }
-      case "DELETE /v1/bubbles/:": {
-        if (!SCOPE.test(id)) return problem(400, "invalid bubble id");
-        await deleteBubble(sql, id);
-        return json({ ok: true });
-      }
-      case "GET /v1/plugins": return json(await listPlugins(sql));
-      case "PUT /v1/plugins/:/:": {
-        if (!PLUGIN.test(id) || !PLUGIN_HASH.test(hash)) return problem(400, "expected /v1/plugins/<name>/<hash>");
-        const input = await body(req, PutPlugin);
-        if (input === null) return problem(400, "expected {stamp, files}");
-        const stored = await putPlugin(sql, device, id, hash, input.stamp, input.files, max);
-        return stored.result === "rejected" ? problem(400, stored.error) : json(stored);
-      }
-      case "GET /v1/plugins/:/:": {
-        if (!PLUGIN.test(id) || !PLUGIN_HASH.test(hash)) return problem(400, "invalid plugin name or hash");
-        const files = await pluginFiles(sql, id, hash);
-        return files === null ? problem(404, `no ${id}@${hash}`) : json({ files });
-      }
-      case "PUT /v1/blobs/:": {
-        if (!BLOB.test(id)) return problem(400, "expected /v1/blobs/<sha256>");
-        if (await hasBlob(sql, id) !== null) { await req.body?.cancel(); return json({ ok: true }); }
-        if (req.body === null) return problem(400, "empty body");
-        const put = await blobs.put(id, req.body, max);
-        if (!put.ok) return problem(put.status, put.error);
-        await addBlob(sql, id, put.size);
-        return json({ ok: true });
-      }
-      case "GET /v1/blobs/:": {
-        if (!BLOB.test(id)) return problem(400, "expected /v1/blobs/<sha256>");
-        const size = await hasBlob(sql, id);
-        return size === null ? problem(404, `no blob ${id}`) : new Response(blobs.stream(id), { headers: { "content-type": "application/octet-stream", "content-length": String(size) } });
-      }
-      default: return problem(404, "no such route");
-    }
+    const [, , id = "", hash = ""] = parts, found = ROUTES.get(route);
+    return found === undefined ? problem(404, "no such route") : found(ctx, { req, device, id, hash, parts });
   };
 }
 
@@ -105,6 +127,30 @@ const USAGE = `usage:
   bun server/main.ts cleanup             snapshot, then purge tombstones, deleted bubbles and replaced plugin versions older than 30 days and unused plugin files
 `;
 
+async function command(sql: Db, blobs: BlobStore, argv: string[], log: (text: string) => void): Promise<number | null> {
+  const [command, action, name] = argv;
+  if (command === "device" && action === "add" && name !== undefined) { log(`pairing code for ${name} (valid 10 minutes): ${await addPairing(sql, name)}\n`); return 0; }
+  if (command === "device" && action === "list") { for (const d of await listDevices(sql)) log(`${d.id}  ${d.name.padEnd(20)} ${d.revoked ? "revoked" : `last seen ${d.last_seen ?? "never"}`}\n`); return 0; }
+  if (command === "device" && action === "revoke" && name !== undefined) { log(await revokeDevice(sql, name) ? `revoked ${name}\n` : `no active device ${name}\n`); return 0; }
+  if (command === "cleanup") { await runCleanup(sql, blobs, log); return 0; }
+  if (command !== undefined) { log(USAGE); return 2; }
+  return null;
+}
+
+async function serve(env: z.infer<typeof Env>, sql: Db, blobs: BlobStore, log: (text: string) => void): Promise<number> {
+  const handle = handler(sql, blobs, env.PLUGIN_MAX_BYTES);
+  const server = Bun.serve({ hostname: env.HOST, port: env.PORT, idleTimeout: 255, maxRequestBodySize: env.PLUGIN_MAX_BYTES + 1024 * 1024,
+    fetch: (req, srv) => handle(req, srv.requestIP(req)?.address ?? "unknown"), error: error => problem(500, error.message) });
+  log(`orca sync server on ${server.url.toString()}\n`);
+  let lastCleanup = 0;
+  setInterval(() => {
+    if (new Date().getHours() !== env.CLEANUP_HOUR || Date.now() - lastCleanup < DAY_MS / 2) return;
+    lastCleanup = Date.now();
+    void runCleanup(sql, blobs, log);
+  }, 600_000);
+  return new Promise<number>(() => undefined);
+}
+
 async function main(argv: string[]): Promise<number> {
   const log = (text: string): void => { process.stdout.write(text); };
   const env = Env.safeParse(process.env);
@@ -113,22 +159,7 @@ async function main(argv: string[]): Promise<number> {
   const blobs = s3Blobs({ endpoint: env.data.S3_ENDPOINT, bucket: env.data.S3_BUCKET, accessKeyId: env.data.S3_ACCESS_KEY, secretAccessKey: env.data.S3_SECRET_KEY });
   const migrated = await migrate(sql);
   if (migrated.length > 0) log(`migrations applied: ${migrated.join(", ")}\n`);
-  const [command, action, name] = argv;
-  if (command === "device" && action === "add" && name !== undefined) { log(`pairing code for ${name} (valid 10 minutes): ${await addPairing(sql, name)}\n`); return 0; }
-  if (command === "device" && action === "list") { for (const d of await listDevices(sql)) log(`${d.id}  ${d.name.padEnd(20)} ${d.revoked ? "revoked" : `last seen ${d.last_seen ?? "never"}`}\n`); return 0; }
-  if (command === "device" && action === "revoke" && name !== undefined) { log(await revokeDevice(sql, name) ? `revoked ${name}\n` : `no active device ${name}\n`); return 0; }
-  if (command === "cleanup") { await runCleanup(sql, blobs, log); return 0; }
-  if (command !== undefined) { log(USAGE); return 2; }
-  const server = Bun.serve({ hostname: env.data.HOST, port: env.data.PORT, idleTimeout: 255, maxRequestBodySize: env.data.PLUGIN_MAX_BYTES + 1024 * 1024, fetch: handler(sql, blobs, env.data.PLUGIN_MAX_BYTES),
-    error: error => problem(500, error.message) });
-  log(`orca sync server on ${server.url.toString()}\n`);
-  let lastCleanup = 0;
-  setInterval(() => {
-    if (new Date().getHours() !== env.data.CLEANUP_HOUR || Date.now() - lastCleanup < DAY_MS / 2) return;
-    lastCleanup = Date.now();
-    void runCleanup(sql, blobs, log);
-  }, 600_000);
-  return new Promise<number>(() => undefined);
+  return await command(sql, blobs, argv, log) ?? serve(env.data, sql, blobs, log);
 }
 
 if (import.meta.main) {
