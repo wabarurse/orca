@@ -1,16 +1,16 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAntigravityProfiles, selectAntigravityProfile } from "../api/auth/antigravity-profiles";
 import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../config";
-import { ensureBubble } from "../core/bubbles";
+import { ensureBubble, type Bubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
 import { command, COMMANDS, commandUsage, type Choices, type CommandContext } from "../core/commands";
 import { createConversation, markDeleting, readConversation, saveConversation } from "../core/conversations";
 import { pending } from "../core/inbox";
-import { withInstallation } from "../core/install/installation";
+import { HARNESS_ORIGIN, installedApp, pullHarness, updateCommand, withInstallation, type UpdateCommand } from "../core/install";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
 import { closedPort, fakeOllama, type FakeModel } from "../test/ollama";
@@ -26,12 +26,29 @@ import { PLUGIN_USAGE, runPlugin } from "./plugin";
 import { pull } from "./scripts/pull";
 import { pluginTemplate } from "./template";
 
+async function bubbleOf(conversation: string): Promise<Bubble> {
+  const bubble = await ensureBubble(conversation);
+  if (!bubble.ok) throw new Error(bubble.error);
+  return bubble.data;
+}
+
+async function asAgentOf(conversation: string | null, run: () => Promise<void>): Promise<void> {
+  const before = process.env.ORCA_CONVERSATION;
+  if (conversation === null) delete process.env.ORCA_CONVERSATION;
+  else process.env.ORCA_CONVERSATION = conversation;
+  try { await run(); } finally {
+    if (before === undefined) delete process.env.ORCA_CONVERSATION;
+    else process.env.ORCA_CONVERSATION = before;
+  }
+}
+
 describe("orca skill and help", () => {
-  async function run(argv: string[]): Promise<{ code: number; text: string }> {
-    const chunks: string[] = [];
-    const write = process.stdout.write.bind(process.stdout);
+  async function run(argv: string[]): Promise<{ code: number; text: string; error: string }> {
+    const chunks: string[] = [], errors: string[] = [];
+    const write = process.stdout.write.bind(process.stdout), writeError = process.stderr.write.bind(process.stderr);
     process.stdout.write = (chunk: string | Uint8Array): boolean => { chunks.push(String(chunk)); return true; };
-    try { return { code: await main(argv), text: chunks.join("") }; } finally { process.stdout.write = write; }
+    process.stderr.write = (chunk: string | Uint8Array): boolean => { errors.push(String(chunk)); return true; };
+    try { return { code: await main(argv), text: chunks.join(""), error: errors.join("") }; } finally { process.stdout.write = write; process.stderr.write = writeError; }
   }
 
   test("orca skill prints every usage line of orca help, plugin help and the mcp usage", async () => {
@@ -48,15 +65,36 @@ describe("orca skill and help", () => {
     expect(guide.text).toContain("(orca reload is the exception above: use it, not daemon stop, to load plugins)");
   });
 
-  test("ensureBuiltinSkills installs the thin orca skill that runs orca skill", async () => {
+  test("the installed orca skill names the command of each common task itself and keeps orca skill for the rest", async () => {
     const dirs = await ensureBuiltinSkills();
     const dir = dirs.find(d => d.endsWith(join("skills", "orca")));
     expect(dir).toBeDefined();
     const text = await Bun.file(join(dir ?? "", "SKILL.md")).text();
     expect(text).toStartWith("---\nname: orca\n");
-    expect(text).toContain("Run `orca skill`");
+    const rows = [
+      "| Refresh or reload plugins | `orca reload` |",
+      "| After changing an installed plugin | `orca plugin update <name> --yes && orca reload` |",
+      "| List plugins and whether each is on | `orca plugin list --json`",
+      "| List models | `orca model list [text]` |",
+      "| Keep a preference for every agent | `orca prompt add \"<line>\"`",
+      "| Where the time went | `orca spans`",
+      "| Anything else, or a command's exact flags | `orca skill`",
+    ];
+    expect(rows.filter(row => !text.includes(row))).toEqual([]);
     expect(text).toContain("orca help");
+    expect(text).toContain("| Run a plugin's own command (when asked) | `orca <plugin> <command> [args] [--yes]`");
+    expect(text).toContain("Never run `delete`, `stop`, `kill`, `daemon stop`, `clean`, `pull`, `login`, `logout`, `trust` or `untrust` unless\n  the user asked for exactly that");
+    expect(text.length).toBeLessThan(6000);
     expect(dirs.some(d => d.endsWith(join("skills", "orca-plugin")))).toBe(true);
+  });
+
+  test("a command used wrongly exits 2 with the reason and its usage on stderr and nothing on stdout", async () => {
+    expect(await run(["plugin", "list", "--foo"])).toEqual({ code: 2, text: "", error: `orca: unknown flag --foo for orca plugin list\nusage:\n  ${PLUGIN_USAGE}\n` });
+    expect(await run(["msg"])).toEqual({ code: 2, text: "", error: "orca: msg needs the text to send\nusage: orca msg \"text\" [--conversation id]\n" });
+    expect(await run(["delete"])).toEqual({ code: 2, text: "", error: "orca: delete needs --conversation <id>\nusage: orca delete --conversation <id>  (stops its agents, removes its folder, $ORCA_DATA and worktrees)\n" });
+    expect(await run(["bubble", "merge", "a", "b", "--nope"])).toEqual({ code: 2, text: "", error: "orca: unknown flag --nope for orca bubble merge\nusage: orca bubble merge <from> <into> [--dry-run] [--force]\n" });
+    expect(await run(["bubble", "rename", "a"])).toEqual({ code: 2, text: "", error: "orca: bubble rename needs a bubble and one new name (quote a name with spaces)\nusage: orca bubble rename <name|id> <new name>\n" });
+    expect((await run(["-p"])).error).toStartWith("orca: -p needs a task\nusage: orca -p \"task\"");
   });
 
   test("the guide and help list every command of the shared table: runnable ones as CLI commands, the rest as TUI-only", async () => {
@@ -84,18 +122,25 @@ describe("orca skill and help", () => {
 describe("orca plugin", () => {
   const RESTART = "New agents load this now; run orca reload [--conversation id] (or /reload) to load it into a running chat: its plugin code, watchers and tabs.\n";
   const home = tempHome("plugin-cli");
-  async function cli(...args: string[]) {
-    let output = "";
+  async function ran(args: string[]) {
+    let output = "", error = "";
     const code = await runPlugin(
       args,
       (s) => {
         output += s;
+      },
+      (s) => {
+        error += s;
       },
       async () => {
         throw new Error("unexpected read from stdin");
       },
       false,
     );
+    return { code, output, error };
+  }
+  async function cli(...args: string[]) {
+    const { code, output } = await ran(args);
     return { code, output };
   }
   async function makePlugin(name: string) {
@@ -145,18 +190,15 @@ describe("orca plugin", () => {
     registerBuiltins([]);
     const a = await createConversation(home.path(), "a"),
       b = await createConversation(home.path(), "b");
-    const ba = await ensureBubble(a.id),
-      bb = await ensureBubble(b.id);
-    if (!ba.ok || !bb.ok) throw new Error("fixture bubbles");
-    const before = process.env.ORCA_CONVERSATION;
-    process.env.ORCA_CONVERSATION = b.id;
-    try {
+    const ba = await bubbleOf(a.id);
+    await bubbleOf(b.id);
+    await asAgentOf(b.id, async () => {
       const dir = await makePlugin("probe");
       expect((await cli("enable", "probe")).code).toBe(3);
       expect((await cli("enable", "probe", "--yes", "--from", dir)).code).toBe(0);
       expect((await cli("show", "probe")).output).toContain("probe");
       expect((await cli("list", "--json")).output).toContain('"enabled":true');
-      expect((await cli("list", "--bubble", ba.data.id, "--json")).output).toContain('"enabled":false');
+      expect((await cli("list", "--bubble", ba.id, "--json")).output).toContain('"enabled":false');
       expect((await loadConfig()).plugins).not.toContain("probe");
       expect((await cli("config", "probe", "--set", "timeout", "4", "--global")).output).toBe('{"timeout":4}\n');
       expect((await cli("config", "probe", "--set", "timeout", "6")).output).toBe('{"timeout":6}\n');
@@ -165,11 +207,77 @@ describe("orca plugin", () => {
       expect((await cli("inherit", "probe")).code).toBe(0);
       expect((await cli("list", "--json")).output).toContain('"override":null');
       expect((await cli("enable", "../bad", "--yes")).code).toBe(2);
-    } finally {
-      if (before === undefined) delete process.env.ORCA_CONVERSATION;
-      else process.env.ORCA_CONVERSATION = before;
-    }
+    });
   });
+  test("--conversation names that conversation's bubble on every plugin command with a scope, whatever conversation the agent runs in", async () => {
+    registerBuiltins([]);
+    const a = await createConversation(home.path(), "scope-a"),
+      b = await createConversation(home.path(), "scope-b");
+    await bubbleOf(a.id);
+    const bb = await bubbleOf(b.id);
+    await asAgentOf(a.id, async () => {
+      const dir = await makePlugin("scoped");
+      const listed = async (id: string): Promise<string> => (await cli("list", "--json", "--conversation", id)).output;
+      expect((await cli("enable", "scoped", "--yes", "--from", dir, "--conversation", b.id)).code).toBe(0);
+      expect(await listed(b.id)).toStartWith(`{"scope":"${bb.id}"`);
+      expect(await listed(b.id)).toContain('"name":"scoped","enabled":true,"override":"on"');
+      expect(await listed(a.id)).toContain('"name":"scoped","enabled":false,"override":null');
+      expect((await cli("list", "--json")).output).toBe(await listed(a.id));
+      expect((await cli("show", "scoped", "--conversation", b.id)).output).toStartWith("on  scoped");
+      expect((await cli("config", "scoped", "--set", "limit", "2", "--conversation", b.id)).output).toBe('{"limit":2}\n');
+      expect((await cli("config", "scoped", "--conversation", b.id)).output).toBe('{"limit":2}\n');
+      expect((await cli("config", "scoped")).output).toBe("{}\n");
+      expect((await cli("disable", "scoped", "--conversation", b.id)).code).toBe(0);
+      expect(await listed(b.id)).toContain('"name":"scoped","enabled":false,"override":"off"');
+      expect((await cli("inherit", "scoped", "--conversation", b.id)).code).toBe(0);
+      expect(await listed(b.id)).toContain('"name":"scoped","enabled":false,"override":null');
+      expect(await ran(["list", "--conversation", "c-missing"])).toEqual({ code: 2, output: "", error: "orca: unknown conversation c-missing\n" });
+      expect(await ran(["list", "--conversation", b.id, "--global"])).toEqual({ code: 2, output: "", error: "orca: choose one scope: --global, --bubble [id] or --conversation <id>\n" });
+    });
+  });
+
+  const refused: [string[], string][] = [
+    [["list", "--foo"], "unknown flag --foo for orca plugin list"],
+    [["list", "extra"], "unexpected argument extra for orca plugin list"],
+    [["bogus"], "unknown command orca plugin bogus"],
+    [["show"], "orca plugin show needs a plugin name first (lowercase letters, digits, dashes)"],
+    [["enable", "../bad", "--yes"], "orca plugin enable needs a plugin name first (lowercase letters, digits, dashes), not ../bad"],
+    [["update", "probe", "--conversation", "c-1"], "orca plugin update takes no --conversation: an installed plugin is one copy for every bubble and conversation"],
+    [["update", "probe", "--json"], "unknown flag --json for orca plugin update"],
+    [["config", "probe", "--set", "key"], "--set needs <key> <JSON>"],
+    [["config", "probe", "--set", "a", "1", "--unset", "b"], "orca plugin config takes one --set or --unset"],
+    [["list", "--conversation"], "--conversation needs <id>"],
+    [["new", "draft", "--nope"], "unknown flag --nope for orca plugin new"],
+    [["check", "draft", "--nope"], "unknown flag --nope for orca plugin check"],
+    [["enable", "one", "two", "--from", "folder"], "--from takes one plugin name and one folder"],
+    [["update", "one", "two", "--from", "folder"], "--from takes one plugin name and one folder"],
+    [["inherit", "probe", "--global"], "orca plugin inherit takes no --global: it removes one bubble's own on/off, so name the bubble with --bubble [id] or --conversation <id>"],
+  ];
+  test.each(refused)("orca plugin %p is refused before anything changes: the reason on stderr, then the usage", async (args, reason) => {
+    expect(await ran(args)).toEqual({ code: 2, output: "", error: `orca: ${reason}\nusage:\n  ${PLUGIN_USAGE}\n` });
+  });
+
+  test("inherit outside any bubble is refused on stderr", async () => {
+    await asAgentOf(null, async () => {
+      expect(await ran(["inherit", "probe"])).toEqual({ code: 2, output: "", error: "orca: inherit needs a bubble: pass --bubble [id] or --conversation <id>\n" });
+    });
+  });
+
+  test("--conversation changes nothing for a chat without a bubble or in deletion: it says so and creates no bubble, while reading still works", async () => {
+    const bare = await createConversation(home.path(), "no-bubble");
+    const changes = [["enable", "unscoped", "--yes"], ["disable", "unscoped"], ["inherit", "unscoped"], ["config", "unscoped", "--set", "limit", "2"]];
+    const refusals = await Promise.all(changes.map(args => ran([...args, "--conversation", bare.id])));
+    expect(refusals).toEqual(changes.map(() => ({ code: 2, output: "", error: `orca: conversation ${bare.id} has no bubble, so --conversation names no bubble to change; use --bubble <id> or --global\n` })));
+    expect((await readConversation(bare.id))?.bubble).toBeNull();
+    expect((await cli("list", "--json", "--conversation", bare.id)).output).toStartWith('{"scope":"global"');
+    const going = await createConversation(home.path(), "going");
+    await bubbleOf(going.id);
+    await markDeleting(going.id);
+    const deleted = { code: 2, output: "", error: `orca: conversation ${going.id} is being deleted\n` };
+    expect(await ran(["list", "--conversation", going.id])).toEqual(deleted);
+    expect(await ran(["disable", "unscoped", "--conversation", going.id])).toEqual(deleted);
+  });
+
   test("built-in mirror is reported once and a trusted repository collision still surfaces", async () => {
     await makePlugin("mirror");
     const fixture = await loadForCheck(join(paths.plugins, "mirror"), "mirror");
@@ -204,7 +312,7 @@ describe("orca plugin", () => {
     const prompts: string[] = [];
     let output = "";
     const args = ["enable", a, b, c, b, "--global"];
-    const run = (allow: boolean) => runPlugin(args, line => { output += line; }, async question => {
+    const run = (allow: boolean) => runPlugin(args, line => { output += line; }, () => {}, async question => {
       prompts.push(question);
       return allow;
     }, true);
@@ -226,7 +334,7 @@ describe("orca plugin", () => {
     const dir = await makePlugin(name);
     expect((await cli("enable", name, "missing-plugin", "--global", "--yes")).code).toBe(1);
     expect((await cli("enable", name, "brief-two", "--from", dir, "--yes")).code).toBe(2);
-    expect(await runPlugin(["enable", name, "--global"], () => {}, async () => {
+    expect(await runPlugin(["enable", name, "--global"], () => {}, () => {}, async () => {
       await writeFile(join(dir, "note.txt"), "changed while waiting for approval");
       return true;
     }, true)).toBe(1);
@@ -320,6 +428,48 @@ describe("orca pull", () => {
   });
 });
 
+describe("orca pull of the runtime clone", () => {
+  const offline: UpdateCommand = async (argv, cwd, env) => argv.includes("fetch") ? { code: 1, out: "", err: "offline" } : updateCommand(argv, cwd, env);
+  const git = (cwd: string, home: string, ...args: string[]): void => {
+    const done = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+    expect(done.exitCode).toBe(0);
+  };
+  const runtime = async (): Promise<{ home: string; app: string; object: string }> => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "orca-pull-")));
+    const app = installedApp(home);
+    mkdirSync(app, { recursive: true, mode: 0o755 });
+    git(app, home, "init", "-q", "-b", "main");
+    git(app, home, "remote", "add", "origin", HARNESS_ORIGIN);
+    writeFileSync(join(app, "README.md"), "orca\n");
+    git(app, home, "add", "README.md");
+    git(app, home, "commit", "-q", "-m", "first");
+    const objects = join(app, ".git", "objects");
+    const folder = readdirSync(objects).find(name => /^[0-9a-f]{2}$/.test(name)) ?? "";
+    const object = join(objects, folder, readdirSync(join(objects, folder))[0] ?? "");
+    const file = join(home, `src-${crypto.randomUUID()}`);
+    writeFileSync(file, "binary");
+    chmodSync(file, 0o755);
+    expect((await withInstallation(home, false, installation => installation.replace(file))).ok).toBe(true);
+    return { home, app, object };
+  };
+
+  test("a git object hard-linked by a local clone passes the safety walk and the pull goes on to fetch", async () => {
+    const { home, object } = await runtime();
+    linkSync(object, join(home, "clone-object"));
+    expect(lstatSync(object).nlink).toBe(2);
+    const pulled = await pullHarness({ home, command: offline });
+    expect(pulled.ok ? "" : pulled.error).toBe("git fetch failed (exit 1): offline");
+  });
+
+  test("a group-writable file in the runtime's .git is refused with that reason", async () => {
+    const { home, app } = await runtime();
+    const description = join(app, ".git", "description");
+    chmodSync(description, 0o664);
+    const pulled = await pullHarness({ home, command: offline });
+    expect(pulled.ok ? "" : pulled.error).toBe(`refusing unsafe file: ${description} (group/world writable (mode 664))`);
+  });
+});
+
 describe("install:local", () => {
   const binary = (dir: string, text: string): string => { const file = join(dir, `src-${crypto.randomUUID()}`); writeFileSync(file, text); chmodSync(file, 0o755); return file; };
 
@@ -340,6 +490,19 @@ describe("install:local", () => {
     writeFileSync(join(fresh, ".local", "bin", "orca"), "#!/bin/sh\n");
     const launcher = await withInstallation(fresh, false, installation => installation.replace(binary(fresh, "x")));
     expect(launcher.ok ? "" : launcher.error).toContain("launcher script you wrote yourself");
+  });
+
+  test("install:local names the failed check: a hard-linked binary, a group-writable binary", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "orca-install-")));
+    expect((await withInstallation(home, false, installation => installation.replace(binary(home, "one")))).ok).toBe(true);
+    const target = join(home, ".local", "bin", "orca"), copy = join(home, "copy");
+    linkSync(target, copy);
+    const linked = await withInstallation(home, true, installation => installation.replace(binary(home, "two")));
+    expect(linked.ok ? "" : linked.error).toBe(`refusing unsafe file: ${target} (hard-linked (nlink 2))`);
+    unlinkSync(copy);
+    chmodSync(target, 0o775);
+    const writable = await withInstallation(home, true, installation => installation.replace(binary(home, "two")));
+    expect(writable.ok ? "" : writable.error).toBe(`refusing unsafe file: ${target} (group/world writable (mode 775))`);
   });
 });
 

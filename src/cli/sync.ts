@@ -12,11 +12,12 @@ import { PLUGIN, SCOPE, USER_SCOPE } from "../core/sync/items";
 import { installStaged } from "./plugin";
 
 type Out = (text: string) => void;
+const misuse = (err: Out, reason: string, usage: string): number => { err(`orca: ${reason}\nusage: ${usage}\n`); return 2; };
 type Ask = (question: string) => Promise<boolean>;
 
 export const SYNC_USAGE = `orca sync [--yes]                     push and pull every bubble with the sync server; lists only bubbles that changed
   orca sync login <url> | logout       pair this device (asks for a code from: bun server/main.ts device add <name>) or forget its token
-  orca sync off|on <bubble|user>       stop or resume syncing one bubble (user = your behavior lines and system prompt)
+  orca sync off|on <bubble|user>       stop or resume syncing one bubble (user = your system prompt)
   orca sync plugins off|on <name>      stop or resume syncing one plugin's code`;
 
 const formatBytes = (n: number): string => n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GiB` : n >= 1024 ** 2 ? `${(n / 1024 ** 2).toFixed(1)} MiB` : `${Math.ceil(n / 1024)} KiB`;
@@ -32,7 +33,7 @@ const result = (r: ScopeResult): string => {
   }
 };
 
-async function toggle(list: "off" | "pluginsOff", state: string, name: string, out: Out): Promise<number> {
+async function toggle(list: "off" | "pluginsOff", state: string, name: string, out: Out, err: Out): Promise<number> {
   const settings = await readSettings();
   if (settings === null) { out("not logged in: orca sync login <url>\n"); return 1; }
   let id = name;
@@ -41,7 +42,7 @@ async function toggle(list: "off" | "pluginsOff", state: string, name: string, o
     if (!found.ok && !SCOPE.test(name)) { out(`${found.error}\n`); return 1; }
     id = found.ok ? found.data.id : name;
   }
-  if (list === "pluginsOff" && !PLUGIN.test(name)) { out(`invalid plugin name ${name}\n`); return 2; }
+  if (list === "pluginsOff" && !PLUGIN.test(name)) return misuse(err, `invalid plugin name ${name}`, "orca sync plugins off|on <name>");
   const rest = settings[list].filter(entry => entry !== id);
   await saveSettings({ ...settings, [list]: state === "off" ? [...rest, id] : rest });
   out(`${state === "off" ? "no longer syncing" : "syncing"} ${name}\n`);
@@ -63,9 +64,9 @@ async function consent(pending: readonly PendingPlugin[], yes: boolean, out: Out
   return 1;
 }
 
-async function pair(url: string | undefined, out: Out): Promise<number> {
+async function pair(url: string | undefined, out: Out, err: Out): Promise<number> {
   const problem = url === undefined ? "a server URL is required" : serverProblem(url);
-  if (url === undefined || problem !== null) { out(`${problem ?? ""}\nusage:\n  ${SYNC_USAGE}\n`); return 2; }
+  if (url === undefined || problem !== null) return misuse(err, problem ?? "orca sync login needs the server URL", "orca sync login <url>");
   const code = prompt("pairing code (from: bun server/main.ts device add <name>):")?.trim() ?? "";
   if (code.length === 0) { out("no code entered; nothing saved\n"); return 1; }
   const done = await login(url, code, hostname().split(".")[0] ?? "device");
@@ -114,13 +115,13 @@ export async function installPending(pending: readonly PendingPlugin[], yes: boo
   return 0;
 }
 
-async function admin(args: string[], out: Out): Promise<number | null> {
+async function admin(args: string[], out: Out, err: Out): Promise<number | null> {
   const [action, first, second] = args;
-  if (action === "login") return pair(first, out);
+  if (action === "login") return args.length > 2 ? misuse(err, "sync login takes one URL", "orca sync login <url>") : pair(first, out, err);
   if (action === "logout") { out(await logout() ? "token removed from this device; revoke it on the server with: bun server/main.ts device revoke <name>\n" : "not logged in\n"); return 0; }
-  if ((action === "off" || action === "on") && first !== undefined && second === undefined) return toggle("off", action, first, out);
-  if (action === "plugins" && (first === "off" || first === "on") && second !== undefined) return toggle("pluginsOff", first, second, out);
-  if (action !== undefined && action !== "--yes") { out(`usage:\n  ${SYNC_USAGE}\n`); return 2; }
+  if ((action === "off" || action === "on") && first !== undefined && second === undefined) return toggle("off", action, first, out, err);
+  if (action === "plugins" && (first === "off" || first === "on") && second !== undefined) return toggle("pluginsOff", first, second, out, err);
+  if (action !== undefined && (action !== "--yes" || args.length > 1)) return misuse(err, `unknown sync arguments: ${args.join(" ")}`, SYNC_USAGE);
   return null;
 }
 
@@ -130,8 +131,8 @@ async function unreachable(settings: Settings, out: Out): Promise<number> {
   return 1;
 }
 
-export async function runSync(args: string[], out: Out, ask: Ask, interactive: boolean): Promise<number> {
-  const handled = await admin(args, out);
+export async function runSync(args: string[], out: Out, err: Out, ask: Ask, interactive: boolean): Promise<number> {
+  const handled = await admin(args, out, err);
   if (handled !== null) return handled;
   const settings = await readSettings();
   if (settings === null) { out("not logged in: orca sync login <url>\n"); return 1; }
@@ -148,9 +149,9 @@ export const syncsBubble = (args: string[]): boolean => (args[0] === "remove" ||
 
 const stop = (error: string): number => { process.stderr.write(`orca: ${error}\n`); return 1; };
 
-async function removeBubble(args: string[], out: Out): Promise<number> {
+async function removeBubble(args: string[], out: Out, err: Out): Promise<number> {
   const which = args[1], everywhere = args[2] === "--everywhere";
-  if (which === undefined || args.length !== (everywhere ? 3 : 2)) { out("usage: orca bubble remove <name|id> [--everywhere]\n"); return 2; }
+  if (which === undefined || args.length !== (everywhere ? 3 : 2)) return misuse(err, "bubble remove needs one bubble and optionally --everywhere", "orca bubble remove <name|id> [--everywhere]");
   const found = await findBubble(which);
   if (!found.ok && !(everywhere && SCOPE.test(which))) return stop(found.error);
   if (found.ok) {
@@ -165,9 +166,10 @@ async function removeBubble(args: string[], out: Out): Promise<number> {
   return 0;
 }
 
-async function joinBubbleHere(args: string[], out: Out, conversation: () => Promise<Result<string>>): Promise<number> {
+async function joinBubbleHere(args: string[], out: Out, err: Out, conversation: () => Promise<Result<string>>): Promise<number> {
   const which = args[1];
-  if (which === undefined || which.startsWith("--")) { out("usage: orca bubble join <name|id> [--conversation id]\n"); return 2; }
+  const extra = args.slice(2).filter((a, n, rest) => a !== "--conversation" && rest[n - 1] !== "--conversation");
+  if (which === undefined || which.startsWith("--") || extra.length > 0) return misuse(err, "bubble join needs one bubble (and optionally --conversation <id>)", "orca bubble join <name|id> [--conversation id]");
   const found = await findBubble(which);
   if (!found.ok) return stop(found.error);
   const picked = await conversation();
@@ -180,4 +182,4 @@ async function joinBubbleHere(args: string[], out: Out, conversation: () => Prom
   return 0;
 }
 
-export const runBubbleSync = (args: string[], out: Out, conversation: () => Promise<Result<string>>): Promise<number> => args[0] === "remove" ? removeBubble(args, out) : joinBubbleHere(args, out, conversation);
+export const runBubbleSync = (args: string[], out: Out, err: Out, conversation: () => Promise<Result<string>>): Promise<number> => args[0] === "remove" ? removeBubble(args, out, err) : joinBubbleHere(args, out, err, conversation);
