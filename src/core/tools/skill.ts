@@ -1,7 +1,44 @@
-import { discoverSkills, SKILL_RESULT_LIMIT } from "../instructions";
+import { readdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { discoverSkills, SKILL_RESULT_LIMIT, type SkillEntry } from "../instructions";
+import { q } from "./contents";
 import type { Tool } from "./registry";
 
 const words = (value: string) => value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+
+export const SKILL_BYTES = 32000;
+
+async function shown(path: string): Promise<string> {
+  const text = await Bun.file(path).text();
+  const total = Buffer.byteLength(text);
+  if (total <= SKILL_BYTES) return `Skill source: ${path}\n${text}`;
+  const lines = text.split("\n");
+  let bytes = 0, kept = 0;
+  for (const line of lines) {
+    const next = bytes + Buffer.byteLength(line) + 1;
+    if (next > SKILL_BYTES) break;
+    bytes = next;
+    kept++;
+  }
+  if (kept === 0) throw new Error(`skill is too large for one result; read it in bounded sections: ${path}`);
+  return `Skill source: ${path}\n${lines.slice(0, kept).join("\n")}\n[cut here: lines 1-${kept} of ${lines.length} are above (${bytes} of ${total} bytes); the rest is not in this result. Read it with bash, 200 lines at a time: sed -n '${kept + 1},${kept + 200}p' ${q(path)}]`;
+}
+
+async function reference(name: string, path: string, file: string): Promise<string> {
+  const dir = dirname(path);
+  const files = (await readdir(dir, { withFileTypes: true })).filter(entry => entry.isFile() && entry.name.endsWith(".md") && entry.name !== "SKILL.md").map(entry => entry.name.slice(0, -3)).sort();
+  const wanted = file.endsWith(".md") ? file.slice(0, -3) : file;
+  if (files.length === 0) throw new Error(`skill ${name} has no reference files; load it with skill({"name": "${name}"})`);
+  if (!files.includes(wanted)) throw new Error(`skill ${name} has the reference files ${files.join(", ")}; load one with skill({"name": "${name}/<file>"})`);
+  return shown(join(dir, `${wanted}.md`));
+}
+
+async function load(skills: SkillEntry[], given: unknown): Promise<string> {
+  const [name = "", ...rest] = typeof given === "string" ? given.split("/") : [];
+  const found = skills.find(s => s.name === name);
+  if (found === undefined) throw new Error("unknown skill; use skill search with workflow keywords to find its exact name");
+  return rest.length === 0 ? shown(found.path) : reference(name, found.path, rest.join("/"));
+}
 
 export const skill: Tool = {
   parallel: () => true,
@@ -26,9 +63,6 @@ export const skill: Tool = {
       }).filter(match => match.score > 0).sort((a, b) => b.score - a.score).map(match => match.entry) : skills;
       return JSON.stringify({ total: skills.length, matches: matches.length, skills: matches.slice(0, SKILL_RESULT_LIMIT) });
     }
-    const found = skills.find(s => s.name === input.name);
-    if (found === undefined) throw new Error("unknown skill; use skill search with workflow keywords to find its exact name");
-    if (Bun.file(found.path).size > 32000) throw new Error(`skill is too large for one result; read it in bounded sections: ${found.path}`);
-    return `Skill source: ${found.path}\n${await Bun.file(found.path).text()}`;
+    return load(skills, input.name);
   },
 };
