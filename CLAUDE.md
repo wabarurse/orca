@@ -26,8 +26,9 @@ Rules:
 - The system prompt is rebuilt on every request (`src/core/system-prompt.ts`): the built-in role prompt
   (`src/core/prompt.ts`: environment only, no preferences; orchestrator and worker differ only in `<workflow>`), then
   `~/.orca/system-prompt.md` (created with one comment line on first run, never overwritten; `orca prompt
-  show|path|add`), then the user and bubble behavior lines, then plugin prompt lines. Working directory, git branch,
-  platform and date go in the `environment` reference section (`src/core/knowledge.ts`), not the system prompt.
+  show|path|add`), then the bubble's behavior lines (rules for that bubble only; rules for every agent go through
+  `orca prompt add`), then plugin prompt lines. Working directory, git branch, platform and date go in the
+  `environment` reference section (`src/core/knowledge.ts`), not the system prompt.
 - A new manifest section or core event goes into `src/core/host/manifest.ts` / `src/core/host/api.ts`, the
   `orca-plugin` skill and the example plugin (`src/test/plugins/example-host`, plugin.json + main.ts, a test fixture)
   together. The older shape (`src/core/plugins/types.ts`, fixture `src/test/plugins/example`) is kept loading through
@@ -81,6 +82,18 @@ What the core is:
 - The plain runner (`src/core/runner/`): agents are detached child processes with a log and a run record
   (`runs/<agent>.json`); workers in a Git checkout get a worktree under `~/.orca/worktrees/`. Runner plugins (tmux,
   rex) start agents through the core's `launchCommand`; `/mux` saves the choice as `runner` in config.toml.
+- One default model: the chat's `/model` (`meta.model ?? config.model`) with its effort and fast mode, for the
+  orchestrator and every agent (there are no per-role models; an old `workerModel` key in config.toml is ignored).
+  `subagent` spawn takes optional `model` and `effort`, checked before launch (`src/core/agent-model.ts`: account,
+  model list, effort levels) and stored in the run record, so a respawn of the branch keeps them unless new ones are
+  given; `resolveModel(conversation, model, effort)` gives an agent on its own model only the effort it was given.
+  `/model <id>` checks the id first (`checkModel`, `src/core/settings.ts`): it is saved when its account lists it
+  (also as an OpenRouter routing variant, an untagged Ollama name or an OpenAI fine-tune of a listed model), when
+  it is in the built-in window table, or when the list is empty; otherwise the command exits 2 and nothing changes.
+  `list [text]` or no argument prints the signed-in accounts' models. `resolveModel` fails a turn early only for a
+  name that cannot be a model (an option, a command word, spaces); a turn whose model cannot be resolved still
+  opens, reads its input and ends with that error. An id missing from the fetched list is sent as it is, and a
+  provider's rejection then also says what the account offers (`withModelHint`, `src/core/loop/agent.ts`).
 - Started once: an agent process holds the storage lock `runs/<agent>.holder` while it runs, and a second process
   for the same agent exits with 70. A run record changes only under `runs/<agent>.json.lock`; the launcher adds the
   runner's handle, the agent its own pid, and a process writes only the record whose `run` id it was started with

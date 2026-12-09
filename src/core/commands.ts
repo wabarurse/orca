@@ -2,7 +2,7 @@ import { checkAntigravityProfile, forgetAntigravityProfile, selectAntigravityPro
 import { runAntigravity } from "../api/auth/antigravity";
 import { loginAntigravityBrowser, logoutAntigravity } from "../api/auth/antigravity-browser";
 import { accountPatch, accounts, apiKeyProfiles, claudeProfiles, codexProfiles, forgetApiKey, OLLAMA_DEFAULT_URL, parseLogin, saveApiKey, saveOllama, signIn, type Account, type KeyLogin, type OllamaLogin, type ProviderName } from "../api/auth";
-import { providerFor } from "../api/model";
+import { modelNameProblem, providerFor } from "../api/model";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../config";
@@ -12,7 +12,7 @@ import { cancel, checkAntigravityDaemon, compactNow, reloadDaemon } from "./daem
 import { renameConversation } from "./lifecycle";
 import { enabledOf, hostRegistry } from "./host/remote";
 import { chooseRunner, runnerNames } from "./runner/runtime";
-import { accountChoices, effortChoices, fastChoices, learnModel, modelChoices, ollamaNote, selectSubscription, setEffort, setFast, setModel, subscriptionModels, useAccount, type Choice } from "./settings";
+import { accountChoices, checkModel, effortChoices, everyModelChoice, fastChoices, learnModel, modelChoices, modelListing, ollamaNote, selectSubscription, setEffort, setFast, setModel, subscriptionModels, useAccount, type Choice } from "./settings";
 import { openTranscript } from "./transcript";
 import { setTrust } from "./trust";
 
@@ -31,9 +31,10 @@ export type CommandContext = {
 
 export type Choices = { title: string; choices: Choice<string>[] };
 export type Ask =
-  | { kind: "pick"; choices: (ctx: CommandContext) => Promise<Result<Choices>> }
+  | { kind: "pick"; choices: (ctx: CommandContext) => Promise<Result<Choices>>; bare: "choices" | "run" }
   | { kind: "input"; prompt: string; initial: (ctx: CommandContext) => Promise<string> };
-export type Run = (args: string[], ctx: CommandContext) => Promise<Result<string>>;
+export type CommandResult = Result<string> | { ok: false; error: string; exit: number };
+export type Run = (args: string[], ctx: CommandContext) => Promise<CommandResult>;
 export type CoreCommand = { name: string; args: string; description: string; scoped: boolean; ask: Ask | null; run: Run | null };
 
 const modelOf = async (conversation: Conversation): Promise<string> => conversation.model ?? (await loadConfig()).model;
@@ -60,13 +61,35 @@ function unsupported(model: string, what: "effort" | "fast"): string | null {
   }
 }
 
-async function setModelCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
+const MODEL_USAGE = "usage: model [model|list [text]]\n  model <model>      switch the chat's model from the next request\n  model list [text]  show the models of the signed-in accounts (only ids that contain text); nothing changes\n  model              the same list (TUI: pick one)";
+const MODEL_PICK = "switch model   (/accounts for another provider)";
+
+async function setModelCommand(args: string[], ctx: CommandContext): Promise<CommandResult> {
+  const [first = "", ...rest] = args.filter(arg => arg.length > 0);
+  if (rest.length === 0 && (first === "--help" || first === "-h" || first === "help")) return ok(MODEL_USAGE);
+  const found = await ctx.conversation();
+  if (!found.ok) return found;
+  const conversation = found.data;
+  if (first.length === 0 || first === "list") return modelListing(conversation, rest.join(" "));
   const wanted = one(args);
-  if (wanted.length === 0) return fail("usage: model <model>");
-  return withConversation(async conversation => {
-    const saved = await setModel(conversation, wanted);
-    return saved.ok ? ok(`model ${wanted} from the next request${await ollamaNote(wanted)}`) : saved;
-  })(ctx);
+  if (conversation.antigravity === null) {
+    const checked = await checkModel(wanted);
+    if (!checked.ok) return { ...checked, exit: 2 };
+  }
+  const saved = await setModel(conversation, wanted);
+  return saved.ok ? ok(`model ${wanted} from the next request${await ollamaNote(wanted)}`) : saved;
+}
+
+async function modelPick(conversation: Conversation): Promise<Result<Choices>> {
+  if (conversation.antigravity !== null) {
+    const offered = await subscriptionModels(conversation.antigravity);
+    return offered.ok ? ok({ title: MODEL_PICK, choices: offered.data }) : offered;
+  }
+  const model = await modelOf(conversation);
+  const offered: Result<Choice<string>[]> = modelNameProblem(model) === null ? await modelChoices(model) : fail(`${JSON.stringify(model)} is not a model`);
+  if (offered.ok) return ok({ title: MODEL_PICK, choices: offered.data });
+  const every = await everyModelChoice(model);
+  return every.length > 0 ? ok({ title: `switch model   (${JSON.stringify(model)} cannot be used)`, choices: every }) : offered;
 }
 
 async function effortCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
@@ -228,14 +251,11 @@ async function clearView(conversation: string): Promise<void> {
 
 const turning = async (conversation: string): Promise<boolean> => (await readStatus(conversation).catch(() => null))?.state === "turn";
 
-const pick = (choices: (ctx: CommandContext) => Promise<Result<Choices>>): Ask => ({ kind: "pick", choices });
+const pick = (choices: (ctx: CommandContext) => Promise<Result<Choices>>): Ask => ({ kind: "pick", choices, bare: "choices" });
 
 export const COMMANDS: CoreCommand[] = [
-  { name: "model", args: "[model]", description: "switch the chat's model", scoped: true, run: setModelCommand,
-    ask: pick(withConversation(async conversation => {
-      const offered = conversation.antigravity === null ? await modelChoices(await modelOf(conversation)) : await subscriptionModels(conversation.antigravity);
-      return offered.ok ? ok({ title: "switch model   (/accounts for another provider)", choices: offered.data }) : offered;
-    })) },
+  { name: "model", args: "[model|list [text]]", description: "switch the chat's model; list shows the available models", scoped: true, run: setModelCommand,
+    ask: { kind: "pick", choices: withConversation(modelPick), bare: "run" } },
   { name: "effort", args: "[level|default]", description: "set the reasoning effort for the chat's model", scoped: true, run: effortCommand,
     ask: pick(withConversation(async conversation => {
       if (conversation.antigravity !== null) return fail("Google manages reasoning effort for this chat. Use /model to choose a model.");

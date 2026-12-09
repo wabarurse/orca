@@ -3,9 +3,11 @@ import type { Tool } from "./registry";
 
 const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
 
+const given = (value: unknown): string | null => typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+
 export const subagent: Tool = {
   parallel: input => input.action === "list" || input.action === "siblings",
-  spec: { name: "subagent", description: "Delegate and inspect work. spawn: start a bundle (worker by default, or a plugin's bundle) on a branch with a brief: the outcome, acceptance criteria, scope, the user's preferences, prior attempts and evidence, not the full history. In a Git checkout the branch gets its own worktree from the default branch. Spawning the same branch again continues that agent with the new brief (corrections, review feedback), keeping its workspace and context; fresh=true starts its context over. A running agent gets the brief as a message instead. list: subagents with state, last tool and log path. stop: stop one. siblings: the other conversations sharing this bubble or folder. runner: where a spawned agent runs (plain, tmux, rex: the ones on in this bubble), when the user asks; it otherwise follows /mux. show: open a running agent's window for the user (in Rex, beside their orca pane; again to put it back). For a review, spawn a worker with a review brief. A worker reports through inbox; a spawn is not a result.",
+  spec: { name: "subagent", description: "Delegate and inspect work. spawn: start a bundle (worker by default, or a plugin's bundle) on a branch with a brief: the outcome, acceptance criteria, scope, the user's preferences, prior attempts and evidence, not the full history. In a Git checkout the branch gets its own worktree from the default branch. Spawning the same branch again continues that agent with the new brief (corrections, review feedback), keeping its workspace and context; fresh=true starts its context over. A running agent gets the brief as a message instead. list: subagents with state, last tool and log path. stop: stop one. siblings: the other conversations sharing this bubble or folder. runner: where a spawned agent runs (plain, tmux, rex: the ones on in this bubble), when the user asks; it otherwise follows /mux. model, effort: only when the user asks or the task clearly needs a different model; otherwise the agent uses the default model (/model), and a respawn keeps what it was given. show: open a running agent's window for the user (in Rex, beside their orca pane; again to put it back). For a review, spawn a worker with a review brief. A worker reports through inbox; a spawn is not a result.",
     input_schema: { type: "object", properties: {
       action: { type: "string", enum: ["spawn", "list", "stop", "show", "siblings"] },
       bundle: { type: "string", description: "spawn: worker (default) or a plugin bundle." },
@@ -15,11 +17,13 @@ export const subagent: Tool = {
       images: { type: "array", maxItems: 4, items: { type: "string" } },
       agent: { type: "string", description: "stop, show: the agent id from list." },
       runner: { type: "string", description: "spawn: plain, tmux or rex; only when the user asks where it should run." },
+      model: { type: "string", description: "spawn: a model id; omit to use the default model." },
+      effort: { type: "string", description: "spawn: an effort level the model supports; omit for its default." },
     }, required: ["action"] } },
   async run(input, ctx) {
     if (input.action === "list") {
       const agents = await ctx.runtime.agents();
-      return agents.length === 0 ? "no subagents" : JSON.stringify(agents.map(a => ({ agent: a.agent, bundle: a.bundle, branch: a.branch, state: a.state, lastTool: a.lastTool, startedAt: a.startedAt, endedAt: a.endedAt, log: a.log })));
+      return agents.length === 0 ? "no subagents" : JSON.stringify(agents.map(a => ({ agent: a.agent, bundle: a.bundle, branch: a.branch, state: a.state, model: a.model ?? "default", ...(a.effort !== null ? { effort: a.effort } : {}), lastTool: a.lastTool, startedAt: a.startedAt, endedAt: a.endedAt, log: a.log })));
     }
     if (input.action === "stop") {
       if (typeof input.agent !== "string") throw new Error("stop needs an agent id");
@@ -42,7 +46,7 @@ export const subagent: Tool = {
     if (brief.trim().length === 0) throw new Error("spawn needs a brief");
     const info = await ctx.runtime.spawn({ bundle: typeof input.bundle === "string" && input.bundle.length > 0 ? input.bundle : "worker", branch, brief,
       fresh: input.fresh === true, images: Array.isArray(input.images) ? input.images.filter((id): id is string => typeof id === "string") : [],
-      runner: typeof input.runner === "string" && input.runner.length > 0 ? input.runner : null });
-    return `${info.agent} ${info.delivered ? "got the brief as a message" : "started"} (bundle ${info.bundle}, log ${info.log})`;
+      runner: typeof input.runner === "string" && input.runner.length > 0 ? input.runner : null, model: given(input.model), effort: given(input.effort) });
+    return `${info.agent} ${info.delivered ? "got the brief as a message" : "started"} (bundle ${info.bundle}, model ${info.model ?? "default"}${info.effort !== null ? `, effort ${info.effort}` : ""}, log ${info.log})`;
   },
 };

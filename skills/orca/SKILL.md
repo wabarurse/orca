@@ -21,6 +21,10 @@ What to keep in mind beyond that guide:
   (`reload` is not on this list).
 - The TUI's slash commands that change something (`/model`, `/effort`, `/fast`, `/mux`, `/compact`, ...) are orca
   commands too, with the same code; run them only when the user asks for that change.
+- There is one default model, the chat's (`orca model`, `orca effort`, `orca fast`); every agent follows it. A single
+  agent gets another model or effort only through `subagent` spawn's `model`/`effort`, when the user asks for it.
+  `orca model list [text]` prints the models of the signed-in accounts (at most 40 per account; `text` filters)
+  and changes nothing; `orca model <id>` refuses an id no account offers with exit code 2.
 - Bubbles: `orca bubbles` lists them; `orca bubble rename <name|id> <new name>`, `orca bubble merge` and
   `orca bubble <name|id> --dir <folder>` change them, only when the user asks; `orca bubble remove` only on an
   explicit request (`--everywhere` also deletes it on the sync server and the user's other devices).
@@ -31,7 +35,7 @@ What to keep in mind beyond that guide:
   chat to a pulled bubble) only when the user asks; never `orca sync login`/`logout`. The server lives in `server/` of
   the orca repository (`server/README.md`).
 - Your system prompt is orca's built-in prompt, then the user's `~/.orca/system-prompt.md` (orca creates it with one
-  comment line and never overwrites it), then behavior lines, then plugin prompt lines. When the user asks you to keep
-  a preference for every agent, run `orca prompt add "<line>"`; `orca prompt show` prints the file, `orca prompt path`
-  its path. Agents use a change from their next request.
+  comment line and never overwrites it), then the bubble's behavior lines (rules for this bubble only), then plugin
+  prompt lines. When the user asks you to keep a preference for every agent, run `orca prompt add "<line>"`; `orca
+  prompt show` prints the file, `orca prompt path` its path. Agents use a change from their next request.
 - To write or change a plugin, load the `orca-plugin` skill.

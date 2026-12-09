@@ -4,8 +4,9 @@ import { join } from "node:path";
 import type { ContentBlock, MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
 import type { Provider } from "../../api";
-import { contextWindow, rememberCatalogLimits } from "../../api/model";
-import { ok, paths } from "../../config";
+import { ModelRequestError } from "../../api/errors";
+import { contextWindow, prefetchContextLimits, rememberCatalogLimits } from "../../api/model";
+import { ok, paths, type Result } from "../../config";
 import { fakeProvider, text, toolUse } from "../../test/fake-provider";
 import { tempHome } from "../../test/home";
 import { searchArchive } from "../archive";
@@ -22,8 +23,8 @@ import type { Runtime, Tool } from "../tools/registry";
 import { openTranscript, type Transcript } from "../transcript";
 import { paired, pairResults } from "../transcript/pairs";
 import type { AgentEvent, Span, SpanKind } from "../types";
-import { type AgentSetup, createAgent } from "./agent";
-import type { Window } from "./budget";
+import { type AgentSetup, createAgent, type Resolved, type RunResult } from "./agent";
+import { requireFits, type Window } from "./budget";
 import { emptyHooks, type LoopHooks } from "./hooks";
 import { RollingCompactor, rollingCut } from "./rolling";
 
@@ -372,4 +373,72 @@ describe("the time breakdown", () => {
      9.    2.0s  spawn        worker-fix           worker-fix
     10.    1.8s  model        orchestrator         claude-opus-5-5
   `;
+});
+
+type Stage = "model lookup" | "system prompt" | "reference context" | "plugin hook";
+type Parts = Pick<AgentSetup, "resolve" | "system" | "context" | "hooks" | "signal">;
+
+const idleRuntime: Runtime = { spawn: async () => { throw new Error("no"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false };
+const hookContext: PluginContext = { plugin: "p", conversation: "", agent: "orchestrator", role: "orchestrator", branch: null, cwd: "", data: async () => ok(""), links: noLinks };
+
+async function turnWith(cwd: string, parts: Parts): Promise<() => Promise<RunResult>> {
+  const conversation = await createConversation(cwd, "prepare");
+  const agent = createAgent({
+    conversation: conversation.id, agent: "orchestrator", role: "orchestrator", branch: null, cwd, data: cwd, trusted: false, pluginSkills: [], guard: [],
+    transcript: openTranscript(paths.transcript(conversation.id, "orchestrator")), tools: [], runtime: idleRuntime, emit: () => {},
+    concurrency: 1, rolling: null, requireInput: true, compactRequested: () => false, spans: spanRecorder(conversation.id, "orchestrator", () => {}), ...parts,
+  });
+  await put(conversation.id, "orchestrator", "user", "hello", { images: [], delivery: "steer" });
+  return agent.run;
+}
+
+async function stoppedDuring(stage: Stage, cwd: string): Promise<{ result: RunResult; requests: number }> {
+  const abort = new AbortController();
+  const reached = Promise.withResolvers<null>();
+  const stall = <T>(): Promise<T> => { reached.resolve(null); return new Promise<T>(() => {}); };
+  const provider = fakeProvider([[text("never")]]);
+  const hooks = emptyHooks();
+  if (stage === "plugin hook") hooks.beforeRequest.push({ ctx: hookContext, hook: () => stall() });
+  const run = await turnWith(cwd, {
+    resolve: stage === "model lookup" ? () => stall<Result<Resolved>>() : async () => ok({ model: "claude-sonnet-5-5", provider, settings: null, contextLimit: null }),
+    system: stage === "system prompt" ? () => stall<string>() : "test",
+    context: stage === "reference context" ? () => stall<Record<string, string>>() : async () => ({}),
+    hooks, signal: abort.signal,
+  });
+  const running = run();
+  await reached.promise;
+  abort.abort(new Error("stopped"));
+  return { result: await running, requests: provider.calls.length };
+}
+
+function blocked(model: string): string {
+  const window: Window = { model, system: "x".repeat(600_000), tools: [], contextLimit: null, measured: null };
+  try { requireFits(window, [], "model request"); return ""; }
+  catch (error) { return String(error); }
+}
+
+describe("preparing a request", () => {
+  const home = tempHome("prepare");
+
+  test.each(["model lookup", "system prompt", "reference context", "plugin hook"] satisfies Stage[])("stopping during the %s cancels the turn before any request is sent", async stage => {
+    expect(await stoppedDuring(stage, home.path())).toEqual({ result: { status: "cancelled", text: "", error: null }, requests: 0 });
+  });
+
+  test("a request the provider rejects says what the account offers when it does not list the model, and nothing more when it does", async () => {
+    const rejected = new ModelRequestError("permanent", 404, "model-unavailable");
+    const provider: Provider = { ...fakeProvider([]), name: "ollama", account: "ollama:home", complete: async () => { throw rejected; } };
+    await prefetchContextLimits({ name: "ollama", models: async () => ["ollama:a:latest", "ollama:b:8b"] });
+    const asked = async (model: string): Promise<RunResult> => {
+      const run = await turnWith(home.path(), { resolve: async () => ok({ model, provider, settings: null, contextLimit: null }), system: "test", context: async () => ({}), hooks: emptyHooks(), signal: new AbortController().signal });
+      return run();
+    };
+    expect(await asked("ollama:gone")).toEqual({ status: "failed", text: "", error: `${rejected.message} ollama:home does not list "ollama:gone"; it offers ollama:a:latest, ollama:b:8b. If the model is the cause, choose one with /model (orca model <model>); orca model list shows the available ones.` });
+    expect(await asked("ollama:b:8b")).toEqual({ status: "failed", text: "", error: rejected.message });
+    expect(await asked("ollama:a")).toEqual({ status: "failed", text: "", error: rejected.message });
+  });
+
+  test("a context that does not fit an assumed window says no window is known for the model, and a known window says nothing about it", () => {
+    expect(blocked("acme/unsized")).toEndWith("The transcript is unchanged. No context window is known for the model \"acme/unsized\", so 128000 tokens were assumed.");
+    expect(blocked("claude-opus-4-6")).toEndWith("choose a larger model or compact. The transcript is unchanged.");
+  });
 });

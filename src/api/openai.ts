@@ -18,7 +18,7 @@ import { OPENAI_API_BASE_URL } from "./auth/api-keys";
 
 export const CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex";
 
-export const CODEX_CLIENT_VERSION = "0.154.0";
+export const CODEX_CLIENT_VERSION = "0.174.0";
 type CodexInputItem = ResponseInputItem | Omit<ResponseOutputMessage, "id">;
 type CodexStreamEvent = ResponseStreamEvent | (Omit<ResponseCompletedEvent, "type"> & { type: "response.done" });
 const wireEffort = z.custom<NonNullable<NonNullable<ResponseCreateParamsStreaming["reasoning"]>["effort"]>>(value => typeof value === "string" && value.length > 0);

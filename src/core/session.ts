@@ -2,22 +2,22 @@ import { runAntigravityChat } from "./antigravity-chat";
 import { rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { provider as loadProvider } from "../api";
-import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, prefetchContextLimits, providerFor, validateSettings, type RequestSettings } from "../api/model";
+import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, modelNameProblem, prefetchContextLimits, providerFor, validateSettings, type RequestSettings } from "../api/model";
 import type { Provider } from "../api";
 import { configuredProfile } from "../api/auth";
-import { fail, loadConfig, ok, paths, type Result } from "../config";
+import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { ensureDataDirs } from "./bubbles";
 import { readConversation } from "./conversations";
 import { referenceSections } from "./knowledge";
-import { composeSystem, ensureUserPrompt } from "./system-prompt";
-import { createAgent, type Resolved, type RunResult } from "./loop/agent";
+import { composeSystem, prepareUserPrompt } from "./system-prompt";
+import { abortable, createAgent, type Resolved, type RunResult } from "./loop/agent";
 import { RollingCompactor } from "./loop/rolling";
 import { assemble, type Assembled } from "./plugins/assemble";
 import { memoryText } from "./host/remote";
 import type { Runtime } from "./tools/registry";
 import { openTranscript, type Transcript } from "./transcript";
 import { trustState } from "./trust";
-import type { AgentEvent, Role } from "./types";
+import type { AgentEvent } from "./types";
 import { scriptedProvider } from "./scripted";
 import { ensureBuiltinSkills } from "./builtin-skills";
 import { spanRecorder, type Spans } from "./spans";
@@ -35,24 +35,28 @@ export type SessionInput = {
   runtime: Runtime;
   compactRequested: () => boolean;
   model: string | null;
+  effort: string | null;
   keep: { transcript: Transcript; rolling: RollingCompactor | null } | null;
   resolve: (() => Promise<Result<Resolved>>) | null;
 };
 
 export type Session = { assembled: Assembled; transcript: Transcript; run: () => Promise<RunResult>; rolling: RollingCompactor | null };
 
-export async function resolveModel(conversation: string, override: string | null, role: Role = "orchestrator"): Promise<Result<Resolved>> {
+export async function resolveModel(conversation: string, override: string | null, effortOverride: string | null): Promise<Result<Resolved>> {
   const config = await loadConfig();
   const meta = await readConversation(conversation);
-  const workerModel = role === "worker" && config.workerModel !== "" ? config.workerModel : null;
-  const model = override ?? workerModel ?? meta?.model ?? config.model;
+  const chat = meta?.model ?? config.model;
+  const model = override ?? chat;
+  const own = model !== chat;
   const scripted = process.env.ORCA_SCRIPTED;
   if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: scriptedProvider(scripted), settings: null, contextLimit: null });
+  const problem = modelNameProblem(model);
+  if (problem !== null) return fail(`unknown model ${JSON.stringify(model)}${own ? "" : " saved for this chat"}: ${problem}. ${MODEL_FIX}`);
   const name = providerFor(model);
   const provider = await loadProvider(name, { profile: configuredProfile(config, name) });
-  if (!provider.ok) return provider;
-  const effort = workerModel === null ? meta?.effort ?? null : null;
-  const fast = workerModel === null && meta?.fast === true;
+  if (!provider.ok) return fail(`model ${JSON.stringify(model)} uses ${name}: ${provider.error} Or choose another model with /model.`);
+  const effort = effortOverride ?? (own ? null : meta?.effort ?? null);
+  const fast = !own && meta?.fast === true;
   const unsure = contextWindow({}, model).estimated || (effort !== null && !knownEfforts(model).includes(effort)) || fast;
   await learnCatalog(model, provider.data, unsure);
   return ok({ model, provider: provider.data, settings: requestSettings(model, effort, fast), contextLimit: modelContextLimit(model) ?? null });
@@ -61,6 +65,8 @@ export async function resolveModel(conversation: string, override: string | null
 export const CATALOG_WAIT_MS = 5000;
 
 const reported = (model: string): boolean => catalogReported(model) || catalogLimitEntries().some(([known]) => known === model);
+
+export const MODEL_FIX = "Choose a model with /model (orca model <model>); orca model list shows the available ones.";
 
 export async function learnCatalog(model: string, provider: Provider, wait: boolean): Promise<boolean> {
   if (reported(model)) return false;
@@ -90,6 +96,16 @@ export async function openSession(input: SessionInput): Promise<Result<Session>>
   finally { opening.end({}); }
 }
 
+async function announce(input: SessionInput, assembled: Assembled, transcript: Transcript, resolved: Result<Resolved>, saved: string): Promise<void> {
+  const role = assembled.bundle.role;
+  const model = resolved.ok ? resolved.data.model : input.model ?? saved;
+  const plugins = assembled.plugins.map(p => p.name);
+  const last = transcript.all().findLast(entry => entry.type === "meta");
+  if (resolved.ok && (last?.type !== "meta" || last.model !== model || last.plugins.join(",") !== plugins.join(",")))
+    await transcript.append({ type: "meta", role, agent: input.agent, model, plugins });
+  input.emit({ kind: "start", agent: input.agent, role, model });
+}
+
 async function assembleSession(input: SessionInput, spans: Spans): Promise<Result<Session>> {
   const meta = await readConversation(input.conversation);
   if (meta === null) return fail(`no conversation ${input.conversation}`);
@@ -98,8 +114,8 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
   const shaped = await assemble({ conversation: input.conversation, agent: input.agent, bundle: input.bundle, branch: input.branch, cwd, directory: meta.directory, trusted });
   if (!shaped.ok) return shaped;
   const assembled = shaped.data;
-  await ensureUserPrompt();
-  for (const problem of assembled.problems) input.emit({ kind: "notice", text: `plugin ${problem.name}: ${problem.problem}` });
+  const notices = [...await prepareUserPrompt(), ...assembled.problems.map(problem => `plugin ${problem.name}: ${problem.problem}`)];
+  for (const text of notices) input.emit({ kind: "notice", text });
   const path = paths.transcript(input.conversation, input.agent);
   if (input.fresh && existsSync(path)) await rename(path, path.replace(/\.jsonl$/, `.${Date.now()}.jsonl`));
   const transcript = input.keep?.transcript ?? openTranscript(path);
@@ -123,15 +139,9 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
     });
     rolling = new RollingCompactor(input.conversation, transcript, { small: config.smallSummaries, triggerTokens: null, tailTokens: null, sections });
   }
-  const resolve = input.resolve ?? (() => resolveModel(input.conversation, input.model, assembled.bundle.role));
-  const resolved = await resolve();
-  if (!resolved.ok) return resolved;
-  const first = resolved.data;
-  const plugins = assembled.plugins.map(p => p.name);
-  const last = transcript.all().findLast(entry => entry.type === "meta");
-  if (last?.type !== "meta" || last.model !== first.model || last.plugins.join(",") !== plugins.join(","))
-    await transcript.append({ type: "meta", role: assembled.bundle.role, agent: input.agent, model: first.model, plugins });
-  input.emit({ kind: "start", agent: input.agent, role: assembled.bundle.role, model: first.model });
+  const resolve = input.resolve ?? (() => resolveModel(input.conversation, input.model, input.effort));
+  const resolved = await abortable(resolve(), input.signal).catch((error: unknown): Result<Resolved> => fail(errorMessage(error)));
+  await announce(input, assembled, transcript, resolved, meta.model ?? config.model);
   const agent = createAgent({
     conversation: input.conversation, agent: input.agent, role: assembled.bundle.role, branch: input.branch, cwd, data, trusted,
     pluginSkills: skills, transcript, tools: assembled.tools, system: () => composeSystem(input.conversation, assembled.parts),

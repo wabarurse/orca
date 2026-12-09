@@ -69,7 +69,7 @@ const GUIDANCE = `How to use it as an agent:
 - Do not start the TUI (orca or orca start): it needs the user's terminal. orca -p runs a headless task and may
   spend model usage; use it only when asked.
 - The system prompt: orca's built-in prompt (the environment only), then the user's ~/.orca/system-prompt.md, then
-  behavior lines, then plugin prompt lines. When the user asks you to keep a preference for every agent, run
+  the bubble's behavior lines, then plugin prompt lines. When the user asks you to keep a preference for every agent, run
   orca prompt add "<line>"; agents use it from their next request. Rules for one bubble go in behavior lines instead.
 - Writing a plugin: load the orca-plugin skill.`;
 

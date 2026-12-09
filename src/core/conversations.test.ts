@@ -22,7 +22,6 @@ import { requestSettings, resolveModel } from "./session";
 import { effortChoices, fastChoices, recentModels, selectedAccount, selectSubscription, setEffort, setFast, setModel, useAccount } from "./settings";
 import { archiveItems, restoreItems, shelfEntry } from "./shelf";
 import { setTrust, trustState } from "./trust";
-import type { Role } from "./types";
 
 describe("conversation records", () => {
   test("a chat saved before effort and fast existed still loads, with neither set", async () => {
@@ -38,7 +37,7 @@ describe("conversation records", () => {
 describe("a chat's model, effort and fast mode", () => {
   const home = tempHome("settings");
 
-  test("workers use the configured worker model without the chat's effort and fast mode, and an explicit model still wins", async () => {
+  test("an agent follows the chat's model with its effort and fast mode unless it was given its own model or effort", async () => {
     const catalog = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
       async () => Response.json({ error: "offline" }, { status: 503 }),
       { preconnect: fetch.preconnect },
@@ -47,7 +46,7 @@ describe("a chat's model, effort and fast mode", () => {
       const accepted = async (): Promise<Response> => Response.json({ data: [] });
       expect(await saveApiKey("anthropic", "work", "sk-ant-test", accepted, null)).toEqual(ok(null));
       expect(await saveApiKey("openrouter", "work", "sk-or-test", accepted, null)).toEqual(ok(null));
-      await saveConfig({ account: "work", openrouterAccount: "work", workerModel: " anthropic/claude-sonnet-4.5 " });
+      await saveConfig({ account: "work", openrouterAccount: "work" });
       const chat = await createConversation(home.path(), null);
       const effort = await setEffort({ ...chat, model: "claude-opus-5-5" }, "xhigh");
       if (!effort.ok) throw new Error(effort.error);
@@ -55,19 +54,23 @@ describe("a chat's model, effort and fast mode", () => {
       if (!tuned.ok) throw new Error(tuned.error);
       const chosen = await setModel(tuned.data, "claude-opus-5-5");
       if (!chosen.ok) throw new Error(chosen.error);
-      const resolved = async (override: string | null, role: Role) => {
-        const result = await resolveModel(chat.id, override, role);
+      const resolved = async (model: string | null, level: string | null) => {
+        const result = await resolveModel(chat.id, model, level);
         if (!result.ok) throw new Error(result.error);
         return { model: result.data.model, account: result.data.provider.account, settings: result.data.settings };
       };
-      expect(await resolved(null, "orchestrator")).toEqual({ model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "xhigh", fast: true } });
-      expect(await resolved(null, "worker")).toEqual({ model: "anthropic/claude-sonnet-4.5", account: "openrouter:work", settings: null });
-      expect((await resolved("claude-opus-5-5", "worker")).model).toBe("claude-opus-5-5");
-      await saveConfig({ workerModel: "" });
-      expect(await resolved(null, "worker")).toEqual({ model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "xhigh", fast: true } });
+      const cases: { model: string | null; effort: string | null; expected: Awaited<ReturnType<typeof resolved>> }[] = [
+        { model: null, effort: null, expected: { model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "xhigh", fast: true } } },
+        { model: "claude-opus-5-5", effort: null, expected: { model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "xhigh", fast: true } } },
+        { model: null, effort: "low", expected: { model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "low", fast: true } } },
+        { model: "claude-sonnet-5-5", effort: null, expected: { model: "claude-sonnet-5-5", account: "anthropic:work", settings: null } },
+        { model: "claude-sonnet-5-5", effort: "high", expected: { model: "claude-sonnet-5-5", account: "anthropic:work", settings: { effort: "high" } } },
+        { model: "anthropic/claude-sonnet-4.5", effort: null, expected: { model: "anthropic/claude-sonnet-4.5", account: "openrouter:work", settings: null } },
+      ];
+      for (const c of cases) expect(await resolved(c.model, c.effort)).toEqual(c.expected);
     } finally {
       catalog.mockRestore();
-      await saveConfig({ account: defaults.account, openrouterAccount: defaults.openrouterAccount, workerModel: defaults.workerModel });
+      await saveConfig({ account: defaults.account, openrouterAccount: defaults.openrouterAccount });
     }
   });
 

@@ -26,6 +26,7 @@ import { readSpans } from "../spans";
 import { openTranscript } from "../transcript";
 import { setTrust } from "../trust";
 import type { Span } from "../types";
+import { chooseAgentModel, unknownAgentModel } from "../agent-model";
 import { launchCommand } from "./launch";
 import { newRun, readRun, updateRun, writeRun } from "./runs";
 import { chooseRunner, runnerNames, runtimeFor, selectedRunner, stopAgents } from "./runtime";
@@ -75,6 +76,24 @@ describe("runners and agent launch", () => {
     expect(existsSync(file)).toBe(false);
   });
 
+  test.each([
+    { name: "a first spawn without a model follows the default", previous: null, wanted: { model: null, effort: null }, chosen: { model: null, effort: null } },
+    { name: "a first spawn keeps what it was given", previous: null, wanted: { model: "claude-opus-5-5", effort: "high" }, chosen: { model: "claude-opus-5-5", effort: "high" } },
+    { name: "a respawn without values keeps the record's", previous: { model: "claude-opus-5-5", effort: "high" }, wanted: { model: null, effort: null }, chosen: { model: "claude-opus-5-5", effort: "high" } },
+    { name: "a respawn with only an effort keeps the model", previous: { model: "claude-opus-5-5", effort: "high" }, wanted: { model: null, effort: "low" }, chosen: { model: "claude-opus-5-5", effort: "low" } },
+    { name: "a respawn on another model drops the old effort", previous: { model: "claude-opus-5-5", effort: "high" }, wanted: { model: "gpt-5.5", effort: null }, chosen: { model: "gpt-5.5", effort: null } },
+    { name: "a respawn naming the same model keeps the effort", previous: { model: "claude-opus-5-5", effort: "high" }, wanted: { model: "claude-opus-5-5", effort: null }, chosen: { model: "claude-opus-5-5", effort: "high" } },
+  ])("spawn model choice: $name", ({ previous, wanted, chosen }) => {
+    expect(chooseAgentModel(previous, wanted)).toEqual(chosen);
+  });
+
+  test("an unknown spawn model is refused with the ids the account offers, capped when the list is long", () => {
+    expect(unknownAgentModel("luna-6", "openai:phoebe", ["gpt-6-luna", "gpt-5.6-luna"])).toBe("unknown model luna-6 for openai:phoebe; it offers gpt-6-luna, gpt-5.6-luna");
+    expect(unknownAgentModel("luna", "openai:phoebe", [])).toBe("unknown model luna for openai:phoebe; it offers no models");
+    const many = Array.from({ length: 15 }, (_, index) => `vendor/model-${index + 1}`);
+    expect(unknownAgentModel("gpt", "openrouter:work", many)).toBe(`unknown model gpt for openrouter:work; it offers ${many.slice(0, 12).join(", ")} and 3 more`);
+  });
+
   test("the orchestrator can start an agent in a named runner without /mux, is refused one that is off, and show opens its window", async () => {
     const opened: string[] = [];
     const box: Runner = { name: "box", start: async () => ({ handle: "box", pid: null }), alive: async () => [], stop: async () => undefined,
@@ -86,13 +105,16 @@ describe("runners and agent launch", () => {
     await saveConfig({ plugins: ["box"], runner: "plain" });
     const c = await createConversation(home.path(), "split");
     const runtime = runtimeFor(c.id, "orchestrator", async () => false);
-    await expect(runtime.spawn({ bundle: "worker", branch: "x", brief: "look around", fresh: false, images: [], runner: "rex" })).rejects.toThrow("unknown runner rex; this bubble has plain, box");
-    const info = await runtime.spawn({ bundle: "worker", branch: "x", brief: "look around", fresh: false, images: [], runner: "box" });
+    await expect(runtime.spawn({ bundle: "worker", branch: "x", brief: "look around", fresh: false, images: [], runner: "rex", model: null, effort: null })).rejects.toThrow("unknown runner rex; this bubble has plain, box");
+    const info = await runtime.spawn({ bundle: "worker", branch: "x", brief: "look around", fresh: false, images: [], runner: "box", model: null, effort: null });
     expect(info.runner).toBe("box");
     expect((await loadConfig()).runner).toBe("plain");
     await updateRun(c.id, info.agent, { state: "running", pid: process.pid });
     expect((await readRun(c.id, info.agent))?.runner).toBe("box");
     expect(await runtime.show(info.agent)).toBe(`${info.agent} is open beside orca`);
+    expect((await readRun(c.id, info.agent))?.model).toBeNull();
+    await expect(runtime.spawn({ bundle: "worker", branch: "x", brief: "now on opus", fresh: false, images: [], runner: null, model: "claude-opus-5-5", effort: null }))
+      .rejects.toThrow(`${info.agent} is running on the default model; stop it first to change its model or effort`);
     expect(opened).toEqual([info.agent]);
     await saveConfig({ plugins: [] });
   });
@@ -115,6 +137,26 @@ describe("runners and agent launch", () => {
 
 describe("headless runs", () => {
   const home = tempHome("headless");
+
+  test("a turn whose model cannot be resolved still opens, reads its input and ends failed with that error; an option given as --model is refused before anything is saved", async () => {
+    const chat = await createConversation(home.path(), "unresolved");
+    const error = "unknown model \"list\" saved for this chat: it is a command word, not a model id.";
+    let lines = "";
+    const code = await runHeadless({ prompt: "hello", json: true, model: null, cwd: home.path(), conversation: chat.id, bundle: "orchestrator", yes: false,
+      out: t => { lines += t; }, resolve: async () => fail(error) });
+    expect(code).toBe(1);
+    const Event = z.looseObject({ kind: z.string(), status: z.string().nullable().default(null), error: z.string().nullable().default(null) });
+    const events = lines.trim().split("\n").map(line => Event.parse(JSON.parse(line)));
+    expect(events.filter(e => e.kind === "input" || e.kind === "end").map(e => [e.kind, e.status, e.error])).toEqual([["input", null, null], ["end", "failed", error]]);
+    expect(await pending(chat.id, "orchestrator")).toEqual([]);
+
+    let refusal = "";
+    const refused = await runHeadless({ prompt: "hello", json: false, model: "--help", cwd: home.path(), conversation: chat.id, bundle: "orchestrator", yes: false,
+      out: t => { refusal += t; }, resolve: null });
+    expect(refused).toBe(2);
+    expect(refusal).toBe("--model \"--help\" is not a model: it is an option, not a model id\n");
+    expect((await readConversation(chat.id))?.model).toBeNull();
+  });
 
   test("-p prints the final answer; --json streams every event and ends with the answer", async () => {
     let printed = "";

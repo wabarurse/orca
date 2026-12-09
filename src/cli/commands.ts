@@ -1,5 +1,5 @@
 import { fail, ok, type Result } from "../config";
-import { rejectsArguments, type CoreCommand, type CommandContext } from "../core/commands";
+import { rejectsArguments, type Ask, type CoreCommand, type CommandContext } from "../core/commands";
 import { listConversations, readConversation, type Conversation } from "../core/conversations";
 import { ensureDaemon } from "../core/daemon/client";
 import { stopAgents } from "../core/runner/runtime";
@@ -85,23 +85,27 @@ export function splitArgs(args: string[]): { positional: string[]; conversation:
   return { positional, conversation };
 }
 
+async function withoutArguments(c: CoreCommand, ask: Ask, ctx: CommandContext, out: Out, err: Out): Promise<number | null> {
+  if (ask.kind === "input") { err(`usage: orca ${c.name} ${c.args}\n`); return 2; }
+  if (ask.bare === "run") return null;
+  const listed = await ask.choices(ctx);
+  if (!listed.ok) { err(`orca: ${listed.error}\n`); return 1; }
+  out(`${listed.data.title.split("   ")[0] ?? c.name}; orca ${c.name} ${c.args} sets one:\n`);
+  for (const choice of listed.data.choices) {
+    const description = choice.detail === choice.value ? choice.label : choice.detail;
+    out(`${choice.current ? "*" : " "} ${choice.value}${description.length > 0 && description !== choice.value ? `  ${description}` : ""}\n`);
+  }
+  return 0;
+}
+
 export async function runCommand(c: CoreCommand, args: string[], out: Out, err: Out): Promise<number> {
   const run = c.run;
   if (run === null) { err(`orca: /${c.name} is TUI-only: ${c.description}\n`); return 2; }
   const { positional, conversation } = splitArgs(args);
   if (rejectsArguments(c, positional)) { err(`orca: ${c.name} takes no arguments\n`); return 2; }
   const ctx = cliContext(conversation === "" ? null : conversation, process.cwd(), out);
-  if (positional.length === 0 && c.ask !== null) {
-    if (c.ask.kind === "input") { err(`usage: orca ${c.name} ${c.args}\n`); return 2; }
-    const listed = await c.ask.choices(ctx);
-    if (!listed.ok) { err(`orca: ${listed.error}\n`); return 1; }
-    out(`${listed.data.title.split("   ")[0] ?? c.name}; orca ${c.name} ${c.args} sets one:\n`);
-    for (const choice of listed.data.choices) {
-      const description = choice.detail === choice.value ? choice.label : choice.detail;
-      out(`${choice.current ? "*" : " "} ${choice.value}${description.length > 0 && description !== choice.value ? `  ${description}` : ""}\n`);
-    }
-    return 0;
-  }
+  const listed = positional.length === 0 && c.ask !== null ? await withoutArguments(c, c.ask, ctx, out, err) : null;
+  if (listed !== null) return listed;
   const googleAuth = (c.name === "login" || c.name === "logout") && positional[0] === "gemini"
     || c.name === "accounts" && positional[0]?.startsWith("gemini:") === true;
   const controller = new AbortController();
@@ -117,7 +121,7 @@ export async function runCommand(c: CoreCommand, args: string[], out: Out, err: 
       process.off("SIGTERM", cancel);
     }
   });
-  if (!done.ok) { err(`orca: ${done.error}\n`); return 1; }
+  if (!done.ok) { err(`orca: ${done.error}\n`); return "exit" in done ? done.exit : 1; }
   out(`${done.data}\n`);
   return 0;
 }

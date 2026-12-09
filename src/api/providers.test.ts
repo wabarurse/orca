@@ -18,7 +18,7 @@ import { runAntigravityTurn } from "./antigravity-turn";
 import { ModelRequestError } from "./errors/bounded-request";
 import { modelCapabilities } from "./model/capabilities";
 import { clearCatalogLimits, contextWindow } from "./model/context-window";
-import { codexRequestSettings, fromResponses, openai, openaiApiKey, toResponses, toResponseTools } from "./openai";
+import { CODEX_CLIENT_VERSION, codexRequestSettings, fromResponses, openai, openaiApiKey, toResponses, toResponseTools } from "./openai";
 import { contextWarning, ollama, ollamaModels, ollamaToolSupport } from "./ollama";
 import { chatMessages, openrouter, readChatStream } from "./openrouter";
 import { closedPort, fakeOllama, ollamaToolReply } from "../test/ollama";
@@ -88,6 +88,7 @@ describe("Codex requests and replies", () => {
     expect(incoming.headers.get("authorization")).toBe(`Bearer ${tokens.accessToken}`);
     expect(incoming.headers.get("chatgpt-account-id")).toBe(tokens.accountId);
     expect(incoming.headers.get("originator")).toBe("codex_cli_rs");
+    expect(incoming.headers.get("user-agent")).toBe(`codex_cli_rs/${CODEX_CLIENT_VERSION} (orca)`);
     expect(incoming.headers.get("openai-beta")).toBe("responses=experimental");
     expect(incoming.headers.get("x-api-key")).toBeNull();
     const body = await json(incoming);
@@ -181,6 +182,25 @@ describe("Codex requests and replies", () => {
       return Response.json({ models: [{ slug: "later", priority: 2 }, { slug: "hidden", visibility: "hide" }, { slug: "first", priority: 1 }] });
     });
     expect(await openai(async () => fakeCodexTokens()).models()).toEqual(["first", "later"]);
+  });
+
+  test("model discovery reports a client new enough for models gated by minimal_client_version", async () => {
+    const numbers = (version: string): number[] => version.split(".").map(Number);
+    const reaches = (client: string, minimal: string): boolean => {
+      const have = numbers(client), need = numbers(minimal);
+      const at = need.findIndex((part, index) => (have[index] ?? 0) !== part);
+      return at === -1 || (have[at] ?? 0) > (need[at] ?? 0);
+    };
+    const catalog = [{ slug: "gpt-5.6-luna", priority: 2, minimal_client_version: "0.98.0" }, { slug: "gpt-6-luna", priority: 1, minimal_client_version: "0.155.0" }];
+    const versions: (string | null)[] = [];
+    intercept(async (req) => {
+      const client = new URL(req.url).searchParams.get("client_version");
+      versions.push(client);
+      return Response.json({ models: catalog.filter(model => client !== null && reaches(client, model.minimal_client_version)) });
+    });
+    expect(await openai(async () => fakeCodexTokens()).models()).toEqual(["gpt-6-luna", "gpt-5.6-luna"]);
+    expect(versions).toEqual([CODEX_CLIENT_VERSION]);
+    expect(reaches("0.154.0", "0.155.0")).toBe(false);
   });
 
   test("codex catalog context_window fills gaps; absent, null and invalid values are ignored", async () => {
