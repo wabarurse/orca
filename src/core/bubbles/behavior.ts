@@ -1,14 +1,14 @@
 import { join } from "node:path";
-import { fail, ok, paths, type Result } from "../../config";
+import { fail, ok, type Result } from "../../config";
 import { z } from "zod";
 import { withStorageLock } from "../lock";
 import { bubbleDir, readJson, rows as validRows, writeFileAtomic } from "./store";
 
 export type BehaviorLine = { key: string; text: string; confidence: "explicit" | "tentative"; source: string; quote: string; at: string };
-export type BehaviorScope = { kind: "user" } | { kind: "bubble"; bubble: string };
+export type BehaviorScope = { kind: "bubble"; bubble: string };
 export const BEHAVIOR = { lines: 20, text: 200 };
 
-const file = (scope: BehaviorScope): string => scope.kind === "user" ? join(paths.root, "behavior.json") : join(bubbleDir(scope.bubble), "behavior.json");
+const file = (scope: BehaviorScope): string => join(bubbleDir(scope.bubble), "behavior.json");
 
 const Row = z.object({ key: z.string(), text: z.string(), confidence: z.unknown(), source: z.string().optional(), quote: z.string().optional(), at: z.string().optional() });
 

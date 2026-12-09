@@ -9,7 +9,7 @@ import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../confi
 import { ensureDataDirs } from "./bubbles";
 import { readConversation } from "./conversations";
 import { referenceSections } from "./knowledge";
-import { composeSystem, ensureUserPrompt } from "./system-prompt";
+import { composeSystem, prepareUserPrompt } from "./system-prompt";
 import { abortable, createAgent, type Resolved, type RunResult } from "./loop/agent";
 import { RollingCompactor } from "./loop/rolling";
 import { assemble, type Assembled } from "./plugins/assemble";
@@ -114,8 +114,8 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
   const shaped = await assemble({ conversation: input.conversation, agent: input.agent, bundle: input.bundle, branch: input.branch, cwd, directory: meta.directory, trusted });
   if (!shaped.ok) return shaped;
   const assembled = shaped.data;
-  await ensureUserPrompt();
-  for (const problem of assembled.problems) input.emit({ kind: "notice", text: `plugin ${problem.name}: ${problem.problem}` });
+  const notices = [...await prepareUserPrompt(), ...assembled.problems.map(problem => `plugin ${problem.name}: ${problem.problem}`)];
+  for (const text of notices) input.emit({ kind: "notice", text });
   const path = paths.transcript(input.conversation, input.agent);
   if (input.fresh && existsSync(path)) await rename(path, path.replace(/\.jsonl$/, `.${Date.now()}.jsonl`));
   const transcript = input.keep?.transcript ?? openTranscript(path);

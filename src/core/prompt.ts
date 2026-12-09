@@ -21,7 +21,7 @@ The orchestrator talks with the user and gave you a brief; you do the work (file
 
 const SHARED = `<bubbles>
 Your conversation is in a bubble whose knowledge its other conversations share:
-- behavior: the user's standing rules, in every agent's system prompt. Save one when the user states a rule that should outlast this chat.
+- behavior: the user's rules for this bubble, in the system prompt of its agents. Save one when the user states a rule for this bubble that should outlast this chat; a rule for every agent goes in ~/.orca/system-prompt.md with orca prompt add.
 - memory: decisions and findings with sources. Search it before investigating; it also finds messages compaction replaced. Only the orchestrator writes it.
 - notebook: bulky material (reports, logs), read on demand so it costs context only when used.
 "[orca reference: <name>]" messages refresh context and replace earlier ones of that name.

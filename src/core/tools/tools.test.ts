@@ -15,6 +15,9 @@ import { readOnly } from "./bash/readonly";
 import { read } from "./read";
 import type { ToolContext } from "./registry";
 import { write } from "./write";
+import { behaviorTool } from "./behavior";
+import { createConversation } from "../conversations";
+import { leaveBubbles } from "../bubbles";
 
 describe("the bash guard", () => {
   const root = mkdtempSync(join(tmpdir(), "orca-guard-"));
@@ -272,5 +275,19 @@ describe("the read tool", () => {
       expect(z.object({ content: z.string() }).parse(JSON.parse(typeof text === "string" ? text : "")).content).toBe("1: one\n2: two\n3: ");
       expect(await write.run({ path: ".env.local", content: "A=1\n" }, ctx())).toContain("\"previous_revision\":null");
     });
+  });
+});
+
+describe("the behavior tool", () => {
+  const home = tempHome("behavior");
+
+  test("a chat without a bubble keeps no behavior lines and is pointed to orca prompt add", async () => {
+    const chat = await createConversation(home.path(), "solo");
+    expect((await leaveBubbles(chat.id)).ok).toBe(true);
+    const ctx: ToolContext = { conversation: chat.id, agent: "orchestrator", role: "orchestrator", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
+      callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+      runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
+    await expect(behaviorTool.run({ action: "list" }, ctx)).rejects.toThrow("orca prompt add");
+    await expect(behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).rejects.toThrow("orca prompt add");
   });
 });

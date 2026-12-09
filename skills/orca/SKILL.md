@@ -29,7 +29,7 @@ What to keep in mind beyond that guide:
   `orca bubble <name|id> --dir <folder>` change them, only when the user asks; `orca bubble remove` only on an
   explicit request.
 - Your system prompt is orca's built-in prompt, then the user's `~/.orca/system-prompt.md` (orca creates it with one
-  comment line and never overwrites it), then behavior lines, then plugin prompt lines. When the user asks you to keep
-  a preference for every agent, run `orca prompt add "<line>"`; `orca prompt show` prints the file, `orca prompt path`
-  its path. Agents use a change from their next request.
+  comment line and never overwrites it), then the bubble's behavior lines (rules for this bubble only), then plugin
+  prompt lines. When the user asks you to keep a preference for every agent, run `orca prompt add "<line>"`; `orca
+  prompt show` prints the file, `orca prompt path` its path. Agents use a change from their next request.
 - To write or change a plugin, load the `orca-plugin` skill.

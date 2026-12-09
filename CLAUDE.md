@@ -26,8 +26,9 @@ Rules:
 - The system prompt is rebuilt on every request (`src/core/system-prompt.ts`): the built-in role prompt
   (`src/core/prompt.ts`: environment only, no preferences; orchestrator and worker differ only in `<workflow>`), then
   `~/.orca/system-prompt.md` (created with one comment line on first run, never overwritten; `orca prompt
-  show|path|add`), then the user and bubble behavior lines, then plugin prompt lines. Working directory, git branch,
-  platform and date go in the `environment` reference section (`src/core/knowledge.ts`), not the system prompt.
+  show|path|add`), then the bubble's behavior lines (rules for that bubble only; rules for every agent go through
+  `orca prompt add`), then plugin prompt lines. Working directory, git branch, platform and date go in the
+  `environment` reference section (`src/core/knowledge.ts`), not the system prompt.
 - A new manifest section or core event goes into `src/core/host/manifest.ts` / `src/core/host/api.ts`, the
   `orca-plugin` skill and the example plugin (`src/test/plugins/example-host`, plugin.json + main.ts, a test fixture)
   together. The older shape (`src/core/plugins/types.ts`, fixture `src/test/plugins/example`) is kept loading through
