@@ -9,7 +9,7 @@ import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../confi
 import { ensureDataDirs } from "./bubbles";
 import { readConversation } from "./conversations";
 import { referenceSections } from "./knowledge";
-import { composeSystem, ensureUserPrompt } from "./system-prompt";
+import { composeSystem, ensureUserPrompt, migrateUserBehavior } from "./system-prompt";
 import { abortable, createAgent, type Resolved, type RunResult } from "./loop/agent";
 import { RollingCompactor } from "./loop/rolling";
 import { assemble, type Assembled } from "./plugins/assemble";
@@ -115,6 +115,8 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
   if (!shaped.ok) return shaped;
   const assembled = shaped.data;
   await ensureUserPrompt();
+  const migrated = await migrateUserBehavior();
+  if (!migrated.ok) input.emit({ kind: "notice", text: migrated.error });
   for (const problem of assembled.problems) input.emit({ kind: "notice", text: `plugin ${problem.name}: ${problem.problem}` });
   const path = paths.transcript(input.conversation, input.agent);
   if (input.fresh && existsSync(path)) await rename(path, path.replace(/\.jsonl$/, `.${Date.now()}.jsonl`));

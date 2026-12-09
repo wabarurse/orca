@@ -15,7 +15,7 @@ import { EXAMPLE } from "../../test/plugins";
 import { drainEvents } from "../events";
 import { ensureBubble, setBehavior, setBubblePlugin } from "../bubbles";
 import { rolePrompt } from "../prompt";
-import { addUserPrompt, composeSystem, ensureUserPrompt, USER_PROMPT_HEADER } from "../system-prompt";
+import { addUserPrompt, composeSystem, ensureUserPrompt, migrateUserBehavior, USER_PROMPT_HEADER } from "../system-prompt";
 import { createConversation } from "../conversations";
 import { pending } from "../inbox";
 import { newRun, writeRun } from "../runner/runs";
@@ -82,7 +82,6 @@ describe("loading and enabling plugins", () => {
       const ensured = await ensureBubble(c.id);
       if (!ensured.ok) throw new Error(ensured.error);
       const at = new Date().toISOString();
-      await setBehavior({ kind: "user" }, { key: "u", text: "user behavior line", confidence: "explicit", source: "", quote: "", at });
       await setBehavior({ kind: "bubble", bubble: ensured.data.id }, { key: "b", text: "bubble behavior line", confidence: "tentative", source: "", quote: "", at });
       await ensureUserPrompt();
       expect(await Bun.file(paths.systemPrompt).text()).toBe(USER_PROMPT_HEADER);
@@ -91,11 +90,28 @@ describe("loading and enabling plugins", () => {
       expect(added.ok).toBe(true);
       const worker = await assembled({ conversation: c.id, agent: "worker-o", bundle: "worker", branch: null, cwd: home.path(), directory: home.path(), trusted: false });
       const system = await composeSystem(c.id, worker.parts);
-      const order = [rolePrompt("worker"), "- user prompt line", "- user behavior line", "- bubble behavior line (tentative)", "[say] plugin line"].map(part => system.indexOf(part));
+      const order = [rolePrompt("worker"), "- user prompt line", "- bubble behavior line (tentative)", "[say] plugin line"].map(part => system.indexOf(part));
       expect(order.every(index => index >= 0)).toBe(true);
       expect(order).toEqual([...order].sort((a, b) => a - b));
       expect(system.startsWith(rolePrompt("worker"))).toBe(true);
       expect(system).not.toContain("<!--");
+    });
+
+    test("old user behavior lines move once into system-prompt.md with source and date, and the file is kept as a backup", async () => {
+      const old = join(paths.root, "behavior.json");
+      await addUserPrompt("already here");
+      writeFileSync(old, JSON.stringify([
+        { key: "a", text: "already here", confidence: "explicit", source: "m-1", quote: "", at: "2026-12-01T10:00:00Z" },
+        { key: "b", text: "new rule", confidence: "explicit", source: "m-2", quote: "say it", at: "2026-12-02T10:00:00Z" },
+      ]));
+      const moved = await migrateUserBehavior();
+      expect(moved).toEqual({ ok: true, data: 1 });
+      const text = await Bun.file(paths.systemPrompt).text();
+      expect(text).toContain("- new rule <!-- source: \"say it\", 2026-12-02 -->");
+      expect(text.split("already here").length).toBe(2);
+      expect(await Bun.file(old).exists()).toBe(false);
+      expect(await Bun.file(`${old}.migrated`).exists()).toBe(true);
+      expect(await migrateUserBehavior()).toEqual({ ok: true, data: 0 });
     });
 
     test.each([
