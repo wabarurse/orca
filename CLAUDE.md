@@ -31,9 +31,9 @@ Rules:
   `environment` reference section (`src/core/knowledge.ts`), not the system prompt.
 - A new manifest section or core event goes into `src/core/host/manifest.ts` / `src/core/host/api.ts`, the
   `orca-plugin` skill (`skills/orca-plugin/manifest.md`) and the example plugin (`src/test/plugins/example-host`,
-  plugin.json + main.ts, a test fixture) together. The older shape (`src/core/plugins/types.ts`, fixture `src/test/plugins/example`) is kept loading through
-  the host's legacy adapter (`src/core/host/legacy.ts`, which derives a manifest from it); change it only to keep
-  existing plugins working.
+  plugin.json + main.ts, a test fixture) together. The older shape (`src/core/plugins/types.ts`, fixture
+  `src/test/plugins/example`) is kept loading through the host's legacy adapter (`src/core/host/legacy.ts`, which
+  derives a manifest from it); change it only to keep existing plugins working.
 - `install.sh` clones the app into `~/.orca/.runtime/app` and runs `bun run install:local`, which builds
   `dist/orca` and installs `~/.local/bin/orca` atomically with a receipt (`src/core/install/installation.ts`).
   `src/cli/scripts/` holds the run-and-exit scripts: `build.ts`, `install.ts`, `pull.ts`, `clean.ts` and
@@ -127,14 +127,16 @@ What the core is:
   (`orca spans`). The 12 tools: `bash`, `read`, `write`, `edit` (orchestrator: `read` only), `subagent`, `inbox`,
   `memory`, `notebook`, `behavior`, `skill`, `web_search`, `mcp`.
 - Skills: the `skill` tool returns one file in at most 32,000 bytes (`SKILL_BYTES`, `src/core/tools/skill.ts`); a
-  longer one is cut at a line with a note naming the `read` call that continues it. `skill({name: "<skill>/<file>"})`
-  loads another `.md` file of the skill's folder, so a long skill is a short `SKILL.md` (the steps and an index) plus
-  reference files. The shipped skills (`skills/orca`: the common commands, then `orca skill` for the rest;
-  `skills/orca-plugin` with `manifest.md`, `older-shape.md`, `older-shape-ui-background.md`) are embedded by
-  `src/core/builtin-skills.ts` and written to `.runtime/skills/`: list a new file there.
+  longer one is cut at a line with a note naming the bash command that reads on. `skill({name: "<skill>/<file>"})`
+  loads another `.md` file of the skill's folder (regular files only, no symlinks), so a long skill is a short
+  `SKILL.md` (the steps and an index) plus reference files. The shipped skills (`skills/orca`: the common commands,
+  then `orca skill` for the rest; `skills/orca-plugin` with `manifest.md`, `older-shape.md`,
+  `older-shape-ui-background.md`) are embedded by `src/core/builtin-skills.ts` and written to `.runtime/skills/`:
+  list a new file there.
 - CLI misuse (a wrong flag or argument) exits 2 with `orca: <reason>` and then the usage, both on stderr
   (`pluginArguments` in `src/cli/plugin.ts` for every `orca plugin` subcommand, `misuse` in `src/cli/main.ts`).
-  `orca plugin` commands with a scope take `--bubble [id]`, `--global` or `--conversation <id>` (that chat's bubble).
+  `orca plugin` commands with a scope take `--bubble [id]`, `--global` or `--conversation <id>` (that chat's bubble;
+  a change is refused when the chat has none or is being deleted).
 - The composer is one `TextInput` (`src/tui/components/text-input.ts`; pure model `editor.ts`, `undo.ts`).
   `ORCA_KEYLOG=/tmp/orca-keys.log bun run dev` logs what each key delivers. Terminal notifications (OSC 9/99/777,
   7501 tab status, 9;4 progress) are written only by the visible TUI through OpenTUI's `NativeSession.write`.

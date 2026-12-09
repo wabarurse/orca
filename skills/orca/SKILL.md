@@ -12,7 +12,7 @@ Common tasks and their command. Run it with bash as written; for these there is 
 | Turn a plugin on or off (when asked) | `orca plugin enable <name>` or `orca plugin disable <name>`, then `orca reload` |
 | List plugins and whether each is on | `orca plugin list --json` (one plugin: `orca plugin show <name>`) |
 | Read or change a plugin's settings | `orca plugin config <name>` (`--set <key> <JSON>`, `--unset <key>`) |
-| Run a plugin's own command | `orca <plugin> <command> [args] [--yes]` (`orca tasks close 3`), the same as `/<plugin> <command>` |
+| Run a plugin's own command (when asked) | `orca <plugin> <command> [args] [--yes]` (`orca tasks close 3`), the same as `/<plugin> <command>` |
 | List models | `orca model list [text]` |
 | Show the model, effort or fast mode | `orca model`, `orca effort`, `orca fast` (the current one is marked `*`) |
 | Change them (when asked) | `orca model <id>`, `orca effort <level>`, `orca fast on` |
@@ -37,8 +37,8 @@ Rules:
   plugin code) at once, even during your turn; the daemon, transcript, queued inbox, memory and running agents stay.
   A plugin call in flight answers "plugin host stopped ...; retry". New prompt lines and tool specs reach agents at
   their next session or turn.
-- Never run `delete`, `stop`, `kill`, `daemon stop`, `clean`, `pull` or `login` unless the user asked for exactly that
-  (`reload` is not on this list).
+- Never run `delete`, `stop`, `kill`, `daemon stop`, `clean`, `pull`, `login`, `logout`, `trust` or `untrust` unless
+  the user asked for exactly that (`reload` is not on this list).
 - The TUI's slash commands that change something (`/model`, `/effort`, `/fast`, `/mux`, `/compact`, ...) are orca
   commands too, with the same code; run them only when the user asks for that change.
 - There is one default model, the chat's; every agent follows it. A single agent gets another model or effort only

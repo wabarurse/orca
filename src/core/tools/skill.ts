@@ -1,6 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { discoverSkills, SKILL_RESULT_LIMIT, type SkillEntry } from "../instructions";
+import { q } from "./contents";
 import type { Tool } from "./registry";
 
 const words = (value: string) => value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
@@ -20,12 +21,12 @@ async function shown(path: string): Promise<string> {
     kept++;
   }
   if (kept === 0) throw new Error(`skill is too large for one result; read it in bounded sections: ${path}`);
-  return `Skill source: ${path}\n${lines.slice(0, kept).join("\n")}\n[cut here: lines 1-${kept} of ${lines.length} are above (${bytes} of ${total} bytes); the rest is not in this result. Read it with read({"path": ${JSON.stringify(path)}, "start_line": ${kept + 1}, "lines": 500}) and go on from its next_line.]`;
+  return `Skill source: ${path}\n${lines.slice(0, kept).join("\n")}\n[cut here: lines 1-${kept} of ${lines.length} are above (${bytes} of ${total} bytes); the rest is not in this result. Read it with bash, 200 lines at a time: sed -n '${kept + 1},${kept + 200}p' ${q(path)}]`;
 }
 
 async function reference(name: string, path: string, file: string): Promise<string> {
   const dir = dirname(path);
-  const files = (await readdir(dir)).filter(entry => entry.endsWith(".md") && entry !== "SKILL.md").map(entry => entry.slice(0, -3)).sort();
+  const files = (await readdir(dir, { withFileTypes: true })).filter(entry => entry.isFile() && entry.name.endsWith(".md") && entry.name !== "SKILL.md").map(entry => entry.name.slice(0, -3)).sort();
   const wanted = file.endsWith(".md") ? file.slice(0, -3) : file;
   if (files.length === 0) throw new Error(`skill ${name} has no reference files; load it with skill({"name": "${name}"})`);
   if (!files.includes(wanted)) throw new Error(`skill ${name} has the reference files ${files.join(", ")}; load one with skill({"name": "${name}/<file>"})`);

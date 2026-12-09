@@ -32,9 +32,10 @@ async function bubbleOf(conversation: string): Promise<Bubble> {
   return bubble.data;
 }
 
-async function asAgentOf(conversation: string, run: () => Promise<void>): Promise<void> {
+async function asAgentOf(conversation: string | null, run: () => Promise<void>): Promise<void> {
   const before = process.env.ORCA_CONVERSATION;
-  process.env.ORCA_CONVERSATION = conversation;
+  if (conversation === null) delete process.env.ORCA_CONVERSATION;
+  else process.env.ORCA_CONVERSATION = conversation;
   try { await run(); } finally {
     if (before === undefined) delete process.env.ORCA_CONVERSATION;
     else process.env.ORCA_CONVERSATION = before;
@@ -81,7 +82,8 @@ describe("orca skill and help", () => {
     ];
     expect(rows.filter(row => !text.includes(row))).toEqual([]);
     expect(text).toContain("orca help");
-    expect(text).toContain("Never run `delete`, `stop`, `kill`, `daemon stop`, `clean`, `pull` or `login` unless the user asked for exactly that");
+    expect(text).toContain("| Run a plugin's own command (when asked) | `orca <plugin> <command> [args] [--yes]`");
+    expect(text).toContain("Never run `delete`, `stop`, `kill`, `daemon stop`, `clean`, `pull`, `login`, `logout`, `trust` or `untrust` unless\n  the user asked for exactly that");
     expect(text.length).toBeLessThan(6000);
     expect(dirs.some(d => d.endsWith(join("skills", "orca-plugin")))).toBe(true);
   });
@@ -247,9 +249,36 @@ describe("orca plugin", () => {
     [["list", "--conversation"], "--conversation needs <id>"],
     [["new", "draft", "--nope"], "unknown flag --nope for orca plugin new"],
     [["check", "draft", "--nope"], "unknown flag --nope for orca plugin check"],
+    [["enable", "one", "two", "--from", "folder"], "--from takes one plugin name and one folder"],
+    [["update", "one", "two", "--from", "folder"], "--from takes one plugin name and one folder"],
+    [["inherit", "probe", "--global"], "orca plugin inherit takes no --global: it removes one bubble's own on/off, so name the bubble with --bubble [id] or --conversation <id>"],
   ];
   test.each(refused)("orca plugin %p is refused before anything changes: the reason on stderr, then the usage", async (args, reason) => {
     expect(await ran(args)).toEqual({ code: 2, output: "", error: `orca: ${reason}\nusage:\n  ${PLUGIN_USAGE}\n` });
+  });
+
+  test("inherit outside any bubble is refused on stderr", async () => {
+    await asAgentOf(null, async () => {
+      expect(await ran(["inherit", "probe"])).toEqual({ code: 2, output: "", error: "orca: inherit needs a bubble: pass --bubble [id] or --conversation <id>\n" });
+    });
+  });
+
+  test("--conversation changes nothing for a chat without a bubble or in deletion: it says so and creates no bubble, while reading still works", async () => {
+    registerBuiltins([]);
+    await makePlugin("unscoped");
+    const bare = await createConversation(home.path(), "no-bubble");
+    const changes = [["enable", "unscoped", "--yes"], ["disable", "unscoped"], ["inherit", "unscoped"], ["config", "unscoped", "--set", "limit", "2"]];
+    const refusals = await Promise.all(changes.map(args => ran([...args, "--conversation", bare.id])));
+    expect(refusals).toEqual(changes.map(() => ({ code: 2, output: "", error: `orca: conversation ${bare.id} has no bubble, so --conversation names no bubble to change; use --bubble <id> or --global\n` })));
+    expect((await readConversation(bare.id))?.bubble).toBeNull();
+    expect((await cli("list", "--json", "--conversation", bare.id)).output).toStartWith('{"scope":"global"');
+    expect((await cli("config", "unscoped", "--conversation", bare.id)).output).toBe("{}\n");
+    const going = await createConversation(home.path(), "going");
+    await bubbleOf(going.id);
+    await markDeleting(going.id);
+    const deleted = { code: 2, output: "", error: `orca: conversation ${going.id} is being deleted\n` };
+    expect(await ran(["list", "--conversation", going.id])).toEqual(deleted);
+    expect(await ran(["disable", "unscoped", "--conversation", going.id])).toEqual(deleted);
   });
 
   test("built-in mirror is reported once and a trusted repository collision still surfaces", async () => {

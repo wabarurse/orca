@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -303,24 +303,26 @@ describe("the skill tool", () => {
     return dir;
   };
 
-  test("a SKILL.md over the limit is cut at a line, says which lines are missing and names the read call that continues it", async () => {
+  test("a SKILL.md over the limit is cut at a line, says which lines are missing and names the command that reads on", async () => {
     const steps = Array.from({ length: 700 }, (_, i) => `step ${String(i + 1).padStart(3, "0")}: ${"x".repeat(60)}`);
     const dir = folder("big", { "SKILL.md": ["---", "description: a big skill", "---", ...steps].join("\n") });
     const file = join(dir, "SKILL.md");
     expect(SKILL_BYTES).toBe(32000);
     const loaded = await load("big", [dir]);
     expect(loaded).toStartWith(`Skill source: ${file}\n---\ndescription: a big skill\n---\nstep 001: `);
-    expect(loaded).toEndWith(`step 450: ${"x".repeat(60)}\n[cut here: lines 1-453 of 703 are above (31983 of 49732 bytes); the rest is not in this result. Read it with read({"path": ${JSON.stringify(file)}, "start_line": 454, "lines": 500}) and go on from its next_line.]`);
-    expect(await lines({ path: file, start_line: 454, lines: 500 }, ctx(home.path(), [dir]))).toStartWith("454: step 451: ");
+    expect(loaded).toEndWith(`step 450: ${"x".repeat(60)}\n[cut here: lines 1-453 of 703 are above (31983 of 49732 bytes); the rest is not in this result. Read it with bash, 200 lines at a time: sed -n '454,653p' '${file}']`);
   });
 
-  test("a skill's other .md files load by <skill>/<file>, with or without .md, and a wrong name lists the ones it has", async () => {
+  test("a skill's other .md files load by <skill>/<file>, with or without .md; a wrong name lists the ones it has, and a symlinked file is not one of them", async () => {
     const dir = folder("guide", { "SKILL.md": "---\ndescription: a guide\n---\nthe steps\n", "details.md": "the details\n", "more.md": "more\n", "notes.txt": "not a reference\n" });
     const bare = folder("bare", { "SKILL.md": "---\ndescription: bare\n---\nall of it\n" });
+    writeFileSync(join(home.path(), "outside.md"), "not part of the skill\n");
+    symlinkSync(join(home.path(), "outside.md"), join(dir, "linked.md"));
+    symlinkSync(join(home.path(), "outside.md"), join(bare, "linked.md"));
     expect(await load("guide", [dir, bare])).toBe(`Skill source: ${join(dir, "SKILL.md")}\n---\ndescription: a guide\n---\nthe steps\n`);
     expect(await load("guide/details", [dir, bare])).toBe(`Skill source: ${join(dir, "details.md")}\nthe details\n`);
     expect(await load("guide/more.md", [dir, bare])).toBe(`Skill source: ${join(dir, "more.md")}\nmore\n`);
-    for (const name of ["guide/nothing", "guide/notes", "guide/SKILL", "guide/../bare/SKILL"]) {
+    for (const name of ["guide/nothing", "guide/notes", "guide/SKILL", "guide/../bare/SKILL", "guide/linked"]) {
       await expect(skill.run({ name }, ctx(home.path(), [dir, bare]))).rejects.toThrow('skill guide has the reference files details, more; load one with skill({"name": "guide/<file>"})');
     }
     await expect(skill.run({ name: "bare/details" }, ctx(home.path(), [dir, bare]))).rejects.toThrow('skill bare has no reference files; load it with skill({"name": "bare"})');
