@@ -57,3 +57,14 @@ export async function restoreBehavior(scope: BehaviorScope, rows: readonly Behav
     return ok([...rows]);
   });
 }
+
+export async function updateBehavior(scope: BehaviorScope, plan: (current: readonly BehaviorLine[]) => BehaviorLine[]): Promise<Result<BehaviorLine[]>> {
+  return withStorageLock(`${file(scope)}.lock`, async () => {
+    const current = await lines(scope);
+    if (!current.ok) return current;
+    const rows = plan(current.data);
+    if (new Set(rows.map(row => row.key)).size !== rows.length) return fail("behavior keys must be distinct");
+    await writeFileAtomic(file(scope), JSON.stringify(rows, null, 2));
+    return ok([...rows]);
+  });
+}

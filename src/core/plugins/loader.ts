@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { readdir, realpath, stat } from "node:fs/promises";
+import { createReadStream, existsSync } from "node:fs";
+import { lstat, readdir, readlink, realpath } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { asRecord, errorMessage, fail, loadConfig, ok, paths, type Result } from "../../config";
 import { RESERVED_DATA } from "../bubbles";
@@ -47,15 +47,24 @@ export function builtinPlugins(): BuiltinPlugin[] { return builtins; }
 
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 
+async function hashFile(hash: ReturnType<typeof createHash>, path: string): Promise<void> {
+  for await (const chunk of createReadStream(path)) hash.update(typeof chunk === "string" ? chunk : new Uint8Array(chunk));
+}
+
 export async function pluginHash(dir: string): Promise<string> {
   const hash = createHash("sha256");
   const walk = async (folder: string): Promise<void> => {
     for (const name of (await readdir(folder).catch((): string[] => [])).sort()) {
       if (name === "node_modules" || name.startsWith(".")) continue;
       const path = join(folder, name);
-      const info = await stat(path);
-      if (info.isDirectory()) await walk(path);
-      else if (info.isFile()) hash.update(relative(dir, path)).update("\0").update(new Uint8Array(await Bun.file(path).arrayBuffer())).update("\0");
+      const info = await lstat(path);
+      if (info.isSymbolicLink()) hash.update(relative(dir, path)).update("\0link:").update(await readlink(path)).update("\0");
+      else if (info.isDirectory()) await walk(path);
+      else if (info.isFile()) {
+        hash.update(relative(dir, path)).update("\0");
+        await hashFile(hash, path);
+        hash.update("\0");
+      }
     }
   };
   await walk(dir);

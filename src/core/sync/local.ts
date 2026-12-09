@@ -15,7 +15,9 @@ export type Applied = { warnings: string[] };
 
 const SYSTEM_PROMPT = "file:system-prompt.md";
 const systemPromptFile = (): string => paths.systemPrompt;
-const scopeOf = (scope: string): BehaviorScope => scope === USER_SCOPE ? { kind: "user" } : { kind: "bubble", bubble: scope };
+const scopeOf = (scope: string): BehaviorScope => ({ kind: "bubble", bubble: scope });
+
+export const syncsKey = (scope: string, key: string): boolean => scope === USER_SCOPE ? key === SYSTEM_PROMPT : !key.startsWith("file:");
 
 export const keepsWhenMissing = (key: string): boolean => key === "meta:remote" || key.startsWith("page:");
 
@@ -40,7 +42,7 @@ export async function gitRemote(directory: string): Promise<string | null> {
 export async function localItems(scope: string): Promise<LocalItem[]> {
   if (scope === USER_SCOPE) {
     const prompt = Bun.file(systemPromptFile());
-    return [...await behaviorItems(scope), ...(await prompt.exists() ? [textItem(SYSTEM_PROMPT, JSON.stringify(await prompt.text()))] : [])];
+    return await prompt.exists() ? [textItem(SYSTEM_PROMPT, JSON.stringify(await prompt.text()))] : [];
   }
   const bubble = await readBubble(scope);
   if (bubble === null) return [];
@@ -155,7 +157,7 @@ export async function applyItems(scope: string, items: Item[]): Promise<Applied>
   const warnings: string[] = [];
   if (items.length === 0) return { warnings };
   if (scope !== USER_SCOPE) await applyBubble(scope, items, warnings);
-  await applyBehavior(scope, items.filter(i => i.key.startsWith("beh:")), warnings);
+  if (scope !== USER_SCOPE) await applyBehavior(scope, items.filter(i => i.key.startsWith("beh:")), warnings);
   const prompt = items.find(item => item.key === SYSTEM_PROMPT);
   if (scope === USER_SCOPE && prompt !== undefined) {
     await withStorageLock(`${systemPromptFile()}.lock`, async () => {
@@ -170,7 +172,7 @@ export async function applyItems(scope: string, items: Item[]): Promise<Applied>
 export async function newestWrite(scope: string): Promise<number> {
   const root = scope === USER_SCOPE ? null : join(paths.bubbles, scope);
   if (root === null) {
-    const times = await Promise.all([join(paths.root, "behavior.json"), systemPromptFile()].map(file => stat(file).then(s => s.mtimeMs, () => 0)));
+    const times = await Promise.all([systemPromptFile()].map(file => stat(file).then(s => s.mtimeMs, () => 0)));
     return Math.max(0, ...times);
   }
   let newest = 0;

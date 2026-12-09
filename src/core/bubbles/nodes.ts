@@ -169,3 +169,22 @@ export async function removeNodes(bubble: string, ids: readonly string[]): Promi
     return ok(ids.length);
   });
 }
+export type NodePlan = { write: MemoryNode[]; remove: string[] };
+export async function updateNodes(bubble: string, plan: (current: readonly MemoryNode[]) => NodePlan): Promise<Result<number>> {
+  return withStorageLock(join(bubbleDir(bubble), ".memory-lock"), async (): Promise<Result<number>> => {
+    loaded.delete(bubble);
+    const { write, remove } = plan(await memoryNodes(bubble));
+    const bad = [...write.map(node => node.id), ...remove].find(id => nodeIdProblem(id) !== null);
+    if (bad !== undefined) return fail(nodeIdProblem(bad) ?? "invalid node");
+    for (const node of write) {
+      await mkdir(dirname(nodeFile(bubble, node.id)), { recursive: true });
+      await writeFileAtomic(nodeFile(bubble, node.id), serializeNode(node));
+    }
+    for (const id of remove) await rm(nodeFile(bubble, id), { force: true });
+    await mkdir(memoryDir(bubble), { recursive: true });
+    await writeFileAtomic(versionFile(bubble), crypto.randomUUID());
+    loaded.delete(bubble);
+    await writeIndex(bubble);
+    return ok(write.length + remove.length);
+  });
+}
