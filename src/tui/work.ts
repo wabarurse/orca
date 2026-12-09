@@ -19,7 +19,8 @@ const selectable = (rows: Row[]): number => rows.filter(row => !isGroup(row)).le
 
 const TABLE_TOP = 3;
 const EDGE = 2;
-const tableRoom = (rows: number): number => Math.max(3, Math.floor(rows / 2));
+const DETAIL_ROWS = 9;
+const tableRoom = (rows: number): number => Math.max(3, Math.floor(rows / 3), Math.min(Math.floor(rows / 2), rows - TABLE_TOP - 2 - DETAIL_ROWS));
 const tableLines = (view: Pick<WorkView, "rows" | "error">, rows: number): number => view.error !== null ? 1 : Math.max(1, Math.min(view.rows.length, tableRoom(rows)));
 const detailRoom = (view: Pick<WorkView, "rows" | "error">, rows: number): number => Math.max(0, rows - TABLE_TOP - tableLines(view, rows) - 2);
 
