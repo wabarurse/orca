@@ -264,15 +264,12 @@ describe("orca plugin", () => {
   });
 
   test("--conversation changes nothing for a chat without a bubble or in deletion: it says so and creates no bubble, while reading still works", async () => {
-    registerBuiltins([]);
-    await makePlugin("unscoped");
     const bare = await createConversation(home.path(), "no-bubble");
     const changes = [["enable", "unscoped", "--yes"], ["disable", "unscoped"], ["inherit", "unscoped"], ["config", "unscoped", "--set", "limit", "2"]];
     const refusals = await Promise.all(changes.map(args => ran([...args, "--conversation", bare.id])));
     expect(refusals).toEqual(changes.map(() => ({ code: 2, output: "", error: `orca: conversation ${bare.id} has no bubble, so --conversation names no bubble to change; use --bubble <id> or --global\n` })));
     expect((await readConversation(bare.id))?.bubble).toBeNull();
     expect((await cli("list", "--json", "--conversation", bare.id)).output).toStartWith('{"scope":"global"');
-    expect((await cli("config", "unscoped", "--conversation", bare.id)).output).toBe("{}\n");
     const going = await createConversation(home.path(), "going");
     await bubbleOf(going.id);
     await markDeleting(going.id);

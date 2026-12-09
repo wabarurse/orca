@@ -205,6 +205,11 @@ async function conversationScope(id: string, readOnly: boolean): Promise<Result<
   return ok({ bubble, directory: conversation.directory });
 }
 
+async function bubbleScope(id: string, cwd: string): Promise<Result<Scope>> {
+  const bubble = await readBubble(id);
+  return bubble === null ? fail(`unknown bubble ${id}`) : ok({ bubble, directory: bubble.directory ?? cwd });
+}
+
 async function pluginScope(args: string[], readOnly: boolean): Promise<Result<Scope>> {
   const cwd = process.cwd(),
     at = args.indexOf("--bubble"),
@@ -215,10 +220,7 @@ async function pluginScope(args: string[], readOnly: boolean): Promise<Result<Sc
   const current = process.env.ORCA_CONVERSATION;
   if (global || (at < 0 && current === undefined)) return ok({ bubble: null, directory: cwd });
   const given = at < 0 ? undefined : args[at + 1];
-  if (given !== undefined && !given.startsWith("--")) {
-    const bubble = await readBubble(given);
-    return bubble === null ? fail(`unknown bubble ${given}`) : ok({ bubble, directory: bubble.directory ?? cwd });
-  }
+  if (given !== undefined && !given.startsWith("--")) return bubbleScope(given, cwd);
   const matches = current === undefined ? (await listConversations()).filter((c) => c.directory === cwd) : [];
   if (current === undefined && new Set(matches.map((c) => c.bubble ?? c.id)).size > 1)
     return fail("multiple bubbles or chats use this directory; pass --bubble <id> from orca bubbles");
