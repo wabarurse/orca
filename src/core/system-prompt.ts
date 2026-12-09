@@ -33,35 +33,67 @@ export async function addUserPrompt(line: string): Promise<Result<string>> {
   return ok(path);
 }
 
-const OldUserBehavior = z.array(z.object({ text: z.string(), quote: z.string().optional(), source: z.string().optional(), at: z.string().optional() }));
+const OldUserBehavior = z.array(z.object({ text: z.string(), quote: z.string().default(""), source: z.string().default(""), at: z.string().default("") }));
+type OldRow = z.infer<typeof OldUserBehavior>[number];
 
-const migratedLine = (row: z.infer<typeof OldUserBehavior>[number]): string => {
-  const text = row.text.replace(/\s+/g, " ").trim();
-  const quote = (row.quote ?? "").replace(/\s+/g, " ").replace(/-->/g, "--").trim();
-  const source = quote.length > 0 ? `"${quote}"` : (row.source ?? "").replace(/-->/g, "--").trim();
-  const date = (row.at ?? "").slice(0, 10);
-  return `- ${text} <!-- source: ${source.length > 0 ? source : "unknown"}, ${date.length > 0 ? date : "undated"} -->`;
+const oldBehaviorFile = (): string => join(paths.root, "behavior.json");
+const collapse = (text: string): string => text.replace(/\s+/g, " ").trim();
+const ruleText = (text: string): string => collapse(text).replace(/<!-{2,}/g, "<!-").replace(/-{2,}>/g, "->");
+const commentText = (text: string): string => collapse(text).replace(/-{2,}/g, "-");
+const promptRules = (prompt: string): Set<string> => new Set(prompt.split("\n")
+  .map(line => collapse(line.replace(/<!--[\s\S]*?-->/g, "")))
+  .map(line => collapse(line.startsWith("- ") ? line.slice(2) : line)));
+
+const migratedLine = (row: OldRow): string => {
+  const source = row.quote.trim().length > 0 ? `"${commentText(row.quote)}"` : commentText(row.source);
+  const date = commentText(row.at.slice(0, 10));
+  return `- ${ruleText(row.text)} <!-- source: ${source.length > 0 ? source : "unknown"}, ${date.length > 0 ? date : "undated"} -->`;
 };
 
+function newLines(rows: readonly OldRow[], prompt: string): string[] {
+  const seen = promptRules(prompt), added: string[] = [];
+  for (const row of rows) {
+    const text = ruleText(row.text);
+    if (text.length === 0 || seen.has(text)) continue;
+    seen.add(text);
+    added.push(migratedLine(row));
+  }
+  return added;
+}
+
+async function moveAside(from: string): Promise<void> {
+  const backup = `${from}.migrated`;
+  await rename(from, await Bun.file(backup).exists() ? `${backup}-${Date.now()}` : backup);
+}
+
+async function migrateLocked(from: string): Promise<Result<number>> {
+  const file = Bun.file(from);
+  if (!await file.exists()) return ok(0);
+  const json = parseJson(await file.text());
+  const parsed = OldUserBehavior.safeParse(json.ok ? json.data : null);
+  if (!parsed.success) return fail(`${from} is not a list of behavior lines; left in place`);
+  const path = await ensureUserPrompt();
+  const current = await Bun.file(path).text();
+  const added = newLines(parsed.data, current);
+  if (added.length > 0) await appendFile(path, `${current.length > 0 && !current.endsWith("\n") ? "\n" : ""}${added.join("\n")}\n`);
+  await moveAside(from);
+  return ok(added.length);
+}
+
 export async function migrateUserBehavior(): Promise<Result<number>> {
-  const from = join(paths.root, "behavior.json"), backup = `${from}.migrated`;
+  const from = oldBehaviorFile();
+  if (!await Bun.file(from).exists()) return ok(0);
   try {
-    return await withStorageLock(`${paths.systemPrompt}.lock`, async () => {
-      const file = Bun.file(from);
-      if (!await file.exists()) return ok(0);
-      const json = parseJson(await file.text());
-      const parsed = OldUserBehavior.safeParse(json.ok ? json.data : null);
-      if (!parsed.success) return fail(`${from} is not a list of behavior lines; left in place`);
-      const path = await ensureUserPrompt();
-      const current = await Bun.file(path).text();
-      const added = parsed.data.filter(row => row.text.trim().length > 0 && !current.includes(row.text.replace(/\s+/g, " ").trim())).map(migratedLine);
-      if (added.length > 0) await appendFile(path, `${current.length > 0 && !current.endsWith("\n") ? "\n" : ""}${added.join("\n")}\n`);
-      if (!await Bun.file(backup).exists()) await rename(from, backup);
-      return ok(added.length);
-    });
+    return await withStorageLock(`${paths.systemPrompt}.lock`, () => migrateLocked(from));
   } catch (error) {
     return fail(`could not move ${from} into ${paths.systemPrompt}: ${errorMessage(error)}`);
   }
+}
+
+export async function prepareUserPrompt(): Promise<string[]> {
+  await ensureUserPrompt();
+  const migrated = await migrateUserBehavior();
+  return migrated.ok ? [] : [migrated.error];
 }
 
 async function behaviorLines(conversation: string): Promise<string> {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { item, pluginContext, present, recordingHost, toolContext } from "orca/plugin/testing";
@@ -15,7 +15,7 @@ import { EXAMPLE } from "../../test/plugins";
 import { drainEvents } from "../events";
 import { ensureBubble, setBehavior, setBubblePlugin } from "../bubbles";
 import { rolePrompt } from "../prompt";
-import { addUserPrompt, composeSystem, ensureUserPrompt, migrateUserBehavior, USER_PROMPT_HEADER } from "../system-prompt";
+import { addUserPrompt, composeSystem, ensureUserPrompt, migrateUserBehavior, readUserPrompt, USER_PROMPT_HEADER } from "../system-prompt";
 import { createConversation } from "../conversations";
 import { pending } from "../inbox";
 import { newRun, writeRun } from "../runner/runs";
@@ -97,21 +97,72 @@ describe("loading and enabling plugins", () => {
       expect(system).not.toContain("<!--");
     });
 
-    test("old user behavior lines move once into system-prompt.md with source and date, and the file is kept as a backup", async () => {
-      const old = join(paths.root, "behavior.json");
-      await addUserPrompt("already here");
-      writeFileSync(old, JSON.stringify([
-        { key: "a", text: "already here", confidence: "explicit", source: "m-1", quote: "", at: "2026-12-01T10:00:00Z" },
-        { key: "b", text: "new rule", confidence: "explicit", source: "m-2", quote: "say it", at: "2026-12-02T10:00:00Z" },
-      ]));
-      const moved = await migrateUserBehavior();
-      expect(moved).toEqual({ ok: true, data: 1 });
-      const text = await Bun.file(paths.systemPrompt).text();
-      expect(text).toContain("- new rule <!-- source: \"say it\", 2026-12-02 -->");
-      expect(text.split("already here").length).toBe(2);
-      expect(await Bun.file(old).exists()).toBe(false);
-      expect(await Bun.file(`${old}.migrated`).exists()).toBe(true);
-      expect(await migrateUserBehavior()).toEqual({ ok: true, data: 0 });
+    describe("moving old user behavior into system-prompt.md", () => {
+      const old = (): string => join(paths.root, "behavior.json");
+      const row = (text: string, extra: Record<string, string> = {}) => ({ key: text.slice(0, 8), text, confidence: "explicit", source: "m-1", quote: "", at: "2026-12-02T10:00:00Z", ...extra });
+      const fresh = async (rows: unknown): Promise<void> => {
+        rmSync(paths.systemPrompt, { force: true });
+        await ensureUserPrompt();
+        for (const name of readdirSync(paths.root).filter(n => n.startsWith("behavior.json"))) rmSync(join(paths.root, name), { force: true });
+        writeFileSync(old(), typeof rows === "string" ? rows : JSON.stringify(rows));
+      };
+
+      test("each line is appended once with source and date, and the file is kept as a backup", async () => {
+        await fresh([row("already here"), row("new rule", { source: "m-2", quote: "say it" }), row("new rule")]);
+        await addUserPrompt("already here");
+        expect(await migrateUserBehavior()).toEqual({ ok: true, data: 1 });
+        const text = await Bun.file(paths.systemPrompt).text();
+        expect(text).toContain("- new rule <!-- source: \"say it\", 2026-12-02 -->");
+        expect(text.split("already here").length).toBe(2);
+        expect(existsSync(old())).toBe(false);
+        expect(existsSync(`${old()}.migrated`)).toBe(true);
+        expect(await migrateUserBehavior()).toEqual({ ok: true, data: 0 });
+      });
+
+      test("a rule that is only part of an existing line, or of the header, is still added", async () => {
+        await fresh([row("Never relay pr-watch alerts"), row("orca")]);
+        await addUserPrompt("Never relay pr-watch alerts in chat; handle them silently");
+        expect(await migrateUserBehavior()).toEqual({ ok: true, data: 2 });
+        const rules = (await readUserPrompt()).split("\n").map(line => line.trim());
+        expect(rules).toContain("- Never relay pr-watch alerts");
+        expect(rules).toContain("- orca");
+      });
+
+      test("comment markers in the text and source cannot close the comment early", async () => {
+        await fresh([row("use --force <!-- not --> here", { quote: "a -->> b -- c" }), row("second", { source: "x--->y" })]);
+        expect(await migrateUserBehavior()).toEqual({ ok: true, data: 2 });
+        const file = await Bun.file(paths.systemPrompt).text();
+        const added = file.split("\n").filter(line => line.startsWith("- "));
+        for (const line of added) expect(line.match(/<!--/g)?.length ?? 0).toBe(1);
+        for (const line of added) expect(line.match(/-->/g)?.length ?? 0).toBe(1);
+        expect((await readUserPrompt()).split("\n").map(line => line.trim())).toEqual(["- use --force <!- not -> here", "- second"]);
+      });
+
+      test("a malformed file is left in place and reported", async () => {
+        await fresh("{ not json");
+        const moved = await migrateUserBehavior();
+        expect(moved.ok).toBe(false);
+        expect(existsSync(old())).toBe(true);
+        await fresh([{ text: 3 }]);
+        expect((await migrateUserBehavior()).ok).toBe(false);
+        expect(existsSync(old())).toBe(true);
+      });
+
+      test("an existing backup is kept and the new file is moved beside it", async () => {
+        await fresh([row("later rule")]);
+        writeFileSync(`${old()}.migrated`, "[]");
+        expect(await migrateUserBehavior()).toEqual({ ok: true, data: 1 });
+        expect(existsSync(old())).toBe(false);
+        expect(await Bun.file(`${old()}.migrated`).text()).toBe("[]");
+        expect(readdirSync(paths.root).filter(name => name.startsWith("behavior.json.migrated-")).length).toBe(1);
+      });
+
+      test("two concurrent migrations append each line once", async () => {
+        await fresh([row("one"), row("two")]);
+        const results = await Promise.all([migrateUserBehavior(), migrateUserBehavior()]);
+        expect(results.map(r => r.ok ? r.data : -1).sort()).toEqual([0, 2]);
+        expect((await readUserPrompt()).split("\n").map(line => line.trim())).toEqual(["- one", "- two"]);
+      });
     });
 
     test.each([
