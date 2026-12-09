@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
@@ -27,14 +27,14 @@ import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
 import { dim, editor, fit, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
-import { agentRows, localClock } from "./agents";
+import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
 import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
 import { loadUis, type BoundUi, type ToolViews } from "./plugins";
 import { blocks, composerRows, earlierItem, ItemCache, noBlockView, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
-import { renderWork, settleRow, stepRow, wheelWork, type WorkTab } from "./work";
+import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab } from "./work";
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { learnModel, type Choice } from "../core/settings";
 import { Alerts, gistOf, type Notice } from "./alerts";
@@ -44,7 +44,7 @@ type Modal =
   | { kind: "input"; prompt: string; input: TextInput; secret: boolean; resolve: (text: string | null) => void }
   | { kind: "pick"; state: PickState; search: TextInput | null; resolve: (index: number | null) => void };
 
-type Page = { tab: number; index: number; detailTop: number; rows: Row[]; details: Section[]; error: string | null; status: string; archiveOpen: boolean };
+type Page = { tab: number; index: number; top: number; detailTop: number; rows: Row[]; details: Section[]; error: string | null; status: string; archiveOpen: boolean };
 
 function selectRow(page: Page, index: number): void {
   if (index !== page.index) page.detailTop = 0;
@@ -54,8 +54,16 @@ function selectRow(page: Page, index: number): void {
 function turnPage(page: Page, tab: number): void {
   page.tab = tab;
   page.index = 0;
+  page.top = 0;
   page.detailTop = 0;
   page.rows = [];
+}
+
+async function agentRuns(conversation: string): Promise<AgentRun[]> {
+  return Promise.all((await listRuns(conversation)).map(async run => {
+    const running = live(run);
+    return { run, running, logAt: run.endedAt === null && !running ? await stat(run.log).then(found => found.mtimeMs, () => null) : null };
+  }));
 }
 
 type Loaded = Awaited<ReturnType<typeof loadUis>>;
@@ -1057,7 +1065,7 @@ export class App {
   }
 
   private async openPage(tab: number): Promise<void> {
-    this.page = { tab, index: 0, detailTop: 0, rows: [], details: [], error: null, status: "", archiveOpen: false };
+    this.page = { tab, index: 0, top: 0, detailTop: 0, rows: [], details: [], error: null, status: "", archiveOpen: false };
     await this.loadPage();
     this.draw();
   }
@@ -1077,9 +1085,9 @@ export class App {
         this.bubbles = await bubbleEntries(this.conversation.directory);
         page.rows = bubbleRows(this.bubbles, this.conversation.id);
       } else if (tab.plugin === null) {
-        const runs = await listRuns(this.conversation.id);
+        const runs = await agentRuns(this.conversation.id);
         const selected = page.rows[page.index]?.id;
-        page.rows = agentRows(runs, live, localClock(this.deps.now()));
+        page.rows = agentRows(runs, localClock(this.deps.now()));
         const kept = page.rows.findIndex(row => row.id === selected);
         if (kept !== -1) page.index = kept;
       } else {
@@ -1224,7 +1232,8 @@ export class App {
       const actions = tab?.id === "agents" ? "enter attach · s stop" : tab?.id === "bubbles" ? "enter open a chat, or start one in the bubble · e rename a bubble · d delete a chat" : tab?.id === "plugins" ? "enter open its page · t on/off for this bubble" : [...(tab?.plugin?.ui.tabs.find(x => x.id === tab.id)?.actions.map(a => `${a.key} ${a.label}`) ?? []), ...(tab !== undefined && tab.plugin !== null ? ["a archive", "A all", "u restore"] : [])].join(" · ");
       const status = this.modal !== null ? this.modalLine(this.modal) : this.note.length > 0 ? this.note : this.page.status.length > 0 ? this.page.status
         : dim(`j/k move · tab/h/l switch · ${actions}${actions.length > 0 ? " · " : ""}r reload · esc close`);
-      t.show({ kind: "page", rows: renderWork({ tabs: tabs.map(x => ({ id: x.id, title: x.title, count: x.count })), active: this.page.tab, rows: this.page.rows, index: this.page.index,
+      this.page.top = workTop(this.page, t.rows);
+      t.show({ kind: "page", rows: renderWork({ tabs: tabs.map(x => ({ id: x.id, title: x.title, count: x.count })), active: this.page.tab, rows: this.page.rows, index: this.page.index, top: this.page.top,
         pick: this.modal?.kind === "pick" ? this.modal.state : null, details: this.page.details, detailTop: this.page.detailTop, status, error: this.page.error }, t.cols, t.rows), cursor: 0, col: 0 });
       return;
     }

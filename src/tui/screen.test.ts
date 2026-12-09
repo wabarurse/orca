@@ -264,13 +264,16 @@ describe("drawing the chat", () => {
     await loading.setup.dispose();
     await fixed.setup.dispose();
   });
+});
 
+describe("a page", () => {
   test("the wheel over a page reaches the app as a key that says where it turned, and the chat behind the page stays where it was", async () => {
     const setup = await createTestRenderer({ width: 40, height: 12 });
     const keys: Key[] = [];
     const display = new Display(setup.renderer, () => {}, key => { keys.push(key); }, () => 0);
-    const lines = Array.from({ length: 40 }, (_, i): screens.ScreenItem => ({ kind: "rows", key: `p-${i}`, gap: false, rows: [`line ${i}`] }));
-    display.show({ ...chat([]), items: lines });
+    const chat: screens.ChatScreen = { kind: "chat", header: null, items: Array.from({ length: 40 }, (_, i): screens.ScreenItem => ({ kind: "rows", key: `p-${i}`, gap: false, rows: [`line ${i}`] })),
+      tail: [], welcome: [], footer: ["› "], cursor: null };
+    display.show(chat);
     await setup.renderOnce();
     expect(setup.captureCharFrame()).toContain("line 39");
     display.show({ kind: "page", rows: ["[Agents]", "", "NAME", "Active", "› worker-a"], cursor: 0, col: 0 });
@@ -278,7 +281,7 @@ describe("drawing the chat", () => {
     await setup.mockMouse.scroll(5, 3, "down");
     for (let i = 0; i < 6; i++) await setup.mockMouse.scroll(5, 9, "up");
     expect(keys).toEqual([{ name: "wheeldown", x: 6, y: 4 }, ...Array.from({ length: 6 }, () => ({ name: "wheelup", x: 6, y: 10 }))]);
-    display.show({ ...chat([]), items: lines });
+    display.show(chat);
     await setup.renderOnce();
     await setup.renderOnce();
     expect(setup.captureCharFrame()).toContain("line 39");
