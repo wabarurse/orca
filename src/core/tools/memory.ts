@@ -26,7 +26,7 @@ const ARCHIVED = /^[0-9a-f-]{36}$/;
 
 export const memory: Tool = {
   parallel: input => input.action !== "write",
-  spec: { name: "memory", description: `The bubble's shared knowledge, read and written by every orchestrator attached to it: ${Object.keys(BRANCHES).join(", ")}, plus an overview. search: several phrasings at once; returns matching nodes (summary and best lines) and, labelled "archived", matching older messages of this bubble's conversations that compaction replaced. read: up to 6 node ids or archived message ids. list: every node of one branch. write (orchestrator only): add dated entries to a node or create one (title and summary); when a new fact replaces an old one, retire the old entry in the same call, passing the revision.`,
+  spec: { name: "memory", description: `The bubble's shared knowledge, read and written by every agent attached to it: ${Object.keys(BRANCHES).join(", ")}, plus an overview. search: several phrasings at once; returns matching nodes (summary and best lines) and, labelled "archived", matching older messages of this bubble's conversations that compaction replaced. read: up to 6 node ids or archived message ids. list: every node of one branch. write: add dated entries to a node or create one (title and summary); when a new fact replaces an old one, retire the old entry in the same call, passing the revision.`,
     input_schema: { type: "object", properties: {
       action: { type: "string", enum: ["search", "read", "list", "write"] },
       queries: { type: "array", minItems: 1, maxItems: 5, items: { type: "string" } },
@@ -43,7 +43,6 @@ export const memory: Tool = {
   async run(input, ctx) {
     const bubble = await peekBubble(ctx.conversation);
     if (input.action === "write") {
-      if (ctx.role !== "orchestrator") throw new Error("workers report findings to the orchestrator, which writes memory; put bulky material in the notebook");
       if (typeof input.node !== "string") throw new Error("write needs a node id");
       const add = Array.isArray(input.add) ? input.add.map((entry: unknown) => {
         const e = AddedEntry.safeParse(entry);

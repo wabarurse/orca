@@ -20,6 +20,7 @@ import { pending } from "../inbox";
 import { newRun, writeRun, type RunRecord } from "../runner/runs";
 import { write } from "./write";
 import { behaviorTool } from "./behavior";
+import { memory } from "./memory";
 import { createConversation } from "../conversations";
 import { leaveBubbles } from "../bubbles";
 import { ensureBuiltinSkills } from "../builtin-skills";
@@ -362,6 +363,37 @@ describe("the behavior tool", () => {
       runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
     await expect(behaviorTool.run({ action: "list" }, ctx)).rejects.toThrow("orca prompt add");
     await expect(behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).rejects.toThrow("orca prompt add");
+  });
+});
+
+describe("the memory tool", () => {
+  const home = tempHome("memory-tool");
+
+  const as = (conversation: string, agent: string, role: "orchestrator" | "worker"): ToolContext => ({ conversation, agent, role, branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
+    callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+    runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks });
+
+  test("a worker writes memory like the orchestrator: its entry carries its agent id, a rewrite needs the current revision, and both see each other's entries", async () => {
+    const chat = await createConversation(home.path(), "shared");
+    const orchestrator = as(chat.id, "orchestrator", "orchestrator"), worker = as(chat.id, "worker-fix", "worker");
+    expect(await memory.run({ action: "write", node: "work-log/pr-1", title: "PR 1", summary: "what it does", add: [{ text: "opened", sources: ["pr 1"] }] }, orchestrator)).toContain("wrote work-log/pr-1 (rev 1, 1 current entries)");
+    expect(await memory.run({ action: "write", node: "work-log/pr-1", add: [{ text: "checks pass" }] }, worker)).toContain("(rev 2, 2 current entries)");
+    await expect(memory.run({ action: "write", node: "work-log/pr-1", retire: [0] }, worker)).rejects.toThrow("is at revision 2, not none");
+    expect(await memory.run({ action: "write", node: "work-log/pr-1", retire: [0], revision: 2, add: [{ text: "merged" }] }, worker)).toContain("(rev 3, 2 current entries)");
+    const read = String(await memory.run({ action: "read", ids: ["work-log/pr-1"] }, orchestrator));
+    expect(read).toContain("checks pass (");
+    expect(read).toContain(", worker-fix)");
+    expect(read).not.toContain("[0] opened");
+    expect(read).toContain("(1 retired entry kept as history)");
+  });
+
+  test("two writers adding to one node at once both land", async () => {
+    const chat = await createConversation(home.path(), "race");
+    await memory.run({ action: "write", node: "decisions/race", title: "Race", summary: "two writers" }, as(chat.id, "orchestrator", "orchestrator"));
+    await Promise.all(["worker-a", "worker-b", "orchestrator"].map((agent, n) => memory.run({ action: "write", node: "decisions/race", add: [{ text: `entry ${n}` }] }, as(chat.id, agent, agent === "orchestrator" ? "orchestrator" : "worker"))));
+    const read = String(await memory.run({ action: "read", ids: ["decisions/race"] }, as(chat.id, "worker-a", "worker")));
+    expect(["entry 0", "entry 1", "entry 2"].every(text => read.includes(text))).toBe(true);
+    expect(read).toContain("(rev 4)");
   });
 });
 
