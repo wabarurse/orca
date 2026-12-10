@@ -14,7 +14,9 @@ import { HINT_LIMIT, hintFor, limitedHints } from "./bash/hints";
 import { readOnly } from "./bash/readonly";
 import { read } from "./read";
 import { SKILL_BYTES, skill } from "./skill";
-import type { ToolContext } from "./registry";
+import type { AgentInfo, ToolContext } from "./registry";
+import { inbox } from "./inbox";
+import { pending } from "../inbox";
 import { write } from "./write";
 import { behaviorTool } from "./behavior";
 import { createConversation } from "../conversations";
@@ -359,5 +361,36 @@ describe("the behavior tool", () => {
       runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
     await expect(behaviorTool.run({ action: "list" }, ctx)).rejects.toThrow("orca prompt add");
     await expect(behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).rejects.toThrow("orca prompt add");
+  });
+});
+
+describe("the inbox tool", () => {
+  const home = tempHome("inbox-tool");
+  const ENDED = "2026-12-10T16:55:23.000Z";
+  const info = (branch: string, state: AgentInfo["state"], endedAt: string | null): AgentInfo =>
+    ({ agent: `worker-${branch}`, role: "worker", bundle: "worker", branch, state, pid: null, runner: "plain", startedAt: "2026-12-10T16:00:00.000Z", endedAt, log: "", lastTool: null, model: null, effort: null });
+  const agents = [info("starting", "starting", null), info("live", "running", null), info("answered", "reported", null),
+    info("stopped", "stopped", ENDED), info("done", "exited", ENDED), info("reported", "reported", ENDED), info("broke", "failed", ENDED), info("gone", "exited", null)];
+
+  async function send(to: string): Promise<{ result: unknown; queued: string[] }> {
+    const chat = await createConversation(home.path(), `to-${to}`);
+    const ctx: ToolContext = { conversation: chat.id, agent: "worker-sender", role: "worker", branch: "sender", cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
+      callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+      runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => agents, stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
+    const result = await inbox.run({ to, text: "are you there" }, ctx);
+    return { result, queued: (await pending(chat.id, to)).map(row => `${row.message.from}: ${row.message.text}`) };
+  }
+
+  test("a message to an agent that is starting, running or still running after its report, to the orchestrator or to an unknown agent is answered with sent to", async () => {
+    for (const to of ["worker-starting", "worker-live", "worker-answered", "orchestrator", "worker-unknown"])
+      expect([to, await send(to)]).toEqual([to, { result: `sent to ${to}`, queued: ["worker-sender: are you there"] }]);
+  });
+
+  test("a message to an agent that was stopped, exited, ended after its report or failed is queued, and the result says its state, when it ended and that spawning its branch continues it", async () => {
+    const ended: [string, string][] = [["stopped", "stopped"], ["done", "exited"], ["reported", "reported"], ["broke", "failed"]];
+    for (const [branch, state] of ended)
+      expect(await send(`worker-${branch}`)).toEqual({ queued: ["worker-sender: are you there"],
+        result: `queued for worker-${branch}, which is not running (${state} at ${ENDED}): it reads the message only when subagent spawn on its branch ${branch} continues it` });
+    expect((await send("worker-gone")).result).toBe("queued for worker-gone, which is not running (exited): it reads the message only when subagent spawn on its branch gone continues it");
   });
 });

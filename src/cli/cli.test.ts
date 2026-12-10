@@ -9,7 +9,10 @@ import { ensureBubble, type Bubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
 import { command, COMMANDS, commandUsage, type Choices, type CommandContext } from "../core/commands";
 import { createConversation, markDeleting, readConversation, saveConversation } from "../core/conversations";
+import { ANTIGRAVITY_REVISION, takeCommands, writeStatus } from "../core/daemon/channel";
 import { pending } from "../core/inbox";
+import { pidAlive } from "../core/lock";
+import { newRun, readRun, writeRun } from "../core/runner/runs";
 import { HARNESS_ORIGIN, installedApp, pullHarness, updateCommand, withInstallation, type UpdateCommand } from "../core/install";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
@@ -531,6 +534,40 @@ describe("orca delete", () => {
     expect(await run(["delete", "--conversation", interrupted.id])).toEqual({ code: 0, out: `deleted ${interrupted.id}\n`, err: "" });
     expect([paths.conversation(interrupted.id), paths.worktrees(interrupted.id)].filter(path => existsSync(path))).toEqual([]);
     expect(await run(["delete", "--conversation", interrupted.id])).toEqual({ code: 1, out: "", err: `orca: no conversation ${interrupted.id}\n` });
+  });
+});
+
+describe("orca stop and orca kill", () => {
+  const home = tempHome("cli-stop");
+
+  async function orca(name: string, chat: string): Promise<{ code: number; text: string }> {
+    const found = command(name);
+    if (found === null) throw new Error(`missing ${name} command`);
+    const said: string[] = [];
+    const write = (text: string): void => { said.push(text); };
+    return { code: await runCommand(found, ["--conversation", chat], write, write), text: said.join("") };
+  }
+
+  test("orca stop asks the daemon to cancel the turn and stops no agent; orca kill cancels the turn and stops every live agent", async () => {
+    const chat = await createConversation(home.path(), "stop");
+    const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+    try {
+      await writeRun({ ...newRun({ conversation: chat.id, agent: "worker-live", role: "worker", bundle: "worker", branch: "live", runner: "plain" }), state: "running", pid: child.pid, handle: String(child.pid) });
+      expect(await orca("stop", chat.id)).toEqual({ code: 0, text: "nothing is running\n" });
+      await writeStatus(chat.id, { pid: process.pid, run: "r", build: "test", antigravity: true, antigravityRevision: ANTIGRAVITY_REVISION, state: "turn", since: new Date().toISOString(), turns: 1, error: null, contextTokens: null, phase: null, plugins: {} });
+      expect(await orca("stop", chat.id)).toEqual({ code: 0, text: "cancelling…\n" });
+      expect((await takeCommands(chat.id, "r")).map(c => c.kind)).toEqual(["cancel"]);
+      expect(await readRun(chat.id, "worker-live")).toMatchObject({ state: "running", endedAt: null });
+      expect(pidAlive(child.pid)).toBe(true);
+      expect(await orca("kill", chat.id)).toEqual({ code: 0, text: "stopped worker-live\n" });
+      expect((await takeCommands(chat.id, "r")).map(c => c.kind)).toEqual(["cancel"]);
+      expect((await readRun(chat.id, "worker-live"))?.state).toBe("stopped");
+      await child.exited;
+      expect(await orca("kill", chat.id)).toEqual({ code: 0, text: "turn stopped; no agents were running\n" });
+    } finally {
+      child.kill();
+      await child.exited;
+    }
   });
 });
 

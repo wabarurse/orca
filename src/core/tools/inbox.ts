@@ -1,8 +1,11 @@
 import { put } from "../inbox";
 import { imageFile } from "../images";
-import type { Tool } from "./registry";
+import type { AgentInfo, Tool } from "./registry";
 
 const ADDRESS = /^(orchestrator|user|[a-z][a-z0-9]*-[\w.-]+)$/;
+
+const running = (agent: AgentInfo): boolean =>
+  agent.endedAt === null && (agent.state === "starting" || agent.state === "running" || agent.state === "reported");
 
 export const inbox: Tool = {
   parallel: () => false,
@@ -21,6 +24,9 @@ export const inbox: Tool = {
     const images = Array.isArray(input.images) ? input.images.filter((id): id is string => typeof id === "string") : [];
     for (const id of images) if (imageFile(ctx.conversation, id) === null) throw new Error(`no image ${id} in this conversation`);
     await put(ctx.conversation, to, ctx.agent, text, { images, delivery: "steer" });
-    return `sent to ${to}`;
+    const addressed = to === "orchestrator" || to === "user" ? null : (await ctx.runtime.agents()).find(agent => agent.agent === to) ?? null;
+    if (addressed === null || running(addressed)) return `sent to ${to}`;
+    const ended = addressed.endedAt === null ? addressed.state : `${addressed.state} at ${addressed.endedAt}`;
+    return `queued for ${to}, which is not running (${ended}): it reads the message only when subagent spawn on its branch ${addressed.branch} continues it`;
   },
 };

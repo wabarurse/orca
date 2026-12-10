@@ -605,6 +605,18 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(t.exits).toEqual([0]);
     });
 
+    test("with the real commands the first Ctrl+C stops no agent, and the second stops every agent of the chat and quits", async () => {
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-ctrl-c-")));
+      await t.press({ name: "c", ctrl: true });
+      expect(await t.shows("Ctrl+C again")).toContain("nothing is running · Ctrl+C");
+      expect(t.stopped).toEqual([]);
+      expect(t.app["quitting"]).toBe(false);
+      await t.press({ name: "c", ctrl: true });
+      await Bun.sleep(100);
+      expect(t.stopped).toEqual([t.app.conversationId()]);
+      expect(t.exits).toEqual([0]);
+    });
+
     test("a command that takes no arguments runs only alone in the composer; with more it keeps the draft and says so, in the TUI and the CLI", async () => {
       const t = await app(home.path());
       const id = t.app.conversationId();
