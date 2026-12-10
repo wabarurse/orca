@@ -13,7 +13,7 @@ import { agentEnv } from "../tools/bash";
 import { ensureDataDirs } from "../bubbles";
 import { trustState } from "../trust";
 import { plainRunner } from "./plain";
-import { beginRun, held, listRuns, live, liveNow, newRun, pidPatch, readRun, updateOwnRun, type RunRecord } from "./runs";
+import { beginRun, held, listRuns, live, liveNow, newRun, pidPatch, readRun, running, updateOwnRun, type RunRecord } from "./runs";
 import { slug, workspaceFor } from "./worktree";
 import { z } from "zod";
 
@@ -60,9 +60,10 @@ export const toInfo = (run: RunRecord): AgentInfo => ({ agent: run.agent, role: 
   runner: run.runner, startedAt: run.startedAt, endedAt: run.endedAt, log: run.log, lastTool: run.lastTool, model: run.model, effort: run.effort });
 
 async function listing(run: RunRecord): Promise<AgentListing> {
-  const state: AgentInfo["state"] = run.state === "running" && !live(run) ? "exited" : run.state;
+  const active = await running(run);
+  const state: AgentInfo["state"] = run.state === "running" && !active ? "exited" : run.state;
   const logAt = await stat(run.log).then(info => info.mtime.toISOString(), () => null);
-  return { ...toInfo(run), state, active: state === "starting" || state === "running" || (state === "reported" && live(run)), logAt };
+  return { ...toInfo(run), state, active, logAt };
 }
 
 export async function launch(record: RunRecord, cwd: string, extra: string[], command: "agent" | "daemon" = "agent"): Promise<Result<RunRecord>> {

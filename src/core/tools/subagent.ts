@@ -17,6 +17,8 @@ function ago(at: string | null, now: number): string | null {
   return `${Math.floor(seconds / 86_400)} d ago`;
 }
 
+const count = (n: number): string => `ended subagent${n === 1 ? "" : "s"}`;
+
 function listAgents(all: AgentListing[], withEnded: boolean, now: number): string {
   if (all.length === 0) return "no subagents";
   const active = all.filter(a => a.active);
@@ -25,7 +27,7 @@ function listAgents(all: AgentListing[], withEnded: boolean, now: number): strin
   const row = (a: AgentListing) => ({ agent: a.agent, bundle: a.bundle, branch: a.branch, state: a.state, model: a.model ?? "default", ...(a.effort !== null ? { effort: a.effort } : {}), lastTool: a.lastTool,
     startedAt: a.startedAt, endedAt: a.endedAt, ...(a.active ? { logChanged: ago(a.logAt, now) } : {}), log: a.log });
   const left = ended.length - shown.length;
-  const note = withEnded ? (left > 0 ? `${left} more ended subagents not shown` : null) : (ended.length > 0 ? `${ended.length} ended subagents left out; list with ended=true shows the newest ${ENDED_SHOWN}` : null);
+  const note = withEnded ? (left > 0 ? `${left} more ${count(left)} not shown` : null) : (ended.length > 0 ? `${ended.length} ${count(ended.length)} left out; list with ended=true shows the newest ${ENDED_SHOWN}` : null);
   return [active.length + shown.length > 0 ? JSON.stringify([...active, ...shown].map(row)) : "no active subagents", ...(note !== null ? [note] : [])].join("\n");
 }
 

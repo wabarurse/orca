@@ -5,7 +5,7 @@ export type {
   StorageScope, Tab, TabAction, Tone, ToolCallInfo, ToolLine, UiHost, Watcher,
 } from "./types";
 export type { EventMap } from "orca/events";
-export type { AgentInfo, Runtime, Tool, ToolContext, ToolResult } from "../tools/registry";
+export type { AgentInfo, AgentListing, Runtime, Tool, ToolContext, ToolResult } from "../tools/registry";
 export type { Message, Role } from "../types";
 export type { Result } from "../../config";
 export type { Answer } from "../runner/launch";

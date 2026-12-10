@@ -399,7 +399,7 @@ describe("the subagent list", () => {
     const rows = z.array(z.object({ agent: z.string() }).loose()).parse(JSON.parse(out[0] ?? ""));
     expect(rows.map(r => r.agent)).toEqual(all.slice(0, 20).map(a => a.agent));
     expect(out[1]).toBe("3 more ended subagents not shown");
-    expect(await list([ended(1)], {})).toBe("no active subagents\n1 ended subagents left out; list with ended=true shows the newest 20");
+    expect(await list([ended(1)], {})).toBe("no active subagents\n1 ended subagent left out; list with ended=true shows the newest 20");
     expect(await list([], { ended: true })).toBe("no subagents");
   });
 

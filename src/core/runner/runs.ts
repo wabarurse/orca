@@ -113,6 +113,14 @@ export async function held(record: RunRecord): Promise<boolean> {
   return live(record) || (active(record) && await holder(record.conversation, record.agent) !== null);
 }
 
+export const STARTING_GRACE_MS = 30_000;
+
+export const booting = (record: RunRecord): boolean => record.state === "starting" && record.endedAt === null && Date.now() - Date.parse(record.startedAt) < STARTING_GRACE_MS;
+
+export async function running(record: RunRecord): Promise<boolean> {
+  return await held(record) || booting(record);
+}
+
 export function newRun(input: { conversation: string; agent: string; role: Role; bundle: string; branch: string; runner: string }): RunRecord {
   return { ...input, run: crypto.randomUUID(), state: "starting", pid: null, handle: "", startedAt: new Date().toISOString(), endedAt: null,
     log: join(paths.logs(input.conversation), `${input.agent}.log`), lastTool: null, reported: false, error: null, pidSince: null, model: null, effort: null };

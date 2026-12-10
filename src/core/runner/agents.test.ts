@@ -134,7 +134,7 @@ describe("runners and agent launch", () => {
     await child.exited;
   });
 
-  test("agents lists every subagent with whether it is active and when its log last changed: starting, running and reported with a live process are active", async () => {
+  test("agents lists every subagent with whether it is active and when its log last changed: a live process or a start under 30 s old is active, an old start with no process is not", async () => {
     const c = await createConversation(home.path(), "listing");
     const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
     const gone = Bun.spawn(["true"], { stdout: "ignore", stderr: "ignore" });
@@ -148,6 +148,7 @@ describe("runners and agent launch", () => {
     try {
       await run("worker-moving", "running", child.pid, true);
       await run("worker-booting", "starting", null, false);
+      await writeRun({ ...newRun({ conversation: c.id, agent: "worker-stale", role: "worker", bundle: "worker", branch: "stale", runner: "plain" }), startedAt: new Date(Date.now() - 120_000).toISOString() });
       await run("worker-answered", "reported", child.pid, true);
       await run("worker-answered-gone", "reported", gone.pid, true);
       await run("worker-crashed", "running", gone.pid, true);
@@ -156,7 +157,7 @@ describe("runners and agent launch", () => {
       const listed = await runtimeFor(c.id, "orchestrator", async () => false).agents();
       expect(listed.map(a => [a.agent, a.state, a.active, a.logAt !== null]).sort()).toEqual([
         ["worker-answered", "reported", true, true], ["worker-answered-gone", "reported", false, true], ["worker-booting", "starting", true, false],
-        ["worker-crashed", "exited", false, true], ["worker-done", "exited", false, false], ["worker-moving", "running", true, true]]);
+        ["worker-crashed", "exited", false, true], ["worker-done", "exited", false, false], ["worker-moving", "running", true, true], ["worker-stale", "starting", false, false]]);
       expect(Date.now() - Date.parse(listed.find(a => a.agent === "worker-moving")?.logAt ?? "")).toBeLessThan(60_000);
     } finally {
       child.kill();
