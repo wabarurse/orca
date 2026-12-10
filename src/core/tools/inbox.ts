@@ -1,8 +1,18 @@
 import { put } from "../inbox";
 import { imageFile } from "../images";
+import { held, readRun } from "../runner/runs";
 import type { Tool } from "./registry";
 
 const ADDRESS = /^(orchestrator|user|[a-z][a-z0-9]*-[\w.-]+)$/;
+
+const STARTING_MS = 30_000;
+
+async function notRunning(conversation: string, agent: string): Promise<{ state: string; branch: string } | null> {
+  const run = await readRun(conversation, agent);
+  if (run === null || await held(run)) return null;
+  if (run.state === "starting" && run.endedAt === null && Date.now() - Date.parse(run.startedAt) < STARTING_MS) return null;
+  return { state: run.endedAt === null ? `no live process, last state ${run.state}` : `${run.state} at ${run.endedAt}`, branch: run.branch };
+}
 
 export const inbox: Tool = {
   parallel: () => false,
@@ -21,6 +31,8 @@ export const inbox: Tool = {
     const images = Array.isArray(input.images) ? input.images.filter((id): id is string => typeof id === "string") : [];
     for (const id of images) if (imageFile(ctx.conversation, id) === null) throw new Error(`no image ${id} in this conversation`);
     await put(ctx.conversation, to, ctx.agent, text, { images, delivery: "steer" });
-    return `sent to ${to}`;
+    const ended = to === "orchestrator" || to === "user" ? null : await notRunning(ctx.conversation, to);
+    if (ended === null) return `sent to ${to}`;
+    return `queued for ${to}, which is not running (${ended.state}): it reads the message only when subagent spawn on its branch ${ended.branch} continues it`;
   },
 };

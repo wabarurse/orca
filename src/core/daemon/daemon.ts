@@ -11,7 +11,7 @@ import { tryStorageLock } from "../lock";
 import type { RollingCompactor } from "../loop/rolling";
 import { enabledNames } from "../plugins/enable";
 import { hostCall } from "../host/client";
-import { fileConfirm, runtimeFor, stopAgent } from "../runner/runtime";
+import { fileConfirm, runtimeFor } from "../runner/runtime";
 import { listRuns, live, updateRun } from "../runner/runs";
 import { openSession } from "../session";
 import { openTranscript, type Transcript } from "../transcript";
@@ -106,10 +106,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
         if (reloaded !== null) await transcript.append({ type: "replies", messages: [{ from: "orca", text: reloadSummary(reloaded, now.hashes) }] });
       }
       if (command.kind === "compact") compactRequested = true;
-      if (command.kind === "cancel") {
-        turnAbort?.abort(new Error("cancelled by user"));
-        for (const run of await listRuns(conversation)) if (run.agent !== "orchestrator" && live(run)) await stopAgent(conversation, run.agent);
-      }
+      if (command.kind === "cancel") turnAbort?.abort(new Error("cancelled by user"));
     }
   };
   let lastWatch = 0, lastArchive = 0, archiving = false, restartNoted = 0;

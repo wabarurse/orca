@@ -18,7 +18,7 @@ import { stopHost } from "../host/client";
 import { runDaemon } from "../daemon/daemon";
 import { runHeadless } from "../headless";
 import { pending, put } from "../inbox";
-import { tryStorageLock } from "../lock";
+import { pidAlive, tryStorageLock } from "../lock";
 import { pluginHash, registerBuiltins } from "../plugins/loader";
 import { defineBackground, definePlugin, noHooks, type PluginHooks, type Runner } from "../plugins/types";
 import { spanReport } from "../span-report";
@@ -132,6 +132,23 @@ describe("runners and agent launch", () => {
     expect((await readRun(c.id, "worker-done"))?.state).toBe("exited");
     expect((await readRun(c.id, "orchestrator"))?.state).toBe("running");
     await child.exited;
+  });
+
+  test("a cancel command stops only the orchestrator's turn: the daemon leaves a live agent running and its run record running", async () => {
+    const c = await createConversation(home.path(), "cancel");
+    const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+    try {
+      await writeRun({ ...newRun({ conversation: c.id, agent: "worker-live", role: "worker", bundle: "worker", branch: "live", runner: "plain" }), state: "running", pid: child.pid, handle: String(child.pid) });
+      await request(c.id, "cancel");
+      await request(c.id, "stop");
+      expect(await runDaemon({ conversation: c.id, run: "test", exitWhenIdle: true, model: null, log: () => {} })).toBe(0);
+      expect(await takeCommands(c.id, "test")).toEqual([]);
+      expect(await readRun(c.id, "worker-live")).toMatchObject({ state: "running", endedAt: null });
+      expect(pidAlive(child.pid)).toBe(true);
+    } finally {
+      child.kill();
+      await child.exited;
+    }
   });
 });
 

@@ -15,6 +15,9 @@ import { readOnly } from "./bash/readonly";
 import { read } from "./read";
 import { SKILL_BYTES, skill } from "./skill";
 import type { ToolContext } from "./registry";
+import { inbox } from "./inbox";
+import { pending } from "../inbox";
+import { newRun, writeRun, type RunRecord } from "../runner/runs";
 import { write } from "./write";
 import { behaviorTool } from "./behavior";
 import { createConversation } from "../conversations";
@@ -359,5 +362,59 @@ describe("the behavior tool", () => {
       runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
     await expect(behaviorTool.run({ action: "list" }, ctx)).rejects.toThrow("orca prompt add");
     await expect(behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).rejects.toThrow("orca prompt add");
+  });
+});
+
+describe("the inbox tool", () => {
+  const home = tempHome("inbox-tool");
+  const ENDED = "2026-12-10T16:55:23.000Z";
+  const queuedFor = (branch: string, state: string): string =>
+    `queued for worker-${branch}, which is not running (${state}): it reads the message only when subagent spawn on its branch ${branch} continues it`;
+
+  const record = (conversation: string, branch: string, patch: Partial<RunRecord>): Promise<void> =>
+    writeRun({ ...newRun({ conversation, agent: `worker-${branch}`, role: "worker", bundle: "worker", branch, runner: "plain" }), ...patch });
+
+  async function send(conversation: string, to: string): Promise<{ result: unknown; queued: string[] }> {
+    const ctx: ToolContext = { conversation, agent: "worker-sender", role: "worker", branch: "sender", cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
+      callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+      runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
+    const result = await inbox.run({ to, text: "are you there" }, ctx);
+    return { result, queued: (await pending(conversation, to)).map(row => `${row.message.from}: ${row.message.text}`) };
+  }
+
+  test("a message to an agent whose process is alive, to one that started a moment ago, to the orchestrator or to an unknown agent is answered with sent to", async () => {
+    const chat = await createConversation(home.path(), "running");
+    const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+    try {
+      await record(chat.id, "live", { state: "running", pid: child.pid });
+      await record(chat.id, "answered", { state: "reported", reported: true, pid: child.pid });
+      await record(chat.id, "starting", {});
+      for (const to of ["worker-live", "worker-answered", "worker-starting", "orchestrator", "worker-unknown"])
+        expect([to, await send(chat.id, to)]).toEqual([to, { result: `sent to ${to}`, queued: ["worker-sender: are you there"] }]);
+    } finally {
+      child.kill();
+      await child.exited;
+    }
+  });
+
+  test("a message to an agent that was stopped, exited, ended after its report or failed is queued, and the result says its state, when it ended and that spawning its branch continues it", async () => {
+    const chat = await createConversation(home.path(), "ended");
+    const ended: [string, RunRecord["state"]][] = [["stopped", "stopped"], ["done", "exited"], ["reported", "reported"], ["broke", "failed"]];
+    for (const [branch, state] of ended) {
+      await record(chat.id, branch, { state, endedAt: ENDED, reported: state === "reported" });
+      expect(await send(chat.id, `worker-${branch}`)).toEqual({ result: queuedFor(branch, `${state} at ${ENDED}`), queued: ["worker-sender: are you there"] });
+    }
+  });
+
+  test("a message to an agent whose record still says running, reported or starting but whose process is gone is queued, and the result says it has no live process", async () => {
+    const chat = await createConversation(home.path(), "gone");
+    const gone = Bun.spawn(["true"], { stdout: "ignore", stderr: "ignore" });
+    await gone.exited;
+    await record(chat.id, "crashed", { state: "running", pid: gone.pid });
+    await record(chat.id, "killed", { state: "reported", reported: true, pid: gone.pid });
+    await record(chat.id, "unstarted", { startedAt: new Date(Date.now() - 60_000).toISOString() });
+    const last: [string, string][] = [["crashed", "running"], ["killed", "reported"], ["unstarted", "starting"]];
+    for (const [branch, state] of last)
+      expect(await send(chat.id, `worker-${branch}`)).toEqual({ result: queuedFor(branch, `no live process, last state ${state}`), queued: ["worker-sender: are you there"] });
   });
 });
