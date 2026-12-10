@@ -14,13 +14,14 @@ import { HINT_LIMIT, hintFor, limitedHints } from "./bash/hints";
 import { readOnly } from "./bash/readonly";
 import { read } from "./read";
 import { SKILL_BYTES, skill } from "./skill";
-import type { ToolContext } from "./registry";
+import type { AgentListing, ToolContext } from "./registry";
 import { inbox } from "./inbox";
 import { pending } from "../inbox";
 import { newRun, writeRun, type RunRecord } from "../runner/runs";
 import { write } from "./write";
 import { behaviorTool } from "./behavior";
 import { memory } from "./memory";
+import { subagent } from "./subagent";
 import { createConversation } from "../conversations";
 import { leaveBubbles } from "../bubbles";
 import { ensureBuiltinSkills } from "../builtin-skills";
@@ -363,6 +364,51 @@ describe("the behavior tool", () => {
       runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
     await expect(behaviorTool.run({ action: "list" }, ctx)).rejects.toThrow("orca prompt add");
     await expect(behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).rejects.toThrow("orca prompt add");
+  });
+});
+
+describe("the subagent list", () => {
+  const home = tempHome("subagent-list");
+  const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+
+  const listing = (agent: string, patch: Partial<AgentListing>): AgentListing => ({ agent, role: "worker", bundle: "worker", branch: agent, state: "running", pid: 1, runner: "plain", startedAt: "2026-12-10T10:00:00.000Z",
+    endedAt: null, log: `/logs/${agent}.log`, lastTool: "bash", model: null, effort: null, active: true, logAt: null, ...patch });
+
+  const list = async (agents: AgentListing[], input: Record<string, unknown>): Promise<string> => {
+    const ctx: ToolContext = { conversation: "c-00000000", agent: "orchestrator", role: "orchestrator", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
+      callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+      runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => agents, stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
+    const now = Date.now;
+    Date.now = () => NOW;
+    try { return String(await subagent.run({ action: "list", ...input }, ctx)); } finally { Date.now = now; }
+  };
+
+  const ended = (n: number): AgentListing => listing(`worker-old-${n}`, { state: "exited", active: false, endedAt: new Date(NOW - n * 60_000).toISOString(), logAt: new Date(NOW - n * 60_000).toISOString() });
+
+  test("by default only active agents are listed, each with its log's age, and one line counts the ended ones left out", async () => {
+    const out = (await list([ended(1), listing("worker-a", { logAt: new Date(NOW - 12_000).toISOString() }), listing("worker-b", { state: "starting", logAt: null }), ended(2)], {})).split("\n");
+    expect(out).toHaveLength(2);
+    expect(z.array(z.looseObject({ agent: z.string(), state: z.string(), lastTool: z.string(), model: z.string(), log: z.string(), logChanged: z.string().nullable() })).parse(JSON.parse(out[0] ?? "")).map(a => [a.agent, a.state, a.lastTool, a.model, a.log, a.logChanged]))
+      .toEqual([["worker-a", "running", "bash", "default", "/logs/worker-a.log", "12 s ago"], ["worker-b", "starting", "bash", "default", "/logs/worker-b.log", null]]);
+    expect(out[1]).toBe("2 ended subagents left out; list with ended=true shows the newest 20");
+  });
+
+  test("ended=true adds the ended agents newest first, at most 20, with a line for the rest; nothing active says so", async () => {
+    const all = Array.from({ length: 23 }, (_, n) => ended(n + 1));
+    const out = (await list([...all].reverse(), { ended: true })).split("\n");
+    const rows = z.array(z.object({ agent: z.string() }).loose()).parse(JSON.parse(out[0] ?? ""));
+    expect(rows.map(r => r.agent)).toEqual(all.slice(0, 20).map(a => a.agent));
+    expect(out[1]).toBe("3 more ended subagents not shown");
+    expect(await list([ended(1)], {})).toBe("no active subagents\n1 ended subagents left out; list with ended=true shows the newest 20");
+    expect(await list([], { ended: true })).toBe("no subagents");
+  });
+
+  test("a log's age reads in seconds, minutes, hours and days", async () => {
+    const ages = async (ms: number): Promise<string> => {
+      const row = z.array(z.looseObject({ logChanged: z.string() })).parse(JSON.parse((await list([listing("worker-a", { logAt: new Date(NOW - ms).toISOString() })], {})).split("\n")[0] ?? ""))[0];
+      return row?.logChanged ?? "";
+    };
+    expect([await ages(0), await ages(59_000), await ages(5 * 60_000), await ages(3 * 3_600_000), await ages(2 * 86_400_000)]).toEqual(["0 s ago", "59 s ago", "5 min ago", "3 h ago", "2 d ago"]);
   });
 });
 

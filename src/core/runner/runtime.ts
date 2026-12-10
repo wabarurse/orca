@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { emitCore } from "../events";
 import { fail, loadConfig, ok, parseJson, paths, saveConfig, type Result } from "../../config";
 import { askUser } from "../confirm";
@@ -8,7 +8,7 @@ import { assemble } from "../plugins/assemble";
 import { checkAgentModel, chooseAgentModel, describeAgentModel } from "../agent-model";
 import { enabledOf, hostRegistry, remoteRunner } from "../host/remote";
 import type { Runner } from "../plugins/types";
-import { settled, type AgentInfo, type Runtime, type Spawned, type SpawnRequest } from "../tools/registry";
+import { settled, type AgentInfo, type AgentListing, type Runtime, type Spawned, type SpawnRequest } from "../tools/registry";
 import { agentEnv } from "../tools/bash";
 import { ensureDataDirs } from "../bubbles";
 import { trustState } from "../trust";
@@ -58,6 +58,12 @@ export async function selectedRunner(conversation: string): Promise<Runner> {
 
 export const toInfo = (run: RunRecord): AgentInfo => ({ agent: run.agent, role: run.role, bundle: run.bundle, branch: run.branch, state: run.state, pid: run.pid,
   runner: run.runner, startedAt: run.startedAt, endedAt: run.endedAt, log: run.log, lastTool: run.lastTool, model: run.model, effort: run.effort });
+
+async function listing(run: RunRecord): Promise<AgentListing> {
+  const state: AgentInfo["state"] = run.state === "running" && !live(run) ? "exited" : run.state;
+  const logAt = await stat(run.log).then(info => info.mtime.toISOString(), () => null);
+  return { ...toInfo(run), state, active: state === "starting" || state === "running" || (state === "reported" && live(run)), logAt };
+}
 
 export async function launch(record: RunRecord, cwd: string, extra: string[], command: "agent" | "daemon" = "agent"): Promise<Result<RunRecord>> {
   const runner = (await runners(record.conversation)).find(r => r.name === record.runner) ?? plainRunner;
@@ -128,7 +134,7 @@ export function runtimeFor(conversation: string, self: string, confirm: (questio
       return { ...toInfo(started), delivered: false };
     },
     async agents() {
-      return (await listRuns(conversation)).filter(run => run.agent !== "orchestrator").map(run => ({ ...toInfo(run), state: run.state === "running" && !live(run) ? "exited" : run.state }));
+      return Promise.all((await listRuns(conversation)).filter(run => run.agent !== "orchestrator").map(listing));
     },
     stop: agent => stopAgent(conversation, agent),
     show: agent => showAgent(conversation, agent),

@@ -134,6 +134,36 @@ describe("runners and agent launch", () => {
     await child.exited;
   });
 
+  test("agents lists every subagent with whether it is active and when its log last changed: starting, running and reported with a live process are active", async () => {
+    const c = await createConversation(home.path(), "listing");
+    const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+    const gone = Bun.spawn(["true"], { stdout: "ignore", stderr: "ignore" });
+    await gone.exited;
+    mkdirSync(paths.logs(c.id), { recursive: true });
+    const run = (agent: string, state: "starting" | "running" | "reported" | "exited", pid: number | null, logged: boolean) => {
+      const base = newRun({ conversation: c.id, agent, role: "worker", bundle: "worker", branch: agent, runner: "plain" });
+      if (logged) writeFileSync(base.log, "output\n");
+      return writeRun({ ...base, state, pid, handle: String(pid) });
+    };
+    try {
+      await run("worker-moving", "running", child.pid, true);
+      await run("worker-booting", "starting", null, false);
+      await run("worker-answered", "reported", child.pid, true);
+      await run("worker-answered-gone", "reported", gone.pid, true);
+      await run("worker-crashed", "running", gone.pid, true);
+      await run("worker-done", "exited", gone.pid, false);
+      await writeRun({ ...newRun({ conversation: c.id, agent: "orchestrator", role: "orchestrator", bundle: "orchestrator", branch: "main", runner: "plain" }), state: "running", pid: child.pid });
+      const listed = await runtimeFor(c.id, "orchestrator", async () => false).agents();
+      expect(listed.map(a => [a.agent, a.state, a.active, a.logAt !== null]).sort()).toEqual([
+        ["worker-answered", "reported", true, true], ["worker-answered-gone", "reported", false, true], ["worker-booting", "starting", true, false],
+        ["worker-crashed", "exited", false, true], ["worker-done", "exited", false, false], ["worker-moving", "running", true, true]]);
+      expect(Date.now() - Date.parse(listed.find(a => a.agent === "worker-moving")?.logAt ?? "")).toBeLessThan(60_000);
+    } finally {
+      child.kill();
+      await child.exited;
+    }
+  });
+
   test("a cancel command stops only the orchestrator's turn: the daemon leaves a live agent running and its run record running", async () => {
     const c = await createConversation(home.path(), "cancel");
     const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
