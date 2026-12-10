@@ -12,7 +12,7 @@ import type { RollingCompactor } from "../loop/rolling";
 import { enabledNames } from "../plugins/enable";
 import { hostCall } from "../host/client";
 import { fileConfirm, runtimeFor } from "../runner/runtime";
-import { listRuns, live, updateRun } from "../runner/runs";
+import { listRuns, live, STARTING_GRACE_MS, updateRun } from "../runner/runs";
 import { openSession } from "../session";
 import { openTranscript, type Transcript } from "../transcript";
 import { ANTIGRAVITY_REVISION, lockPath, reloadSummary, takeCommands, takeReload, writeStatus, type DaemonStatus } from "./channel";
@@ -39,7 +39,7 @@ async function pluginHashes(conversation: string, log: (text: string) => void): 
 async function exitWatchdog(conversation: string): Promise<void> {
   for (const run of await listRuns(conversation)) {
     if (run.agent === "orchestrator" || (run.state !== "running" && run.state !== "starting") || run.pid === null || live(run)) continue;
-    if (run.state === "starting" && Date.now() - Date.parse(run.startedAt) < 30_000) continue;
+    if (run.state === "starting" && Date.now() - Date.parse(run.startedAt) < STARTING_GRACE_MS) continue;
     await updateRun(conversation, run.agent, { state: "exited", endedAt: new Date().toISOString() });
     await emitCore(conversation, "core/agent.stopped", { agent: run.agent, role: run.role, branch: run.branch, state: "exited" });
     await put(conversation, "orchestrator", run.agent, `[agent-exit] ${run.agent} stopped unexpectedly (last tool: ${run.lastTool ?? "none"}; log: ${run.log})`, { images: [], delivery: "steer" });

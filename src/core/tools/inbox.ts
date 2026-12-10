@@ -1,16 +1,13 @@
 import { put } from "../inbox";
 import { imageFile } from "../images";
-import { held, readRun } from "../runner/runs";
+import { readRun, running } from "../runner/runs";
 import type { Tool } from "./registry";
 
 const ADDRESS = /^(orchestrator|user|[a-z][a-z0-9]*-[\w.-]+)$/;
 
-const STARTING_MS = 30_000;
-
 async function notRunning(conversation: string, agent: string): Promise<{ state: string; branch: string } | null> {
   const run = await readRun(conversation, agent);
-  if (run === null || await held(run)) return null;
-  if (run.state === "starting" && run.endedAt === null && Date.now() - Date.parse(run.startedAt) < STARTING_MS) return null;
+  if (run === null || await running(run)) return null;
   return { state: run.endedAt === null ? `no live process, last state ${run.state}` : `${run.state} at ${run.endedAt}`, branch: run.branch };
 }
 
