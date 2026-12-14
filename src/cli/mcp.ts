@@ -7,7 +7,8 @@ import { disconnectServers, EXAMPLE, loginServer, logoutServer, readServers, sig
 export const MCP_USAGE = `orca mcp                 list the servers in ~/.orca/mcp.json (creates the file if missing)
   orca mcp test [name]     connect and count each server's tools
   orca mcp login <name>    sign in to a url server in the browser ("oauth" in its entry for your own app)
-  orca mcp logout <name>   forget that sign-in`;
+  orca mcp logout <name>   forget that sign-in
+  oauth settings: clientId, clientSecret, callbackPort, scopes (without scopes, every scope the server lists is asked)`;
 
 const given = (value: string | null | undefined): value is string => typeof value === "string" && value !== "";
 

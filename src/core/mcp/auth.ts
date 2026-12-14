@@ -2,6 +2,8 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { OAuthClientInformationFullSchema, OAuthClientInformationSchema, OAuthTokensSchema, type OAuthClientInformationMixed } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { z } from "zod";
 import { errorCode, errorMessage, fail, ok, parseJson, paths, type Result } from "../../config";
 import { withStorageLock } from "../lock";
@@ -40,20 +42,57 @@ function registeredClient(s: Target): OAuthClientInformationMixed | undefined {
   if (s.oauth === null) return undefined;
   return s.oauth.clientSecret === null ? { client_id: s.oauth.clientId } : { client_id: s.oauth.clientId, client_secret: s.oauth.clientSecret };
 }
-const withoutSecret = (s: Target, text: string): string => s.oauth === null || s.oauth.clientSecret === null ? text : text.replaceAll(s.oauth.clientSecret, "***");
 
-export function oauthProvider(s: Target, interactive?: { redirect: string; state: string; show(url: string): void }): OAuthClientProvider {
+export function withoutSecret(s: Target, text: string): string {
+  if (s.oauth === null || s.oauth.clientSecret === null) return text;
+  const secret = s.oauth.clientSecret;
+  const spellings = new Set([secret, encodeURIComponent(secret), new URLSearchParams({ x: secret }).toString().slice(2)]);
+  return [...spellings].reduce((masked, spelling) => masked.replaceAll(spelling, "***"), text);
+}
+
+const TokenRefusal = z.looseObject({ error: z.string(), error_description: z.string().optional(), access_token: z.undefined() });
+export function authFetch(s: Target, base: FetchLike): FetchLike {
+  if (s.oauth === null) return base;
+  return async (input, init) => {
+    const response = await base(input, init);
+    if (!response.ok || !(init?.body instanceof URLSearchParams) || !init.body.has("grant_type")) return response;
+    const refusal = TokenRefusal.safeParse(await response.clone().json().catch(() => null));
+    if (!refusal.success) return response;
+    const why = refusal.data.error_description;
+    throw new OAuthError(`the server answered ${refusal.data.error}${why === undefined || why === "" ? "" : `: ${why}`}`);
+  };
+}
+
+type Interactive = { redirect: string; state: string; show(url: string): void };
+type Forgetting = Parameters<NonNullable<OAuthClientProvider["invalidateCredentials"]>>[0];
+const CALLBACK = "http://127.0.0.1/callback";
+const scopesOf = (s: Target): string[] => s.oauth === null ? [] : s.oauth.scopes;
+
+function clientMetadata(s: Target, redirect: string): OAuthClientProvider["clientMetadata"] {
+  const scopes = scopesOf(s);
+  const method = s.oauth !== null && s.oauth.clientSecret !== null ? "client_secret_post" : "none";
+  return { client_name: "Orca", redirect_uris: [redirect], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: method, ...scopes.length > 0 ? { scope: scopes.join(" ") } : {} };
+}
+async function knownClient(s: Target, registered: OAuthClientInformationMixed | undefined, interactive: Interactive | undefined): Promise<OAuthClientInformationMixed | undefined> {
+  if (registered !== undefined) return registered;
+  const saved = await load(s);
+  return interactive === undefined || saved.redirect === interactive.redirect ? saved.client : undefined;
+}
+async function forget(s: Target, registered: OAuthClientInformationMixed | undefined, scope: Forgetting): Promise<void> {
+  if (registered === undefined) return save(s, scope === "client" ? { client: undefined } : scope === "tokens" ? { tokens: undefined } : { client: undefined, tokens: undefined });
+  if (scope === "tokens" || scope === "all") await save(s, { tokens: undefined });
+}
+
+export function oauthProvider(s: Target, interactive?: Interactive): OAuthClientProvider {
   let verifier: string | null = null;
-  const registered = registeredClient(s);
-  const scopes = s.oauth === null ? [] : s.oauth.scopes;
-  const secret = s.oauth !== null && s.oauth.clientSecret !== null;
-  const redirect = async () => interactive?.redirect ?? (await load(s)).redirect ?? "http://127.0.0.1/callback";
-  const fixed = interactive?.redirect ?? "http://127.0.0.1/callback";
+  const registered = registeredClient(s), scopes = scopesOf(s);
+  const fixed = interactive === undefined ? CALLBACK : interactive.redirect;
+  const redirect = async () => interactive === undefined ? (await load(s)).redirect ?? CALLBACK : interactive.redirect;
   return {
     redirectUrl: fixed,
-    clientMetadata: { client_name: "Orca", redirect_uris: [fixed], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: secret ? "client_secret_post" : "none", ...scopes.length > 0 ? { scope: scopes.join(" ") } : {} },
-    state: () => interactive?.state ?? crypto.randomUUID(),
-    clientInformation: async () => { if (registered !== undefined) return registered; const saved = await load(s); return interactive === undefined || saved.redirect === await redirect() ? saved.client : undefined; },
+    clientMetadata: clientMetadata(s, fixed),
+    state: () => interactive === undefined ? crypto.randomUUID() : interactive.state,
+    clientInformation: () => knownClient(s, registered, interactive),
     saveClientInformation: async client => { if (registered === undefined) await save(s, { client, redirect: await redirect() }); },
     tokens: async () => (await load(s)).tokens,
     saveTokens: async tokens => save(s, { tokens, redirect: await redirect() }),
@@ -64,7 +103,7 @@ export function oauthProvider(s: Target, interactive?: { redirect: string; state
     },
     saveCodeVerifier: value => { verifier = value; },
     codeVerifier: () => { if (verifier === null) throw new Error("the sign-in expired; start it again"); return verifier; },
-    invalidateCredentials: scope => registered !== undefined ? save(s, scope === "tokens" || scope === "all" ? { tokens: undefined } : {}) : save(s, scope === "client" ? { client: undefined } : scope === "tokens" ? { tokens: undefined } : { client: undefined, tokens: undefined }),
+    invalidateCredentials: scope => forget(s, registered, scope),
   };
 }
 
@@ -97,7 +136,7 @@ export async function loginServer(s: Server, show: (url: string) => void, signal
   try {
     abort.throwIfAborted();
     const provider = oauthProvider(s, { redirect: `http://127.0.0.1:${server.port}/callback`, state, show });
-    const fetchFn = (input: string | URL | Request, init?: RequestInit) => fetch(input, { ...init, signal: init?.signal !== undefined && init.signal !== null ? AbortSignal.any([abort, init.signal]) : abort });
+    const fetchFn = authFetch(s, (input, init) => fetch(input, { ...init, signal: init?.signal !== undefined && init.signal !== null ? AbortSignal.any([abort, init.signal]) : abort }));
     if (await auth(provider, { serverUrl, fetchFn }) === "REDIRECT") await auth(provider, { serverUrl, authorizationCode: await code, fetchFn });
     return ok(null);
   } catch (error) {

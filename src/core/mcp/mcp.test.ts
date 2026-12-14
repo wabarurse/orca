@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { paths, type Result } from "../../config";
 import { readServers, usableServer, serverKey, loginKey } from "./config";
 import { connected, disconnectServers, withServer } from "./client";
-import { loginServer, logoutServer, oauthProvider, signedIn } from "./auth";
+import { authFetch, loginServer, logoutServer, oauthProvider, signedIn } from "./auth";
 import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
 import { mcp } from "../tools/mcp";
 import type { ToolContext } from "../tools/registry";
@@ -250,8 +250,8 @@ test("mcp.json: an oauth client for a url server, its secret from the environmen
 
 test("sign-in with a pre-registered client never registers, sends the secret in the token request only and keeps it out of the saved file", async () => {
   const registrations: string[] = [], tokenForms: { grant: string | null; id: string | null; secret: string | null; basic: string | null }[] = [];
-  const secret = "app-secret-value";
-  let echo = false;
+  const secret = "app secret/value+1", spellings = [secret, encodeURIComponent(secret), new URLSearchParams({ x: secret }).toString().slice(2)];
+  let mode: "ok" | "refused" | "echo" = "ok";
   const fake = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const origin = new URL(req.url).origin, path = new URL(req.url).pathname;
     if (path.includes("oauth-protected-resource")) return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin], scopes_supported: ["a:read", "b:read"] });
@@ -260,9 +260,11 @@ test("sign-in with a pre-registered client never registers, sends the secret in 
     if (path === "/token") {
       const form = new URLSearchParams(await req.text());
       tokenForms.push({ grant: form.get("grant_type"), id: form.get("client_id"), secret: form.get("client_secret"), basic: req.headers.get("authorization") });
-      if (echo) return Response.json({ error: "invalid_request", error_description: `rejected ${form.get("client_secret")}` }, { status: 400 });
+      if (mode === "echo") return Response.json({ error: "invalid_request", error_description: `rejected ${spellings.join(" | ")}` }, { status: 400 });
+      if (mode === "refused") return Response.json({ ok: false, error: "invalid_client" });
       return Response.json({ access_token: "fresh-token", token_type: "Bearer", refresh_token: "fresh-refresh" });
     }
+    if (path === "/mcp") return new Response(null, { status: 401, headers: { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` } });
     return new Response(null, { status: 404 });
   }});
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
@@ -308,11 +310,28 @@ test("sign-in with a pre-registered client never registers, sends the secret in 
     await busy.stop(true);
     expect(taken.ok ? "" : taken.error).toContain(`could not listen for the browser's return on port ${busyPort}`);
 
-    echo = true; await logoutServer(s);
-    const refused = await loginServer({ ...s, oauth: { clientId: "app-id", clientSecret: secret, callbackPort: null, scopes: [] } }, browse([]));
-    expect(refused.ok).toBe(false);
-    expect(refused.ok ? "" : refused.error).toContain("rejected ***");
-    expect(refused.ok ? "" : refused.error).not.toContain(secret);
+    const plain = { ...s, oauth: { clientId: "app-id", clientSecret: secret, callbackPort: null, scopes: [] } };
+    await logoutServer(s);
+    expect(await loginServer(plain, browse(seen))).toEqual({ ok: true, data: null });
+    expect(seen[1]?.searchParams.get("scope")).toBe("a:read b:read");
+
+    mode = "refused";
+    await expect(auth(oauthProvider(plain), { serverUrl: s.url ?? "", fetchFn: authFetch(plain, (input, init) => fetch(input, init)) })).rejects.toThrow("the server answered invalid_client");
+    await logoutServer(s);
+    const refusedLogin = await loginServer(plain, browse([]));
+    expect(refusedLogin).toEqual({ ok: false, error: "slack sign-in failed: the server answered invalid_client" });
+
+    mode = "ok"; await logoutServer(s);
+    expect(await loginServer(plain, browse([]))).toEqual({ ok: true, data: null });
+    mode = "echo";
+    const midSession = await failure(withServer("slack", home, undefined, async () => true));
+    expect(midSession).toContain("rejected ***");
+    for (const spelling of spellings) expect(midSession).not.toContain(spelling);
+    await logoutServer(s);
+    const echoed = await loginServer(plain, browse([]));
+    expect(echoed.ok).toBe(false);
+    expect(echoed.ok ? "" : echoed.error).toContain("rejected ***");
+    for (const spelling of spellings) expect(echoed.ok ? "" : echoed.error).not.toContain(spelling);
     expect(registrations).toEqual([]);
   } finally { await fake.stop(true); }
 });
