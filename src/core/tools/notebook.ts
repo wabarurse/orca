@@ -4,7 +4,7 @@ import { settled, type Tool } from "./registry";
 
 export const notebook: Tool = {
   parallel: input => input.action !== "put",
-  spec: { name: "notebook", description: "The bubble's notebook: bulky material kept out of everyone's context (tool output, reports, documents, tables), shared by the bubble's orchestrators and their workers. Only titles and one-line summaries are listed; content is fetched on demand. put: save text or a file from your workspace with a title and a summary saying what it holds. list: the pages, most recently used first. read: a line range of a page. query: only the lines matching a pattern. Cite a page id as a source when you write memory.",
+  spec: { name: "notebook", description: "The bubble's notebook, shared by its orchestrators and their workers. Only titles and one-line summaries are listed; content is fetched on demand. put: save text or a file from your workspace with a title and a summary saying what it holds. list: the pages, most recently used first. read: a line range of a page. query: only the lines matching a pattern. Cite a page id as a source when you write memory.",
     input_schema: { type: "object", properties: {
       action: { type: "string", enum: ["list", "put", "read", "query"] },
       id: { type: "string", description: "read/query: the page id." },

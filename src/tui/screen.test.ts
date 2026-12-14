@@ -1,16 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import { TextAttributes } from "@opentui/core";
 import { createTestRenderer } from "@opentui/core/testing";
-import type { AgentEvent, OpenSpan } from "../core/types";
+import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
+import type { EventDisplay, Fold } from "../core/plugins/types";
+import exampleEvents from "../test/plugins/example/events";
+import type { AgentEvent, BlockEntry, Entry, Message, OpenSpan } from "../core/types";
 import { Alerts, gistOf } from "./alerts";
 import { contextLine } from "./app";
-import type { screens } from "./components";
+import type { Key, screens } from "./components";
 import { linkAt, linkSpanAt, underlineSpan } from "./components/links";
 import { autoChannel, isChannelSetting, notification, notifyChannel, passthrough, plainLine, programStatus, progress, reportsProgress } from "./components/notify";
 import { swimming, WAVE_MS } from "./components/shimmer";
 import { wordWrap } from "./components/text";
 import { Display } from "./otui/display";
-import { CORE_FOLDS, items, type Piece, tail, USER_ROWS, userItem } from "./view";
+import { items, type Piece, pieces, tail, USER_ROWS, userItem } from "./view";
 
 describe("the conversation view", () => {
   const NOW = Date.parse("2026-01-01T00:10:00.000Z");
@@ -20,45 +23,58 @@ describe("the conversation view", () => {
 
   test("the activity line names the current phase and its elapsed time", () => {
     const model: AgentEvent[] = [{ kind: "span_start", span: open("m", "model", "claude-opus-5-5", 8) }];
-    expect(plain(tail(model, "", 80, NOW, true, null))).toContain(" swimming (8s)");
+    expect(plain(tail(model, "", 80, NOW, true))).toContain(" swimming (8s)");
 
     const call = { id: "t1", name: "bash", input: { command: "bun test src/core" } };
     const tool: AgentEvent[] = [{ kind: "tool_start", call }, { kind: "span_start", span: open("t1", "tool", "bash: bun test src/core", 34) }];
-    const shown = plain(tail(tool, "", 80, NOW, true, null));
+    const shown = plain(tail(tool, "", 80, NOW, true));
     expect(shown).toContain("bun test src/core) (34s)");
     expect(shown).not.toContain("swimming");
 
     const ended: AgentEvent[] = [...model, { kind: "span_end", span: { ...open("m", "model", "claude-opus-5-5", 8), endedAt: at(0), durationMs: 8000, detail: {} } }];
-    expect(plain(tail(ended, "", 80, NOW, true, null))).toContain(" swimming");
+    expect(plain(tail(ended, "", 80, NOW, true))).toContain(" swimming");
   });
 
-  test("between turns the orchestrator shows what it waits for, but not an idle wait for input", () => {
-    expect(plain(tail([], "", 80, NOW, false, open("w", "wait-worker", "worker-fix-x", 72)))).toBe("waiting for worker-fix-x (1m12s)");
-    expect(tail([], "", 80, NOW, false, open("i", "wait-inbox", "input", 72))).toEqual([]);
+  test("while the orchestrator only waits for agents, input or a process it shows nothing, in a turn or between turns", () => {
+    const waits: OpenSpan["kind"][] = ["wait-worker", "wait-inbox", "wait-process"];
+    expect(waits.map(kind => tail([{ kind: "span_start", span: open("w", kind, "worker-fix-x", 72) }], "", 80, NOW, true))).toEqual([[], [], []]);
+    expect(tail([], "", 80, NOW, false)).toEqual([]);
   });
 
-  test("tool calls, agent messages and spawned agents fold the way the sketch shows", () => {
+  test("tool calls fold the way the sketch shows; a plugin's fold lists its items, spawned agents get none", () => {
     const call = (id: string, name: string, input: Record<string, unknown>, text: string): Piece => ({ kind: "call", call: { call: { id, name, input }, outcome: { id, ok: true, text } } });
+    const task: Fold = { title: n => `${n} task${n === 1 ? "" : "s"}`, items: (input, outcome) => input.action === "create" && outcome.ok && typeof input.name === "string" ? [input.name] : [], opens: "tasks" };
     const list: Piece[] = [
       call("a", "bash", { command: "ls" }, "x"), call("b", "read", { path: "a.ts" }, "y"),
       { kind: "text", text: "between" },
       call("c", "subagent", { action: "spawn", branch: "fix-a" }, "worker-fix-a started (bundle worker, log l)"),
-      call("d", "subagent", { action: "spawn", branch: "fix-b" }, "worker-fix-b got the brief as a message (bundle worker, log l)"),
-      { kind: "from", from: "worker-fix-a", text: "done" },
+      call("d", "task", { action: "create", name: "fix login" }, "task #1 created"),
+      call("e", "task", { action: "create", name: "fix logout" }, "task #2 created"),
     ];
-    const out = items(list, { cols: 80, open: new Set<string>(), folds: new Map(CORE_FOLDS) });
+    const out = items(list, { cols: 80, open: new Set<string>(), folds: new Map([["task", task]]) });
     const titles = out.flatMap(item => item.kind === "fold" ? [Bun.stripANSI(item.title)] : []);
-    expect(titles).toEqual(["⚒ 2 tool calls · bash ×1, read ×1", "⚒ 2 tool calls · subagent ×2", "+ 2 agents", "✉ from agent worker-fix-a"]);
-    const agents = out.find(item => item.kind === "fold" && item.title === "+ 2 agents");
-    expect(agents?.kind === "fold" ? [agents.opens, agents.rows.map(r => Bun.stripANSI(r))] : null).toEqual(["agents", ["● worker-fix-a  open", "● worker-fix-b  open"]]);
+    expect(titles).toEqual(["⚒ 2 tool calls · bash ×1, read ×1", "⚒ 3 tool calls · task ×2, subagent ×1", "+ 2 tasks"]);
+    const tasks = out.find(item => item.kind === "fold" && item.title === "+ 2 tasks");
+    expect(tasks?.kind === "fold" ? [tasks.opens, tasks.rows.map(r => Bun.stripANSI(r))] : null).toEqual(["tasks", ["● fix login  open", "● fix logout  open"]]);
   });
 
   test("one step's calls collapse together, whatever the tools, and a single call folds too", () => {
     const call = (id: string, name: string, input: Record<string, unknown>, text: string): Piece => ({ kind: "call", call: { call: { id, name, input }, outcome: { id, ok: true, text } } });
-    const titles = (list: Piece[]): string[] => items(list, { cols: 80, open: new Set<string>(), folds: new Map(CORE_FOLDS) }).flatMap(item => item.kind === "fold" ? [Bun.stripANSI(item.title)] : []);
+    const titles = (list: Piece[]): string[] => items(list, { cols: 80, open: new Set<string>(), folds: new Map<string, Fold>() }).flatMap(item => item.kind === "fold" ? [Bun.stripANSI(item.title)] : []);
     expect(titles([call("a", "bash", { command: "ls" }, "x"), call("b", "subagent", { action: "spawn", branch: "fix" }, "worker-fix started (bundle worker, log l)")]))
-      .toEqual(["⚒ 2 tool calls · bash ×1, subagent ×1", "+ 1 agent"]);
+      .toEqual(["⚒ 2 tool calls · bash ×1, subagent ×1"]);
     expect(titles([call("a", "memory", { action: "write" }, "wrote")])).toEqual(["⚒ 1 tool call · memory ×1"]);
+  });
+
+  test("messages from the conversation's agents are not shown; what a plugin or the user sends is", () => {
+    const from = (who: string, text: string): Message => ({ id: `i-${who}`, from: who, text, ts: "", images: [], delivery: "steer" });
+    const entries: Entry[] = [
+      { type: "replies", uuid: "r1", parent: null, ts: "", messages: [{ from: "worker-fix-a", text: "for the user" }, { from: "orca", text: "plugins reloaded" }] },
+      { type: "message", uuid: "m1", parent: null, ts: "", message: { role: "user", content: "[worker-fix-a] done" }, inbox: [from("worker-fix-a", "done"), from("pr-watch", "PR #3 merged"), from("user", "thanks")] },
+    ];
+    const lines = items(pieces(entries, new Set(["worker-fix-a"])), { cols: 80, open: new Set<string>(), folds: new Map<string, Fold>() })
+      .map(item => Bun.stripANSI(item.kind === "fold" ? item.title : item.rows.join(" ")).trim());
+    expect(lines).toEqual(["✉ from agent orca", "✉ from agent pr-watch", "thanks"]);
   });
 
   test("a long user message shows its first lines and how many more, all of them once opened", () => {
@@ -178,6 +194,156 @@ describe("drawing the chat", () => {
     await setup.renderOnce();
     expect(row("new 2")).toBeGreaterThan(0);
     await setup.dispose();
+  });
+
+  test("scrolling up to the top asks for the earlier messages; loading them leaves the view where it was, and the keys and the wheel reach them, and a view with room left loads them by itself", async () => {
+    const all = Array.from({ length: 80 }, (_, i): screens.ScreenItem => ({ kind: "rows", key: `p-${i}`, gap: false, rows: [`line ${i}`] }));
+    const open = async (loads: boolean, first = 60) => {
+      const setup = await createTestRenderer({ width: 40, height: 12 });
+      const asked: boolean[] = [];
+      let from = first;
+      const show = (): void => { display.show({ ...chat([]), items: all.slice(from) }); };
+      const display = new Display(setup.renderer, action => {
+        if (action.kind !== "earlier") return;
+        asked.push(action.all);
+        if (!loads) return;
+        from = action.all ? 0 : Math.max(0, from - 20);
+        show();
+      }, () => {}, () => 0);
+      show();
+      await setup.renderOnce();
+      return { setup, display, asked, show, frame: (): string => setup.captureCharFrame() };
+    };
+    const short = await open(true, 77);
+    expect(short.asked).toEqual([]);
+    short.show();
+    await short.setup.renderOnce();
+    expect(short.asked).toEqual([false]);
+    expect(short.frame()).toContain("line 72");
+    expect(short.frame()).toContain("line 79");
+    short.show();
+    await short.setup.renderOnce();
+    short.show();
+    expect(short.asked).toEqual([false]);
+    await short.setup.dispose();
+
+    const loading = await open(true), fixed = await open(false);
+    expect(loading.frame()).toContain("line 79");
+    expect(loading.frame()).not.toContain("line 59");
+
+    for (const view of [loading, fixed]) {
+      view.display.scroll("page-up");
+      await view.setup.renderOnce();
+      await view.setup.renderOnce();
+    }
+    expect(loading.asked).toEqual([false]);
+    expect(loading.frame()).toBe(fixed.frame());
+    expect(loading.frame()).toContain("line 62");
+
+    loading.display.scroll("page-up");
+    await loading.setup.renderOnce();
+    loading.display.scroll("page-up");
+    await loading.setup.renderOnce();
+    expect(loading.frame()).toContain("line 45");
+
+    for (let i = 0; i < 12; i++) await loading.setup.mockMouse.scroll(5, 3, "up");
+    await loading.setup.renderOnce();
+    await loading.setup.renderOnce();
+    expect(loading.asked).toEqual([false, false]);
+    const wheeled = loading.frame();
+    loading.display.scroll("down");
+    loading.display.scroll("up");
+    await loading.setup.renderOnce();
+    expect(loading.frame()).toBe(wheeled);
+
+    loading.display.scroll("home");
+    await loading.setup.renderOnce();
+    await loading.setup.renderOnce();
+    expect(loading.asked.at(-1)).toBe(true);
+    expect(loading.frame().split("\n")[0]).toContain("line 0");
+    await loading.setup.dispose();
+    await fixed.setup.dispose();
+  });
+});
+
+describe("a page", () => {
+  test("the wheel over a page reaches the app as a key that says where it turned, and the chat behind the page stays where it was", async () => {
+    const setup = await createTestRenderer({ width: 40, height: 12 });
+    const keys: Key[] = [];
+    const display = new Display(setup.renderer, () => {}, key => { keys.push(key); }, () => 0);
+    const chat: screens.ChatScreen = { kind: "chat", header: null, items: Array.from({ length: 40 }, (_, i): screens.ScreenItem => ({ kind: "rows", key: `p-${i}`, gap: false, rows: [`line ${i}`] })),
+      tail: [], welcome: [], footer: ["› "], cursor: null };
+    display.show(chat);
+    await setup.renderOnce();
+    expect(setup.captureCharFrame()).toContain("line 39");
+    display.show({ kind: "page", rows: ["[Agents]", "", "NAME", "Active", "› worker-a"], cursor: 0, col: 0 });
+    await setup.renderOnce();
+    await setup.mockMouse.scroll(5, 3, "down");
+    for (let i = 0; i < 6; i++) await setup.mockMouse.scroll(5, 9, "up");
+    expect(keys).toEqual([{ name: "wheeldown", x: 6, y: 4 }, ...Array.from({ length: 6 }, () => ({ name: "wheelup", x: 6, y: 10 }))]);
+    display.show(chat);
+    await setup.renderOnce();
+    await setup.renderOnce();
+    expect(setup.captureCharFrame()).toContain("line 39");
+    await setup.dispose();
+  });
+});
+
+describe("a plugin block in the chat", () => {
+  const entry = (n: number, message: MessageParam, inbox: Message[] = []): Entry => ({ type: "message", uuid: `m${n}`, parent: null, ts: "", inbox, message });
+  const block: BlockEntry = { type: "block", uuid: "b1", parent: null, ts: "", id: "card-1", plugin: "example", kind: "example/pinned", title: "pinned", data: { id: "p1", text: "ship on friday", by: "user", total: 1 }, model: null, parts: null };
+  const entries: Entry[] = [
+    entry(1, { role: "user", content: "[user] pin it" }, [{ id: "i1", from: "user", text: "pin it", ts: "", images: [], delivery: "steer" }]),
+    entry(2, { role: "assistant", content: "Pinned." }),
+    block,
+    entry(3, { role: "assistant", content: "Anything else?" }),
+  ];
+  const pinned = exampleEvents.find(c => c.name === "example/pinned")?.display ?? null;
+  if (pinned === null) throw new Error("example/pinned has no display");
+  const card: EventDisplay<unknown> = pinned;
+
+  test("it is drawn boxed with a from-plugin header between the messages around it, its frame kept out of a copied selection", async () => {
+    const setup = await createTestRenderer({ width: 50, height: 16 });
+    const actions: screens.ScreenAction[] = [];
+    const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
+    const view = { displays: new Map([["example/pinned", card]]), cache: new Map<string, string[]>() };
+    const list = items(pieces(entries, new Set()), { cols: 50, open: new Set(), folds: new Map<string, Fold>() }, view);
+    expect(list.map(i => i.kind)).toEqual(["user", "rows", "block", "rows"]);
+    display.show({ kind: "chat", header: null, items: list, tail: [], welcome: [], footer: ["› "], cursor: null });
+    await setup.renderOnce();
+    const frame = setup.captureCharFrame().split("\n").map(line => line.trimEnd());
+    const top = frame.findIndex(line => line.includes("from plugin example"));
+    expect(frame.slice(top - 2, top + 6)).toEqual([
+      "Pinned.",
+      "",
+      "┌─ from plugin example · pinned ────────────────┐",
+      "│ ◆ p1  ship on friday                          │",
+      "│ by user · 1 pin in this conversation          │",
+      "└───────────────────────────────────────────────┘",
+      "",
+      "Anything else?",
+    ]);
+    const y = top + 1;
+    await setup.mockMouse.drag(2, y, 40, y + 1);
+    await setup.renderOnce();
+    const copied = actions.flatMap(a => a.kind === "copy" ? [a.text] : []).join("");
+    expect(copied).toContain("ship on friday");
+    expect(copied).not.toMatch(/[│┌└─]/);
+    await setup.dispose();
+  });
+
+  test("the layout is reused while the block and width stay the same; without its plugin the box still shows, with (no renderer)", () => {
+    let renders = 0;
+    const counted: EventDisplay<unknown> = { ...card, render: (data, width) => { renders++; return card.render(data, width); } };
+    const view = { displays: new Map([["example/pinned", counted]]), cache: new Map<string, string[]>() };
+    const state = { cols: 50, open: new Set<string>(), folds: new Map<string, Fold>() };
+    items(pieces(entries, new Set()), state, view);
+    items(pieces(entries, new Set()), state, view);
+    expect(renders).toBe(1);
+    items(pieces(entries, new Set()), { ...state, cols: 60 }, view);
+    expect(renders).toBe(2);
+    const off = items(pieces(entries, new Set()), state).find(i => i.kind === "block");
+    expect(off?.kind === "block" ? [off.title, off.rows.map(r => Bun.stripANSI(r))] : null).toEqual(["from plugin example · pinned", ["(no renderer)"]]);
   });
 });
 

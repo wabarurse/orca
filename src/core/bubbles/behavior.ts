@@ -1,14 +1,14 @@
 import { join } from "node:path";
-import { fail, ok, paths, type Result } from "../../config";
+import { fail, ok, type Result } from "../../config";
 import { z } from "zod";
 import { withStorageLock } from "../lock";
 import { bubbleDir, readJson, rows as validRows, writeFileAtomic } from "./store";
 
 export type BehaviorLine = { key: string; text: string; confidence: "explicit" | "tentative"; source: string; quote: string; at: string };
-export type BehaviorScope = { kind: "user" } | { kind: "bubble"; bubble: string };
+export type BehaviorScope = { kind: "bubble"; bubble: string };
 export const BEHAVIOR = { lines: 20, text: 200 };
 
-const file = (scope: BehaviorScope): string => scope.kind === "user" ? join(paths.root, "behavior.json") : join(bubbleDir(scope.bubble), "behavior.json");
+const file = (scope: BehaviorScope): string => join(bubbleDir(scope.bubble), "behavior.json");
 
 const Row = z.object({ key: z.string(), text: z.string(), confidence: z.unknown(), source: z.string().optional(), quote: z.string().optional(), at: z.string().optional() });
 
@@ -45,6 +45,25 @@ export async function replaceBehavior(scope: BehaviorScope, rows: readonly Behav
   if (rows.length > BEHAVIOR.lines) return fail(`${rows.length} behavior lines is over the limit of ${BEHAVIOR.lines}`);
   if (new Set(rows.map(row => row.key)).size !== rows.length) return fail("behavior keys must be distinct");
   return withStorageLock(`${file(scope)}.lock`, async () => {
+    await writeFileAtomic(file(scope), JSON.stringify(rows, null, 2));
+    return ok([...rows]);
+  });
+}
+
+export async function restoreBehavior(scope: BehaviorScope, rows: readonly BehaviorLine[]): Promise<Result<BehaviorLine[]>> {
+  if (new Set(rows.map(row => row.key)).size !== rows.length) return fail("behavior keys must be distinct");
+  return withStorageLock(`${file(scope)}.lock`, async () => {
+    await writeFileAtomic(file(scope), JSON.stringify(rows, null, 2));
+    return ok([...rows]);
+  });
+}
+
+export async function updateBehavior(scope: BehaviorScope, plan: (current: readonly BehaviorLine[]) => BehaviorLine[]): Promise<Result<BehaviorLine[]>> {
+  return withStorageLock(`${file(scope)}.lock`, async () => {
+    const current = await lines(scope);
+    if (!current.ok) return current;
+    const rows = plan(current.data);
+    if (new Set(rows.map(row => row.key)).size !== rows.length) return fail("behavior keys must be distinct");
     await writeFileAtomic(file(scope), JSON.stringify(rows, null, 2));
     return ok([...rows]);
   });

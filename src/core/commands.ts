@@ -1,14 +1,18 @@
-import { accounts, parseLogin, signIn, type Account } from "../api/auth";
+import { checkAntigravityProfile, forgetAntigravityProfile, selectAntigravityProfile } from "../api/auth/antigravity-profiles";
+import { runAntigravity } from "../api/auth/antigravity";
+import { loginAntigravityBrowser, logoutAntigravity } from "../api/auth/antigravity-browser";
+import { accountPatch, accounts, apiKeyProfiles, claudeProfiles, codexProfiles, forgetApiKey, OLLAMA_DEFAULT_URL, parseLogin, saveApiKey, saveOllama, signIn, type Account, type KeyLogin, type OllamaLogin, type ProviderName } from "../api/auth";
+import { modelNameProblem, providerFor } from "../api/model";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../config";
 import { writeAtomic, type Conversation } from "./conversations";
 import { readStatus } from "./daemon/channel";
-import { cancel, compactNow } from "./daemon/client";
+import { cancel, checkAntigravityDaemon, compactNow, reloadDaemon } from "./daemon/client";
 import { renameConversation } from "./lifecycle";
-import { enabledUis } from "./plugins/uis";
+import { enabledOf, hostRegistry } from "./host/remote";
 import { chooseRunner, runnerNames } from "./runner/runtime";
-import { accountChoices, effortChoices, fastChoices, learnModel, modelChoices, setEffort, setFast, setModel, useAccount, type Choice } from "./settings";
+import { accountChoices, checkModel, effortChoices, everyModelChoice, fastChoices, learnModel, modelChoices, modelListing, ollamaNote, selectSubscription, setEffort, setFast, setModel, subscriptionModels, useAccount, type Choice } from "./settings";
 import { openTranscript } from "./transcript";
 import { setTrust } from "./trust";
 
@@ -19,14 +23,18 @@ export type CommandContext = {
   stopAgents: (conversation: string) => Promise<string[]>;
   write: (text: string) => void;
   openBrowser: (url: string) => Promise<void>;
+  handOver: (argv: string[]) => Promise<Result<number>>;
+  secret: (prompt: string) => Promise<Result<string>>;
+  input: (prompt: string, initial: string) => Promise<Result<string>>;
   signal: AbortSignal | null;
 };
 
 export type Choices = { title: string; choices: Choice<string>[] };
 export type Ask =
-  | { kind: "pick"; choices: (ctx: CommandContext) => Promise<Result<Choices>> }
+  | { kind: "pick"; choices: (ctx: CommandContext) => Promise<Result<Choices>>; bare: "choices" | "run" }
   | { kind: "input"; prompt: string; initial: (ctx: CommandContext) => Promise<string> };
-export type Run = (args: string[], ctx: CommandContext) => Promise<Result<string>>;
+export type CommandResult = Result<string> | { ok: false; error: string; exit: number };
+export type Run = (args: string[], ctx: CommandContext) => Promise<CommandResult>;
 export type CoreCommand = { name: string; args: string; description: string; scoped: boolean; ask: Ask | null; run: Run | null };
 
 const modelOf = async (conversation: Conversation): Promise<string> => conversation.model ?? (await loadConfig()).model;
@@ -40,20 +48,58 @@ function withConversation<T>(use: (conversation: Conversation, ctx: CommandConte
 
 const one = (args: string[]): string => args.join(" ").trim();
 
-async function setModelCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
+const OPENROUTER_EFFORT = "OpenRouter accounts do not support reasoning effort. Use /model to choose a model.";
+const OPENROUTER_FAST = "OpenRouter accounts do not support fast mode. Use /model to choose a model.";
+const OLLAMA_EFFORT = "Ollama accounts do not support reasoning effort. Use /model to choose a model.";
+const OLLAMA_FAST = "Ollama accounts do not support fast mode. Use /model to choose a model.";
+
+function unsupported(model: string, what: "effort" | "fast"): string | null {
+  switch (providerFor(model)) {
+    case "openrouter": return what === "effort" ? OPENROUTER_EFFORT : OPENROUTER_FAST;
+    case "ollama": return what === "effort" ? OLLAMA_EFFORT : OLLAMA_FAST;
+    case "anthropic": case "openai": return null;
+  }
+}
+
+const MODEL_USAGE = "usage: model [model|list [text]]\n  model <model>      switch the chat's model from the next request\n  model list [text]  show the models of the signed-in accounts (only ids that contain text); nothing changes\n  model              the same list (TUI: pick one)";
+const MODEL_PICK = "switch model   (/accounts for another provider)";
+
+async function setModelCommand(args: string[], ctx: CommandContext): Promise<CommandResult> {
+  const [first = "", ...rest] = args.filter(arg => arg.length > 0);
+  if (rest.length === 0 && (first === "--help" || first === "-h" || first === "help")) return ok(MODEL_USAGE);
+  const found = await ctx.conversation();
+  if (!found.ok) return found;
+  const conversation = found.data;
+  if (first.length === 0 || first === "list") return modelListing(conversation, rest.join(" "));
   const wanted = one(args);
-  if (wanted.length === 0) return fail("usage: model <model>");
-  return withConversation(async conversation => {
-    const saved = await setModel(conversation, wanted);
-    return saved.ok ? ok(`model ${wanted} from the next request`) : saved;
-  })(ctx);
+  if (conversation.antigravity === null) {
+    const checked = await checkModel(wanted);
+    if (!checked.ok) return { ...checked, exit: 2 };
+  }
+  const saved = await setModel(conversation, wanted);
+  return saved.ok ? ok(`model ${wanted} from the next request${await ollamaNote(wanted)}`) : saved;
+}
+
+async function modelPick(conversation: Conversation): Promise<Result<Choices>> {
+  if (conversation.antigravity !== null) {
+    const offered = await subscriptionModels(conversation.antigravity);
+    return offered.ok ? ok({ title: MODEL_PICK, choices: offered.data }) : offered;
+  }
+  const model = await modelOf(conversation);
+  const offered: Result<Choice<string>[]> = modelNameProblem(model) === null ? await modelChoices(model) : fail(`${JSON.stringify(model)} is not a model`);
+  if (offered.ok) return ok({ title: MODEL_PICK, choices: offered.data });
+  const every = await everyModelChoice(model);
+  return every.length > 0 ? ok({ title: `switch model   (${JSON.stringify(model)} cannot be used)`, choices: every }) : offered;
 }
 
 async function effortCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
   const level = one(args);
   if (level.length === 0) return fail("usage: effort <level|default>");
   return withConversation(async conversation => {
+    if (conversation.antigravity !== null) return fail("Google manages reasoning effort for this chat. Use /model to choose a model.");
     const model = await modelOf(conversation);
+    const refused = unsupported(model, "effort");
+    if (refused !== null) return fail(refused);
     await learnModel(model);
     const saved = await setEffort(conversation, level);
     return saved.ok ? ok(`effort for ${model}: ${level} from the next request`) : saved;
@@ -64,16 +110,51 @@ async function fastCommand(args: string[], ctx: CommandContext): Promise<Result<
   const arg = one(args);
   if (arg !== "on" && arg !== "off") return fail("usage: fast on|off");
   return withConversation(async conversation => {
+    if (conversation.antigravity !== null) return fail("Google manages speed for this chat. Use /model to choose a model.");
     const model = await modelOf(conversation);
+    const refused = unsupported(model, "fast");
+    if (refused !== null) return fail(refused);
     await learnModel(model);
     const saved = await setFast(conversation, arg === "on");
     return saved.ok ? ok(`fast for ${model}: ${arg} from the next request`) : saved;
   })(ctx);
 }
 
+async function signInSubscription(name: string, existingOnly: boolean, ctx: CommandContext): Promise<Result<string>> {
+  const conversation = await ctx.conversation();
+  if (conversation.ok) {
+    const ready = await checkAntigravityDaemon(conversation.data.id, true);
+    if (!ready.ok) return ready;
+  }
+  const selected = await selectAntigravityProfile(name, existingOnly, async (profile, switching) => {
+    if (switching) {
+      ctx.write(`Choose the Google account for gemini:${profile}.`);
+      const loggedOut = await logoutAntigravity(ctx.signal, process.env.PATH ?? "");
+      if (!loggedOut.ok) return loggedOut;
+    }
+    const remote = [process.env.SSH_CONNECTION, process.env.SSH_TTY].some(value => value !== undefined && value.length > 0);
+    if (remote) {
+      ctx.write(`Follow Google’s terminal sign-in for gemini:${profile}.`);
+      return runAntigravity("login", ctx.handOver, process.env.PATH ?? "", null);
+    }
+    ctx.write(`Waiting for Google sign-in for gemini:${profile}. If a browser opens, choose the account you want to use.`);
+    return loginAntigravityBrowser(ctx.signal, process.env.PATH ?? "");
+  }, ctx.signal);
+  if (!selected.ok) return selected;
+  const profile = selected.data;
+  const id = `gemini:${profile}`;
+  if (!conversation.ok) return ok(`saved ${id}. Select /accounts ${id} inside a chat.`);
+  const ready = await checkAntigravityDaemon(conversation.data.id, true);
+  if (!ready.ok) return fail(`${id} is saved. ${ready.error} Then select /accounts ${id}.`);
+  const used = await selectSubscription(conversation.data, profile, ctx.signal);
+  if (!used.ok) return fail(`${id} is saved. ${used.error}`);
+  return ok(`${existingOnly ? "using" : "signed in to Google and saved"} ${id} for this chat.${used.data} /model lists available models.`);
+}
+
 async function accountsCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
   const id = one(args);
   if (id.length === 0) return fail("usage: accounts <account>");
+  if (id.startsWith("gemini:")) return signInSubscription(id.slice("gemini:".length), true, ctx);
   return withConversation(async conversation => {
     const found = (await accounts()).find(a => a.ok && a.id === id);
     if (found === undefined) return fail(`no account ${id}; accounts lists them`);
@@ -82,22 +163,74 @@ async function accountsCommand(args: string[], ctx: CommandContext): Promise<Res
   })(ctx);
 }
 
-async function loginCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
-  const request = parseLogin(args);
-  if (!request.ok) return request;
-  const { provider, profile } = request.data;
+const LOGOUT_USAGE = "usage: /logout gemini [name] | /logout openrouter|openai|anthropic <name> (API-key accounts) | /logout ollama <name>";
+
+async function logoutCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
+  const [provider, name] = args;
+  if ((provider === "openrouter" || provider === "openai" || provider === "anthropic" || provider === "ollama") && name !== undefined && args.length === 2) {
+    const removed = await forgetApiKey(provider, name);
+    return removed.ok ? removed : fail(`${removed.error}. ${LOGOUT_USAGE}`);
+  }
+  if (provider !== "gemini" || args.length > 2) return fail(LOGOUT_USAGE);
+  const chat = await ctx.conversation();
+  return forgetAntigravityProfile(name ?? null, chat.ok ? chat.data.antigravity?.profile ?? null : null, () => logoutAntigravity(ctx.signal, process.env.PATH ?? ""), ctx.signal);
+}
+
+function subscriptionProfiles(provider: ProviderName): string[] {
+  switch (provider) {
+    case "anthropic": return claudeProfiles();
+    case "openai": return codexProfiles();
+    case "openrouter": case "ollama": return [];
+  }
+}
+
+async function saveKey(request: KeyLogin, ctx: CommandContext): Promise<Result<null>> {
+  const id = `${request.provider}:${request.profile}`;
+  if (subscriptionProfiles(request.provider).includes(request.profile)) return fail(`${id} is a subscription sign-in; choose another name for the API key.`);
+  const typed = await ctx.secret(`API key for ${id}: `);
+  if (!typed.ok) return typed;
+  ctx.write(`Checking the API key for ${id}…`);
+  return saveApiKey(request.provider, request.profile, typed.data, fetch, ctx.signal);
+}
+
+async function saveServer(request: OllamaLogin, ctx: CommandContext): Promise<Result<string>> {
+  const id = `ollama:${request.profile}`;
+  const typed = request.url !== null ? ok(request.url) : await ctx.input(`Ollama server address for ${id}: `, OLLAMA_DEFAULT_URL);
+  if (!typed.ok) return typed;
+  ctx.write(`Checking Ollama for ${id}…`);
+  const saved = await saveOllama(request.profile, typed.data, fetch, ctx.signal);
+  return saved.ok ? ok(`${saved.data.url}, ${String(saved.data.models)} installed model${saved.data.models === 1 ? "" : "s"}`) : saved;
+}
+
+async function useSignedIn(provider: ProviderName, profile: string, saved: string, ctx: CommandContext): Promise<Result<string>> {
   const id = `${provider}:${profile}`;
-  const signed = await signIn(request.data, { write: ctx.write, openBrowser: ctx.openBrowser, ...(ctx.signal === null ? {} : { signal: ctx.signal }) });
-  if (!signed.ok) return signed;
   const conversation = await ctx.conversation();
   if (!conversation.ok) {
-    await saveConfig(provider === "anthropic" ? { account: profile === "default" ? "" : profile } : { openaiAccount: profile === "default" ? "" : profile });
-    return ok(`${id} signed in`);
+    await saveConfig(accountPatch(provider, profile));
+    return ok(`${id} ${saved}`);
   }
   const account: Account | undefined = (await accounts()).find(a => a.provider === provider && a.profile === profile);
   if (account === undefined || !account.ok) return fail(`signed in to ${id}, but it does not show as signed in yet`);
   const used = await useAccount(conversation.data, account);
   return used.ok ? ok(`signed in to ${id}; ${used.data.note}`) : used;
+}
+
+async function loginCommand(args: string[], ctx: CommandContext): Promise<Result<string>> {
+  const request = parseLogin(args);
+  if (!request.ok) return request;
+  if (request.data.provider === "gemini") return signInSubscription(request.data.profile, false, ctx);
+  if (request.data.provider === "ollama") {
+    const server = await saveServer(request.data, ctx);
+    return server.ok ? useSignedIn("ollama", request.data.profile, `saved (${server.data})`, ctx) : server;
+  }
+  const { provider, profile } = request.data;
+  const id = `${provider}:${profile}`;
+  const keyed = "apiKey" in request.data;
+  if (!keyed && provider !== "openrouter" && apiKeyProfiles(provider).includes(profile)) return fail(`${id} is an API-key account; /logout ${provider} ${profile} first or choose another name.`);
+  const signed = "apiKey" in request.data ? await saveKey(request.data, ctx)
+    : await signIn(request.data, { write: ctx.write, openBrowser: ctx.openBrowser, ...(ctx.signal === null ? {} : { signal: ctx.signal }) });
+  if (!signed.ok) return signed;
+  return useSignedIn(provider, profile, keyed ? "API key saved" : "signed in", ctx);
 }
 
 const VIEW_CLEAR = z.object({ head: z.string().nullable(), at: z.number() });
@@ -118,38 +251,59 @@ async function clearView(conversation: string): Promise<void> {
 
 const turning = async (conversation: string): Promise<boolean> => (await readStatus(conversation).catch(() => null))?.state === "turn";
 
-const pick = (choices: (ctx: CommandContext) => Promise<Result<Choices>>): Ask => ({ kind: "pick", choices });
+const pick = (choices: (ctx: CommandContext) => Promise<Result<Choices>>): Ask => ({ kind: "pick", choices, bare: "choices" });
 
 export const COMMANDS: CoreCommand[] = [
-  { name: "model", args: "[model]", description: "switch the chat's model", scoped: true, run: setModelCommand,
-    ask: pick(withConversation(async conversation => {
-      const offered = await modelChoices(await modelOf(conversation));
-      return offered.ok ? ok({ title: "switch model   (/accounts for another provider)", choices: offered.data }) : offered;
-    })) },
+  { name: "model", args: "[model|list [text]]", description: "switch the chat's model; list shows the available models", scoped: true, run: setModelCommand,
+    ask: { kind: "pick", choices: withConversation(modelPick), bare: "run" } },
   { name: "effort", args: "[level|default]", description: "set the reasoning effort for the chat's model", scoped: true, run: effortCommand,
     ask: pick(withConversation(async conversation => {
+      if (conversation.antigravity !== null) return fail("Google manages reasoning effort for this chat. Use /model to choose a model.");
       const model = await modelOf(conversation);
+      const refused = unsupported(model, "effort");
+      if (refused !== null) return fail(refused);
       await learnModel(model);
       return ok({ title: `effort for ${model}   (/effort <level|default> sets directly)`, choices: effortChoices(model, conversation.effort) });
     })) },
   { name: "fast", args: "[on|off]", description: "turn fast mode on or off for the chat's model", scoped: true, run: fastCommand,
     ask: pick(withConversation(async conversation => {
+      if (conversation.antigravity !== null) return fail("Google manages speed for this chat. Use /model to choose a model.");
       const model = await modelOf(conversation);
+      const refused = unsupported(model, "fast");
+      if (refused !== null) return fail(refused);
       await learnModel(model);
       return ok({ title: `fast mode for ${model}   (/fast on|off sets directly)`, choices: fastChoices(conversation.fast).map(c => ({ ...c, value: c.value ? "on" : "off" })) });
     })) },
-  { name: "accounts", args: "[account]", description: "use a signed-in account for the chat (its provider's account is global); without one, list them", scoped: true, run: accountsCommand,
+  { name: "accounts", args: "[account]", description: "list saved accounts, or select one for its provider", scoped: true, run: accountsCommand,
     ask: pick(async ctx => {
       const conversation = await ctx.conversation();
-      const listed = await accountChoices(conversation.ok ? await modelOf(conversation.data) : (await loadConfig()).model);
+      const listed = await accountChoices(conversation.ok ? await modelOf(conversation.data) : (await loadConfig()).model, conversation.ok ? conversation.data.antigravity : null);
       if (listed.length === 0) return fail("no accounts; login signs in");
-      return ok({ title: "accounts: enter uses one for this chat", choices: listed.map(c => ({ ...c, value: c.value.id })) });
+      return ok({ title: "accounts: enter selects an account", choices: listed });
     }) },
-  { name: "login", args: "anthropic|openai [profile] [--import]", description: "sign in to a provider in the browser (--import takes Claude Code's or Codex's sign-in) and use it for the chat", scoped: true, run: loginCommand,
-    ask: pick(async () => ok({ title: "sign in   (/login <provider> [profile] [--import] sets directly)", choices: [
+  { name: "login", args: "gemini <name> | openai|anthropic [name] [--import|--key] | openrouter [name] [--key] | ollama [name] [--url <address>]", description: "sign in to Anthropic, OpenAI, Google or OpenRouter, save an Anthropic, OpenAI or OpenRouter API key, or add a local Ollama server", scoped: true, run: loginCommand,
+    ask: pick(async () => ok({ title: "sign in   (/login <provider> [name])", choices: [
       { value: "anthropic", label: "anthropic ", detail: "claude subscription", current: false },
       { value: "openai", label: "openai    ", detail: "chatgpt / codex subscription", current: false },
+      { value: "gemini", label: "gemini    ", detail: "Google account for Gemini", current: false },
+      { value: "openrouter", label: "openrouter", detail: "OpenRouter account", current: false },
+      { value: "anthropic --key", label: "anthropic ", detail: "API key", current: false },
+      { value: "openai --key", label: "openai    ", detail: "API key", current: false },
+      { value: "openrouter --key", label: "openrouter", detail: "API key", current: false },
+      { value: "ollama", label: "ollama    ", detail: "models installed on this device (Ollama)", current: false },
     ] })) },
+  { name: "logout", args: "gemini [name] | openrouter|openai|anthropic|ollama <name>", description: "sign out of Google, forget a saved Google account label, or remove an API-key or Ollama account", scoped: true, ask: null, run: logoutCommand },
+  { name: "gemini", args: "", description: "open Google’s CLI in the current project", scoped: true, ask: null,
+    run: async (_args, ctx) => {
+      const chat = await ctx.conversation();
+      const subscription = chat.ok ? chat.data.antigravity : null;
+      if (subscription !== null) {
+        const active = await checkAntigravityProfile(subscription.profile);
+        if (!active.ok) return active;
+      }
+      const session = await runAntigravity("chat", ctx.handOver, process.env.PATH ?? "", subscription?.model ?? null);
+      return session.ok ? ok("back from Gemini") : session;
+    } },
   { name: "mux", args: "[runner]", description: "choose where new agents start (plain or a runner plugin); running ones stay", scoped: true,
     run: async (args, ctx) => withConversation(async conversation => {
       const name = one(args);
@@ -178,6 +332,7 @@ export const COMMANDS: CoreCommand[] = [
     }) },
   { name: "compact", args: "", description: "compact the chat's context now", scoped: true, ask: null,
     run: async (_args, ctx) => withConversation(async (conversation, c) => {
+      if (conversation.antigravity !== null) return fail("Google manages this chat’s native context.");
       await compactNow(conversation.id);
       const started = await c.ensureDaemon(conversation.id);
       return started.ok ? ok("compacting…") : fail(`daemon: ${started.error}`);
@@ -195,6 +350,8 @@ export const COMMANDS: CoreCommand[] = [
       await cancel(conversation.id);
       return ok("cancelling…");
     })(ctx) },
+  { name: "reload", args: "", description: "reload the chat's plugins: its plugin host restarts at once with the installed plugin code, watchers and tabs; turns, inbox, memory and agents keep running", scoped: true, ask: null,
+    run: async (_args, ctx) => withConversation(async (conversation, c) => reloadDaemon(conversation.id, c.ensureDaemon))(ctx) },
   { name: "kill", args: "", description: "stop the chat's turn and every agent it runs (the TUI's second Ctrl+C: it does it for every open chat, then quits)", scoped: true, ask: null,
     run: async (_args, ctx) => withConversation(async (conversation, c) => {
       if (await turning(conversation.id)) await cancel(conversation.id).catch(() => undefined);
@@ -228,13 +385,7 @@ export function commandUsage(c: CoreCommand): string {
 export type PluginCommand = { plugin: string; name: string; description: string };
 
 export async function pluginCommands(conversation: string): Promise<PluginCommand[]> {
-  const { uis } = await enabledUis(conversation);
-  const seen = new Set(COMMANDS.map(c => c.name));
-  const out: PluginCommand[] = [];
-  for (const { name, ui } of uis) for (const c of ui.commands) {
-    if (seen.has(c.name)) continue;
-    seen.add(c.name);
-    out.push({ plugin: name, name: c.name, description: c.description });
-  }
-  return out;
+  const registry = await hostRegistry(conversation);
+  if (!registry.ok) return [];
+  return enabledOf(registry.data).flatMap(plugin => plugin.manifest.contributes.commands.map(c => ({ plugin: plugin.name, name: c.name, description: c.description })));
 }

@@ -1,20 +1,25 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { paths, saveConfig } from "../config";
+import type { Account } from "../api/auth/accounts";
+import { saveApiKey } from "../api/auth";
+import { selectAntigravityProfile } from "../api/auth/antigravity-profiles";
+import { defaults, fail, ok, paths, saveConfig } from "../config";
 import { tempHome } from "../test/home";
-import { ensureBubble, writeNode } from "./bubbles";
+import { ensureBubble, ensureDataDirs, pluginData, writeNode } from "./bubbles";
 import { cleanStorage } from "./clean";
-import { createConversation, deleteConversation, listConversations, readConversation } from "./conversations";
+import { conversationRemains, createConversation, deleteConversation, listConversations, markDeleting, readConversation, saveConversation } from "./conversations";
+import { ensureDaemon, say } from "./daemon/client";
+import { runDaemon } from "./daemon/daemon";
 import { INPUT_HISTORY_LIMIT, readInputHistory, recordInput, remember } from "./input-history";
 import { removeConversation } from "./lifecycle";
 import { definePlugin, noHooks, registerBuiltins } from "./plugins";
 import { archiveDue, purgeExpired } from "./retention";
 import { isRepository, pruneWorktrees } from "./runner/worktree";
-import { requestSettings } from "./session";
-import { effortChoices, fastChoices, recentModels, setEffort, setFast, setModel } from "./settings";
+import { requestSettings, resolveModel } from "./session";
+import { effortChoices, fastChoices, recentModels, selectedAccount, selectSubscription, setEffort, setFast, setModel, useAccount } from "./settings";
 import { archiveItems, restoreItems, shelfEntry } from "./shelf";
 import { setTrust, trustState } from "./trust";
 
@@ -24,13 +29,50 @@ describe("conversation records", () => {
     await mkdir(paths.conversation(id), { recursive: true });
     await Bun.write(paths.meta(id), JSON.stringify({ id, name: "old", directory: "/work/old", bubble: null, model: null, createdAt: "2026-11-22T23:15:58.179Z" }));
     const read = await readConversation(id);
-    expect(read).toEqual({ id, name: "old", directory: "/work/old", bubble: null, noBubble: false, model: null, effort: null, fast: false, createdAt: "2026-11-22T23:15:58.179Z" });
+    expect(read).toEqual({ id, name: "old", directory: "/work/old", bubble: null, noBubble: false, model: null, antigravity: null, effort: null, fast: false, createdAt: "2026-11-22T23:15:58.179Z" });
     expect((await listConversations()).map(c => c.id)).toContain(id);
   });
 });
 
 describe("a chat's model, effort and fast mode", () => {
   const home = tempHome("settings");
+
+  test("an agent follows the chat's model with its effort and fast mode unless it was given its own model or effort", async () => {
+    const catalog = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+      async () => Response.json({ error: "offline" }, { status: 503 }),
+      { preconnect: fetch.preconnect },
+    ));
+    try {
+      const accepted = async (): Promise<Response> => Response.json({ data: [] });
+      expect(await saveApiKey("anthropic", "work", "sk-ant-test", accepted, null)).toEqual(ok(null));
+      expect(await saveApiKey("openrouter", "work", "sk-or-test", accepted, null)).toEqual(ok(null));
+      await saveConfig({ account: "work", openrouterAccount: "work" });
+      const chat = await createConversation(home.path(), null);
+      const effort = await setEffort({ ...chat, model: "claude-opus-5-5" }, "xhigh");
+      if (!effort.ok) throw new Error(effort.error);
+      const tuned = await setFast(effort.data, true);
+      if (!tuned.ok) throw new Error(tuned.error);
+      const chosen = await setModel(tuned.data, "claude-opus-5-5");
+      if (!chosen.ok) throw new Error(chosen.error);
+      const resolved = async (model: string | null, level: string | null) => {
+        const result = await resolveModel(chat.id, model, level);
+        if (!result.ok) throw new Error(result.error);
+        return { model: result.data.model, account: result.data.provider.account, settings: result.data.settings };
+      };
+      const cases: { model: string | null; effort: string | null; expected: Awaited<ReturnType<typeof resolved>> }[] = [
+        { model: null, effort: null, expected: { model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "xhigh", fast: true } } },
+        { model: "claude-opus-5-5", effort: null, expected: { model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "xhigh", fast: true } } },
+        { model: null, effort: "low", expected: { model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "low", fast: true } } },
+        { model: "claude-sonnet-5-5", effort: null, expected: { model: "claude-sonnet-5-5", account: "anthropic:work", settings: null } },
+        { model: "claude-sonnet-5-5", effort: "high", expected: { model: "claude-sonnet-5-5", account: "anthropic:work", settings: { effort: "high" } } },
+        { model: "anthropic/claude-sonnet-4.5", effort: null, expected: { model: "anthropic/claude-sonnet-4.5", account: "openrouter:work", settings: null } },
+      ];
+      for (const c of cases) expect(await resolved(c.model, c.effort)).toEqual(c.expected);
+    } finally {
+      catalog.mockRestore();
+      await saveConfig({ account: defaults.account, openrouterAccount: defaults.openrouterAccount });
+    }
+  });
 
   test("choices mark the chat's current value, default when nothing is saved", () => {
     expect(effortChoices("claude-opus-5-5", null).filter(c => c.current).map(c => c.value)).toEqual(["default"]);
@@ -203,5 +245,98 @@ describe("removing a conversation", () => {
     const removed = await removeConversation(conversation.id, () => {});
     expect(removed).toEqual({ ok: true, data: null });
     expect(await readConversation(conversation.id)).toBeNull();
+  });
+
+  test("a chat being deleted leaves the lists, takes no message and gets no daemon; once removed, nothing brings its folder back", async () => {
+    const chat = await createConversation(join(home.path(), "doomed-project"), "doomed");
+    expect((await pluginData(chat.id, "notes", "conversation")).ok).toBe(true);
+    mkdirSync(join(paths.worktrees(chat.id), "branch"), { recursive: true });
+    expect(await markDeleting(chat.id)).toEqual(ok(null));
+
+    expect((await listConversations()).map(c => c.id)).not.toContain(chat.id);
+    expect(await ensureDaemon(chat.id, null)).toEqual(fail(`conversation ${chat.id} is being deleted`));
+    await expect(say(chat.id, "hello", [], "steer")).rejects.toThrow("doomed is being deleted and takes no messages");
+    const logged: string[] = [];
+    expect(await runDaemon({ conversation: chat.id, run: "run-1", exitWhenIdle: true, model: null, log: text => { logged.push(text); } })).toBe(1);
+    expect(logged).toEqual([`conversation ${chat.id} is being deleted\n`]);
+    expect([paths.runs(chat.id), paths.inboxes(chat.id), paths.daemon(chat.id)].filter(path => existsSync(path))).toEqual([]);
+
+    expect(await removeConversation(chat.id, () => {})).toEqual(ok(null));
+    expect(await conversationRemains(chat.id)).toEqual([]);
+    const missing = fail(`no conversation ${chat.id}`);
+    expect(await ensureDataDirs(chat.id)).toEqual(missing);
+    for (const scope of ["conversation", "bubble", "global"] as const) expect(await pluginData(chat.id, "notes", scope)).toEqual(missing);
+    expect(await ensureDaemon(chat.id, null)).toEqual(missing);
+    await expect(say(chat.id, "hello", [], "steer")).rejects.toThrow(missing.error);
+    expect(await removeConversation(chat.id, () => {})).toEqual(missing);
+    expect(existsSync(paths.conversation(chat.id))).toBe(false);
+  });
+
+  test("a removal that fails says what is left and how to finish; the chat stays out of the lists, and deleting it again finishes", async () => {
+    const chat = await createConversation(join(home.path(), "stuck-project"), "stuck");
+    const locked = join(paths.logs(chat.id), "locked");
+    mkdirSync(locked, { recursive: true });
+    writeFileSync(join(locked, "agent.log"), "still open");
+    mkdirSync(join(paths.worktrees(chat.id), "branch"), { recursive: true });
+    chmodSync(locked, 0o500);
+    const failed = await removeConversation(chat.id, () => {}).finally(() => { chmodSync(locked, 0o700); });
+    expect(failed.ok ? "" : failed.error).toStartWith(`chat folder left; finish with: orca delete --conversation ${chat.id} (`);
+    expect(await conversationRemains(chat.id)).toEqual(["chat folder"]);
+    expect((await listConversations()).map(c => c.id)).not.toContain(chat.id);
+    expect((await ensureDaemon(chat.id, null)).ok).toBe(false);
+
+    expect(await removeConversation(chat.id, () => {})).toEqual(ok(null));
+    expect(await conversationRemains(chat.id)).toEqual([]);
+  });
+});
+
+describe("Google subscription settings", () => {
+  const home = tempHome("antigravity-settings");
+
+  test("choosing an API account restores the conversation’s previous API model and settings", async () => {
+    const initial = await createConversation(home.path(), "switch back");
+    const apiChat = { ...initial, model: "claude-sonnet-5-5", effort: "high", fast: false };
+    const subscription = { ...apiChat, antigravity: { profile: "work", model: "sample-low" } };
+    await saveConversation(subscription);
+    const account: Account = { provider: "anthropic", profile: "claude-work", id: "anthropic:claude-work", ok: true, active: false, source: "Claude subscription" };
+    const result = await useAccount(subscription, account);
+    expect(result.ok && result.data.conversation).toEqual(apiChat);
+    expect(await readConversation(initial.id)).toEqual(apiChat);
+    expect(await selectedAccount(apiChat.model)).toEqual({ provider: "anthropic", profile: "claude-work" });
+  });
+
+  test("Gemini reconciliation preserves concurrent chat changes and a newer model choice", async () => {
+    const bin = mkdtempSync(join(home.path(), "agy-"));
+    const started = join(bin, "started");
+    const release = join(bin, "release");
+    writeFileSync(join(bin, "agy"), `#!${process.execPath}
+import { existsSync, writeFileSync } from "node:fs";
+if (process.argv[2] !== "models") process.exit(1);
+if (!existsSync(${JSON.stringify(started)})) {
+  writeFileSync(${JSON.stringify(started)}, "");
+  while (!existsSync(${JSON.stringify(release)})) await Bun.sleep(10);
+}
+console.log("current-model\\tCurrent model");
+`, { mode: 0o700 });
+    const before = process.env.PATH;
+    const chat = { ...await createConversation(home.path(), "before"), antigravity: { profile: "work", model: "retired-model" } };
+    await saveConversation(chat);
+    try {
+      process.env.PATH = bin + ":" + (before ?? "");
+      expect(await selectAntigravityProfile("work", false, async () => ok(null), null)).toEqual(ok("work"));
+      const pending = selectSubscription(chat, "work", null);
+      for (let i = 0; i < 100 && !existsSync(started); i++) await Bun.sleep(10);
+      expect(existsSync(started)).toBe(true);
+      await saveConversation({ ...chat, name: "renamed" });
+      const changed = await setModel(chat, "current-model");
+      expect(changed.ok && changed.data.name).toBe("renamed");
+      writeFileSync(release, "");
+      const result = await pending;
+      expect(result.ok ? "unexpected success" : result.error).toContain("Kept the newer selection");
+      expect(await readConversation(chat.id)).toEqual({ ...chat, name: "renamed", antigravity: { profile: "work", model: "current-model" } });
+    } finally {
+      writeFileSync(release, "");
+      if (before === undefined) delete process.env.PATH; else process.env.PATH = before;
+    }
   });
 });

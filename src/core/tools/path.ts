@@ -1,6 +1,7 @@
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { errorCode, fail, ok, paths, type Result } from "../../config";
+import { builtinSkillsDir } from "../builtin-skills";
 import type { ToolContext } from "./registry";
 
 const BUILTIN_PLUGINS = resolve(import.meta.dir, "../../plugins");
@@ -14,7 +15,7 @@ export async function filePath(input: unknown, ctx: ToolContext, writing = false
   if (stat !== null && stat.isSymbolicLink()) return fail("use the resolved file path, not a symlink");
   const canonical = stat !== null ? await realpath(path) : join(await realpath(dirname(path)), path.slice(dirname(path).length + 1));
   const roots = [await realpath(ctx.cwd)];
-  if (!writing) for (const dir of [paths.conversation(ctx.conversation), paths.globalData, paths.bubbles, paths.skills, paths.plugins, BUILTIN_PLUGINS]) {
+  if (!writing) for (const dir of [paths.conversation(ctx.conversation), paths.globalData, paths.bubbles, paths.skills, builtinSkillsDir(), paths.plugins, BUILTIN_PLUGINS]) {
     const resolved = await realpath(dir).catch(unlessMissing);
     if (resolved !== null) roots.push(resolved);
   }

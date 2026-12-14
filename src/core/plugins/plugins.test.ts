@@ -1,28 +1,34 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { item, pluginContext, present, toolContext } from "orca/plugin/testing";
+import { item, pluginContext, present, recordingHost, toolContext } from "orca/plugin/testing";
 import { z } from "zod";
-import { defineEvent, defineService, linksFor, listen } from ".";
+import { defineService, linksFor } from ".";
 import { paths, saveConfig } from "../../config";
 import { fakeProvider } from "../../test/fake-provider";
 import { tempHome } from "../../test/home";
 import background from "../../test/plugins/example/background";
 import plugin from "../../test/plugins/example/index";
 import ui from "../../test/plugins/example/ui";
-import { ensureBubble, setBubblePlugin } from "../bubbles";
+import { EXAMPLE } from "../../test/plugins";
+import { drainEvents } from "../events";
+import { ensureBubble, setBehavior, setBubblePlugin } from "../bubbles";
+import { rolePrompt } from "../prompt";
+import { addUserPrompt, composeSystem, ensureUserPrompt, migrateUserBehavior, readUserPrompt, USER_PROMPT_HEADER } from "../system-prompt";
 import { createConversation } from "../conversations";
 import { pending } from "../inbox";
 import { newRun, writeRun } from "../runner/runs";
 import { bash } from "../tools/bash";
+import { contextMessages, openTranscript } from "../transcript";
 import type { Tool, ToolContext } from "../tools/registry";
 import { assemble } from "./assemble";
+import { beforeTool } from "../loop/hooks";
 import { backgroundContext } from "./context";
 import { enabledNames } from "./enable";
 import { availablePlugins, pluginHash, registerBuiltins } from "./loader";
 import { noLinks } from "./testing";
-import { definePlugin, noHooks, type Plugin } from "./types";
+import { definePlugin, noHooks, on, type Plugin } from "./types";
 
 describe("loading and enabling plugins", () => {
   const home = tempHome("plugins");
@@ -56,7 +62,7 @@ describe("loading and enabling plugins", () => {
       await saveConfig({ plugins: ["rep"] });
       const c = await createConversation(home.path(), "b");
       const worker = await assembled({ conversation: c.id, agent: "worker-x", bundle: "worker", branch: null, cwd: home.path(), directory: home.path(), trusted: false });
-      expect(worker.tools.find(t => t.spec.name === "bash")?.spec).toBe(replacing.tools[0]?.tool.spec);
+      expect(worker.tools.find(t => t.spec.name === "bash")?.spec).toEqual(replacing.tools[0]?.tool.spec);
       expect(worker.tools.map(t => t.spec.name)).not.toContain("extra");
       expect(worker.system).toContain("[rep] use the new bash");
       expect(worker.system).toContain("Plugins on in this bubble (1; the user turns them on or off with Ctrl+P):\n\n- rep: rep");
@@ -66,6 +72,97 @@ describe("loading and enabling plugins", () => {
       const scout = await assembled({ conversation: c.id, agent: "scout-y", bundle: "scout", branch: null, cwd: home.path(), directory: home.path(), trusted: false });
       expect(scout.plugins).toEqual([]);
       expect(scout.system).toBe("scout things");
+    });
+
+    test("the system prompt is the built-in prompt, then system-prompt.md, then behavior lines, then plugin lines", async () => {
+      const prompting = shell("say", { prompt: [{ role: "worker", text: "plugin line" }] });
+      registerBuiltins([{ name: "say", dir: "/x/say", index: async () => ({ default: prompting }), ui: null, background: null }]);
+      await saveConfig({ plugins: ["say"] });
+      const c = await createConversation(home.path(), "order");
+      const ensured = await ensureBubble(c.id);
+      if (!ensured.ok) throw new Error(ensured.error);
+      const at = new Date().toISOString();
+      await setBehavior({ kind: "bubble", bubble: ensured.data.id }, { key: "b", text: "bubble behavior line", confidence: "tentative", source: "", quote: "", at });
+      await ensureUserPrompt();
+      expect(await Bun.file(paths.systemPrompt).text()).toBe(USER_PROMPT_HEADER);
+      await ensureUserPrompt();
+      const added = await addUserPrompt("user prompt line");
+      expect(added.ok).toBe(true);
+      const worker = await assembled({ conversation: c.id, agent: "worker-o", bundle: "worker", branch: null, cwd: home.path(), directory: home.path(), trusted: false });
+      const system = await composeSystem(c.id, worker.parts);
+      const order = [rolePrompt("worker"), "- user prompt line", "- bubble behavior line (tentative)", "[say] plugin line"].map(part => system.indexOf(part));
+      expect(order.every(index => index >= 0)).toBe(true);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+      expect(system.startsWith(rolePrompt("worker"))).toBe(true);
+      expect(system).not.toContain("<!--");
+    });
+
+    describe("moving old user behavior into system-prompt.md", () => {
+      const old = (): string => join(paths.root, "behavior.json");
+      const row = (text: string, extra: Record<string, string> = {}) => ({ key: text.slice(0, 8), text, confidence: "explicit", source: "m-1", quote: "", at: "2026-12-02T10:00:00Z", ...extra });
+      const fresh = async (rows: unknown): Promise<void> => {
+        rmSync(paths.systemPrompt, { force: true });
+        await ensureUserPrompt();
+        for (const name of readdirSync(paths.root).filter(n => n.startsWith("behavior.json"))) rmSync(join(paths.root, name), { force: true });
+        writeFileSync(old(), typeof rows === "string" ? rows : JSON.stringify(rows));
+      };
+
+      test("each line is appended once with source and date, and the file is kept as a backup", async () => {
+        await fresh([row("already here"), row("new rule", { source: "m-2", quote: "say it" }), row("new rule")]);
+        await addUserPrompt("already here");
+        expect(await migrateUserBehavior()).toEqual({ ok: true, data: 1 });
+        const text = await Bun.file(paths.systemPrompt).text();
+        expect(text).toContain("- new rule <!-- source: \"say it\", 2026-12-02 -->");
+        expect(text.split("already here").length).toBe(2);
+        expect(existsSync(old())).toBe(false);
+        expect(existsSync(`${old()}.migrated`)).toBe(true);
+        expect(await migrateUserBehavior()).toEqual({ ok: true, data: 0 });
+      });
+
+      test("a rule that is only part of an existing line, or of the header, is still added", async () => {
+        await fresh([row("Never relay pr-watch alerts"), row("orca")]);
+        await addUserPrompt("Never relay pr-watch alerts in chat; handle them silently");
+        expect(await migrateUserBehavior()).toEqual({ ok: true, data: 2 });
+        const rules = (await readUserPrompt()).split("\n").map(line => line.trim());
+        expect(rules).toContain("- Never relay pr-watch alerts");
+        expect(rules).toContain("- orca");
+      });
+
+      test("comment markers in the text and source cannot close the comment early", async () => {
+        await fresh([row("use --force <!-- not --> here", { quote: "a -->> b -- c" }), row("second", { source: "x--->y" })]);
+        expect(await migrateUserBehavior()).toEqual({ ok: true, data: 2 });
+        const file = await Bun.file(paths.systemPrompt).text();
+        const added = file.split("\n").filter(line => line.startsWith("- "));
+        for (const line of added) expect(line.match(/<!--/g)?.length ?? 0).toBe(1);
+        for (const line of added) expect(line.match(/-->/g)?.length ?? 0).toBe(1);
+        expect((await readUserPrompt()).split("\n").map(line => line.trim())).toEqual(["- use --force <!- not -> here", "- second"]);
+      });
+
+      test("a malformed file is left in place and reported", async () => {
+        await fresh("{ not json");
+        const moved = await migrateUserBehavior();
+        expect(moved.ok).toBe(false);
+        expect(existsSync(old())).toBe(true);
+        await fresh([{ text: 3 }]);
+        expect((await migrateUserBehavior()).ok).toBe(false);
+        expect(existsSync(old())).toBe(true);
+      });
+
+      test("an existing backup is kept and the new file is moved beside it", async () => {
+        await fresh([row("later rule")]);
+        writeFileSync(`${old()}.migrated`, "[]");
+        expect(await migrateUserBehavior()).toEqual({ ok: true, data: 1 });
+        expect(existsSync(old())).toBe(false);
+        expect(await Bun.file(`${old()}.migrated`).text()).toBe("[]");
+        expect(readdirSync(paths.root).filter(name => name.startsWith("behavior.json.migrated-")).length).toBe(1);
+      });
+
+      test("two concurrent migrations append each line once", async () => {
+        await fresh([row("one"), row("two")]);
+        const results = await Promise.all([migrateUserBehavior(), migrateUserBehavior()]);
+        expect(results.map(r => r.ok ? r.data : -1).sort()).toEqual([0, 2]);
+        expect((await readUserPrompt()).split("\n").map(line => line.trim())).toEqual(["- one", "- two"]);
+      });
     });
 
     test.each([
@@ -99,17 +196,18 @@ describe("loading and enabling plugins", () => {
       expect((await availablePlugins(repo, true)).plugins.get("local")?.source).toBe("repo");
     });
 
-    test("a plugin's guard rule is assembled and enforced by bash beside the core table", async () => {
+    test("a plugin's guard rule runs in the plugin host as that plugin's tool.before on bash, after its own hooks, beside the core table that bash keeps", async () => {
       const guarded = shell("guarded", { guard: [{ id: "no-make", group: "efficiency", test: call => call.command?.program === "make", reason: "this repo builds with bun", suggest: () => "bun run build" }] });
       registerBuiltins([{ name: "guarded", dir: "/x/guarded", index: async () => ({ default: guarded }), ui: null, background: null }]);
       await saveConfig({ plugins: ["guarded"] });
       const c = await createConversation(home.path(), "g");
       const worker = await assembled({ conversation: c.id, agent: "worker-g", bundle: "worker", cwd: home.path(), directory: home.path(), trusted: false, branch: null });
-      expect(worker.guard.map(rule => rule.id)).toEqual(["no-make"]);
+      expect(worker.plugins.map(p => p.manifest.contributes.guard.map(rule => rule.id))).toEqual([["no-make"]]);
+      expect(await beforeTool(worker.hooks, "bash", { command: "make all" }, async () => false)).toEqual({ action: "block", reason: "blocked by plugin guarded: refused (no-make): this repo builds with bun. Use: bun run build" });
+      expect(await beforeTool(worker.hooks, "read", { path: "Makefile" }, async () => false)).toEqual({ action: "run", input: { path: "Makefile" } });
       const ctx: ToolContext = { conversation: c.id, agent: "worker-g", role: "worker", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: worker.guard,
         callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
         runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
-      await expect(bash.run({ command: "make all" }, ctx)).rejects.toMatchObject({ rule: "no-make", message: "refused (no-make): this repo builds with bun. Use: bun run build" });
       await expect(bash.run({ command: "sudo ls" }, ctx)).rejects.toMatchObject({ rule: "sudo" });
       expect(await bash.run({ command: "echo built" }, ctx)).toBe("built");
     });
@@ -138,16 +236,16 @@ describe("plugin links", () => {
     provides: [], uses: [], emits: [], on: [], ui: null, background: null });
   const sender = { ...base("sender"),
     provides: [defineService("echo", "returns its text", z.object({ text: z.string() }), async (input, ctx) => ({ ok: true, data: `${ctx.plugin} echoes ${input.text} for ${ctx.from}` }))],
-    emits: [defineEvent("ping", "a ping", z.object({ n: z.number() }))] };
-  const hearer = { ...base("hearer"), uses: ["sender"], on: [listen("sender/ping", z.object({ n: z.number() }), async (payload, ctx) => { heard.push(`${ctx.plugin} heard ${payload.n} from ${ctx.from}`); })] };
-  const broken = { ...base("broken"), on: [listen("sender/ping", z.object({ n: z.number() }), async () => { throw new Error("listener bug"); })] };
+  };
+  const hearer = { ...base("hearer"), uses: ["sender"], on: [on("example/pinned", async (pin, ctx) => { heard.push(`${ctx.plugin} heard ${pin.id} from ${ctx.from}`); })] };
+  const broken = { ...base("broken"), on: [on("example/pinned", async () => { throw new Error("listener bug"); })] };
   const builtin = (plugin: Plugin) => ({ name: plugin.name, dir: join(tmpdir(), plugin.name), index: async () => ({ default: plugin }), ui: null, background: null });
 
   test("plugins reach each other only through the core: services check their input, events reach every enabled listener, and nothing reaches a plugin that is off", async () => {
-    registerBuiltins([builtin(sender), builtin(hearer), builtin(broken), builtin(base("off"))]);
-    await saveConfig({ plugins: ["broken", "hearer", "sender"] });
+    registerBuiltins([builtin(sender), builtin(hearer), builtin(broken), builtin(base("off")), EXAMPLE]);
+    await saveConfig({ plugins: ["broken", "example", "hearer", "sender"] });
     const chat = await createConversation(mkdtempSync(join(tmpdir(), "orca-links-")), "chat");
-    const fromHearer = linksFor(chat.id, "hearer"), fromSender = linksFor(chat.id, "sender");
+    const fromHearer = linksFor(chat.id, "hearer"), fromExample = linksFor(chat.id, "example");
 
     expect(await fromHearer.call("sender", "echo", { text: "hi" })).toEqual({ ok: true, data: "sender echoes hi for hearer" });
     const bad = await fromHearer.call("sender", "echo", { text: 4 });
@@ -157,13 +255,14 @@ describe("plugin links", () => {
     const off = await fromHearer.call("off", "anything", {});
     expect(off.ok ? "" : off.error).toBe("plugin off is not on in this bubble");
 
-    expect(await fromSender.emit("ping", { n: 1 })).toEqual({ ok: true, data: 1 });
-    expect(heard).toEqual(["hearer heard 1 from sender"]);
-    const undeclared = await fromHearer.emit("ping", { n: 2 });
-    expect(undeclared.ok ? "" : undeclared.error).toBe("hearer does not declare the event ping");
-    const wrong = await fromSender.emit("ping", { n: "x" });
-    expect(wrong.ok).toBe(false);
+    expect(await fromExample.emit("example/pinned", { id: "p1", text: "hi", by: "user", total: 1 })).toEqual({ ok: true, data: null });
+    expect(await drainEvents(chat.id, null)).toEqual([{ event: "example/pinned", listeners: 2, boxed: false }]);
+    expect(heard).toEqual(["hearer heard p1 from example"]);
+    const undeclared = await fromHearer.emit("example/pinned", { id: "p2", text: "hi", by: "user", total: 1 });
+    expect(undeclared.ok ? "" : undeclared.error).toContain("hearer cannot send example/pinned");
+    expect(await drainEvents(chat.id, null)).toEqual([]);
     expect(heard.length).toBe(1);
+    registerBuiltins([]);
     await saveConfig({ plugins: [] });
   });
 });
@@ -182,6 +281,28 @@ describe("the example plugin end to end", () => {
     expect(await item(ui.counts, 0).count(pctx)).toBe(1);
     const bctx = backgroundContext(conversation.id, "example", home);
     expect(await present(background.memory, "memory").text(bctx)).toBe("- p1: ship on friday");
+  });
+
+  test("its tool's pin reaches its listener and a box in the chat from a worker's tool, and the tab's show action a box the model also reads", async () => {
+    registerBuiltins([EXAMPLE]);
+    await saveConfig({ plugins: ["example"] });
+    try {
+      const conversation = await createConversation(home, "cards");
+      const built = await assemble({ conversation: conversation.id, agent: "worker-w", bundle: "worker", branch: null, cwd: home, directory: home, trusted: false });
+      if (!built.ok) throw new Error(built.error);
+      const pin = present(built.data.tools.find(t => t.spec.name === "pin"), "pin tool");
+      expect(await pin.run({ action: "add", text: "ship on friday" }, toolContext(conversation.id, home, { agent: "worker-w" }))).toBe("pinned p1");
+      const recorded = recordingHost(pluginContext(conversation.id, "example", home, { links: linksFor(conversation.id, "example") }), { pick: null, input: null, confirm: true });
+      const show = present(item(ui.tabs, 0).actions.find(a => a.key === "c"), "show action");
+      await show.run({ id: "p1", name: "ship on friday", status: "worker-w", info: "", tone: "normal" }, recorded.host);
+      expect(recorded.notes).toEqual(["p1 shown in the chat"]);
+      const chat = openTranscript(paths.transcript(conversation.id, "orchestrator"));
+      expect(await drainEvents(conversation.id, chat)).toEqual([{ event: "example/pinned", listeners: 1, boxed: true }, { event: "example/shown", listeners: 0, boxed: true }]);
+      expect(await Bun.file(join(paths.data(conversation.id), "example", "heard.jsonl")).text()).toBe(`${JSON.stringify({ id: "p1", by: "worker-w" })}\n`);
+      const boxes = chat.all().flatMap(e => e.type === "block" ? [e] : []);
+      expect(boxes.map(b => [b.kind, b.title, b.model])).toEqual([["example/pinned", "pinned", null], ["example/shown", "shown by the user", "The user showed pin p1: ship on friday"]]);
+      expect(contextMessages(chat.all())).toEqual([{ role: "user", content: [{ type: "text", text: "[block from plugin example: shown by the user] The user showed pin p1: ship on friday" }] }]);
+    } finally { registerBuiltins([]); await saveConfig({ plugins: [] }); }
   });
 
   test("the beforeTool hook blocks an over-long pin", async () => {

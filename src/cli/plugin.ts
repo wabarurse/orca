@@ -7,26 +7,84 @@ import { fail, loadConfig, ok, parseJson, paths, saveConfig, type Result } from 
 import { ensureBubble, readBubble, setBubblePlugin, type Bubble } from "../core/bubbles";
 import { withStorageLock } from "../core/lock";
 import { trustState } from "../core/trust";
-import { conversationFor, listConversations, readConversation } from "../core/conversations";
+import { conversationFor, deleting, listConversations, readConversation } from "../core/conversations";
 import { availablePlugins, builtinPlugins, loadForCheck, pluginHash, repoPluginsDir, type LoadedPlugin } from "../core/plugins";
-import { pluginTemplate } from "./template";
+import { approvalProblem, manifestFolders, pluginRoots, type PluginSource } from "../core/plugins/loader";
+import { activationEvents, MANIFEST_FILE, readManifest, type Manifest } from "../core/host/manifest";
+import { contractSource } from "../core/host/contract";
+import { manifestTemplate, pluginTemplate } from "./template";
 
 type Out = (text: string) => void;
 type Ask = (question: string) => Promise<boolean>;
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 const APP_ROOT = resolve(import.meta.dir, "../..");
 const pluginApi = [join(APP_ROOT, "src/core/plugins/api.ts")], pluginTesting = [join(APP_ROOT, "src/core/plugins/api-testing.ts")];
-const pluginPaths = { "orca/plugin": pluginApi, "orca/plugin/testing": pluginTesting, "orca2/plugin": pluginApi, "orca2/plugin/testing": pluginTesting };
+const pluginPaths = { "orca/plugin": pluginApi, "orca/plugin/testing": pluginTesting, "orca2/plugin": pluginApi, "orca2/plugin/testing": pluginTesting, "orca/host": [join(APP_ROOT, "src/core/host/api.ts")] };
 
 function option(args: string[], flag: string): string | null {
   const at = args.indexOf(flag);
   return at === -1 ? null : args[at + 1] ?? null;
 }
 
+async function eventContracts(dir: string): Promise<string[]> {
+  const folders = [dir, ...(await readdir(paths.plugins).catch((): string[] => [])).map(name => join(paths.plugins, name)), ...builtinPlugins().map(p => p.dir)];
+  const seen = new Set<string>(), out: string[] = [];
+  for (const folder of folders) {
+    const file = join(folder, "events.ts");
+    if (!existsSync(file)) continue;
+    const real = await realpath(file).catch(() => file);
+    if (seen.has(real)) continue;
+    seen.add(real);
+    out.push(real);
+  }
+  return out;
+}
+
+export function eventMapSource(contracts: string[]): string {
+  const imports = contracts.map((file, i) => `import type events${i} from ${JSON.stringify(file)};`);
+  const maps = ["EventMapOf<typeof CORE_EVENTS>", ...contracts.map((_, i) => `EventMapOf<typeof events${i}>`)];
+  return [`import type { EventMapOf } from ${JSON.stringify(join(APP_ROOT, "src/core/plugins/contracts.ts"))};`,
+    `import type { CORE_EVENTS } from ${JSON.stringify(join(APP_ROOT, "src/core/plugins/core-events.ts"))};`, ...imports,
+    `export type EventMap = ${maps.join(" & ")};`, ""].join("\n");
+}
+
+const isPluginFolder = (dir: string): boolean => existsSync(join(dir, "index.ts")) || existsSync(join(dir, MANIFEST_FILE));
+
+export function describeManifest(manifest: Manifest, dir: string): string[] {
+  const c = manifest.contributes;
+  const listed = (names: string[]): string => names.length > 0 ? names.join(", ") : "none";
+  return [
+    `${manifest.name} ${manifest.version}: ${manifest.description}`,
+    `  tools: ${c.tools.length > 0 ? c.tools.map(t => `${t.name} (${t.roles.join(", ")}${t.replaces ? ", replaces core" : ""})`).join("; ") : "none"}`,
+    `  hooks: ${listed(c.hooks.map(h => `${h.event}${h.tools === null ? "" : ` [${h.tools.join(", ")}]`}${h.roles === null ? "" : ` for ${h.roles.join(", ")}`}`))}`,
+    `  events: sends ${listed(Object.keys(c.events))}; hears ${listed(c.hears)}`,
+    `  storage: ${c.storage.length > 0 ? c.storage.map(s => `${s.scope}: ${s.about}`).join("; ") : "none"}`,
+    `  ui: tabs ${listed(c.tabs.map(t => t.title))}; commands ${listed(c.commands.map(x => `/${manifest.name} ${x.name}`))}; status ${String(c.status.length)}`,
+    `  background: ${c.memory === null ? "" : `memory section "${c.memory.title}"; `}${c.runner === null ? "no runner" : `runner ${c.runner.name}`}; activation ${activationEvents(manifest).join(", ")}`,
+    `  folder: ${dir}`,
+  ];
+}
+
+async function checkManifest(dir: string, name: string): Promise<Result<Manifest>> {
+  const manifest = await readManifest(dir, name);
+  if (!manifest.ok) return manifest;
+  if (manifest.data.main !== null && !existsSync(join(dir, manifest.data.main))) return fail(`main ${manifest.data.main} does not exist`);
+  return manifest;
+}
+
+async function installedManifests(): Promise<Manifest[]> {
+  const out: Manifest[] = [];
+  for (const name of await manifestFolders(paths.plugins)) {
+    const manifest = await readManifest(join(paths.plugins, name), name);
+    if (manifest.ok) out.push(manifest.data);
+  }
+  return out;
+}
+
 function locate(target: string): string | null {
-  if (target.includes("/") || target.startsWith(".")) return existsSync(join(resolve(target), "index.ts")) ? resolve(target) : null;
+  if (target.includes("/") || target.startsWith(".")) return isPluginFolder(resolve(target)) ? resolve(target) : null;
   const user = join(paths.plugins, target);
-  if (existsSync(join(user, "index.ts"))) return user;
+  if (isPluginFolder(user)) return user;
   return builtinPlugins().find(p => p.name === target)?.dir ?? null;
 }
 
@@ -54,12 +112,16 @@ export async function describePlugin(loaded: LoadedPlugin): Promise<Result<strin
 
 async function newPlugin(args: string[], out: Out): Promise<number> {
   const name = args[0] ?? "";
-  if (!NAME.test(name)) { out("usage: orca plugin new <name> [--dir <folder>]  (name: lowercase letters, digits, dashes)\n"); return 2; }
   const dir = resolve(option(args, "--dir") ?? join(paths.plugins, name));
   if (existsSync(dir)) { out(`${dir} already exists\n`); return 1; }
   await mkdir(join(dir, "skills"), { recursive: true });
-  for (const [file, text] of Object.entries(pluginTemplate(name))) await writeFile(join(dir, file), text);
-  out(`created ${dir}\nnext: edit index.ts, then orca plugin check ${dir}\n`);
+  const legacy = args.includes("--legacy");
+  for (const [file, text] of Object.entries(legacy ? pluginTemplate(name) : manifestTemplate(name))) await writeFile(join(dir, file), text);
+  if (!legacy) {
+    const manifest = await readManifest(dir, name);
+    if (manifest.ok) await writeFile(join(dir, "contract.ts"), contractSource(manifest.data, []));
+  }
+  out(`created ${dir}\nnext: edit ${legacy ? "index.ts" : "plugin.json and main.ts"}, then orca plugin check ${dir}\n`);
   return 0;
 }
 
@@ -74,28 +136,44 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
   const dir = locate(target);
   if (dir === null) { out(`no plugin folder for ${JSON.stringify(target)} (a path, a user plugin or a built-in name)\n`); return 2; }
   const name = basename(dir);
+  const contracts = await eventContracts(dir);
   const home = await mkdtemp(join(tmpdir(), "orca-plugin-check-"));
   const previous = process.env.ORCA_HOME;
   process.env.ORCA_HOME = home;
   let failures = 0;
   const fail = (text: string): void => { failures++; out(`FAIL ${text}\n`); };
+  const shaped = existsSync(join(dir, MANIFEST_FILE));
   try {
-    const loading = await loadForCheck(dir, name);
-    const loaded: LoadedPlugin | null = loading.ok ? loading.data : null;
-    if (loading.ok) out(`ok   loads: ${loading.data.plugin.name}\n`);
-    else fail(`load: ${loading.error}`);
+    if (shaped) {
+      const manifest = await checkManifest(dir, name);
+      if (manifest.ok) {
+        out(`ok   plugin.json: ${manifest.data.name}\n`);
+        for (const line of describeManifest(manifest.data, dir)) out(`     ${line}\n`);
+        for (const skill of manifest.data.contributes.skills) if (!existsSync(join(dir, skill, "SKILL.md"))) fail(`skill folder ${skill} has no SKILL.md`);
+        const contract = contractSource(manifest.data, (await installedManifests()).filter(m => m.name !== name));
+        const file = join(dir, "contract.ts");
+        if (await Bun.file(file).text().catch(() => "") !== contract) { await writeFile(file, contract); out("ok   wrote contract.ts (the types plugin.json declares; import them in main.ts)\n"); }
+        else out("ok   contract.ts is current\n");
+      } else fail(manifest.error);
+    }
+    const loading = shaped ? null : await loadForCheck(dir, name);
+    const loaded: LoadedPlugin | null = loading?.ok === true ? loading.data : null;
+    if (loading?.ok === true) out(`ok   loads: ${loading.data.plugin.name}\n`);
+    else if (loading !== null) fail(`load: ${loading.error}`);
     if (loaded !== null) {
       const described = await describePlugin(loaded);
       if (described.ok) for (const line of described.data) out(`     ${line}\n`);
       else fail(`ui/background: ${described.error}`);
       for (const skill of loaded.plugin.skills) if (!existsSync(join(dir, skill, "SKILL.md"))) fail(`skill folder ${skill} has no SKILL.md`);
+      if (loaded.plugin.emits.length > 0 && !existsSync(join(dir, "events.ts"))) fail("events: put the contracts in events.ts (export default defineEvents(...)) and set emits to them, so receivers get their types");
     }
     const tsc = ["tsc", "tsc6"].map(name => join(APP_ROOT, "node_modules", "typescript", "bin", name)).find(path => existsSync(path)) ?? "";
     if (tsc.length > 0) {
-      const config = join(home, "tsconfig.json");
+      const config = join(home, "tsconfig.json"), events = join(home, "events.ts");
+      await writeFile(events, eventMapSource(contracts));
       await writeFile(config, JSON.stringify({ compilerOptions: { lib: ["ESNext"], target: "ESNext", module: "Preserve", moduleResolution: "bundler", strict: true, noEmit: true, skipLibCheck: true,
         noUncheckedIndexedAccess: true, allowImportingTsExtensions: true, verbatimModuleSyntax: true, types: ["bun"], typeRoots: [join(APP_ROOT, "node_modules", "@types")],
-        paths: pluginPaths }, include: [join(dir, "**/*.ts"), join(APP_ROOT, "src/md.d.ts")] }));
+        paths: { ...pluginPaths, "orca/events": [events] } }, include: [join(dir, "**/*.ts"), join(APP_ROOT, "src/md.d.ts")] }));
       const result = await run([process.execPath.endsWith("bun") ? process.execPath : Bun.which("bun") ?? process.execPath, tsc, "-p", config], dir, { ...process.env, ORCA_HOME: home });
       if (result.code === 0) out("ok   types\n"); else fail(`types:\n${result.out}`);
     } else out("skip types (no TypeScript next to this orca)\n");
@@ -118,18 +196,31 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
 
 type Scope = { bubble: Bubble | null; directory: string };
 
+async function conversationScope(id: string, readOnly: boolean): Promise<Result<Scope>> {
+  const conversation = await readConversation(id);
+  if (conversation === null) return fail(`unknown conversation ${id}`);
+  if (await deleting(id)) return fail(`conversation ${id} is being deleted`);
+  const bubble = conversation.bubble === null ? null : await readBubble(conversation.bubble);
+  if (bubble === null && !readOnly) return fail(`conversation ${id} has no bubble, so --conversation names no bubble to change; use --bubble <id> or --global`);
+  return ok({ bubble, directory: conversation.directory });
+}
+
+async function bubbleScope(id: string, cwd: string): Promise<Result<Scope>> {
+  const bubble = await readBubble(id);
+  return bubble === null ? fail(`unknown bubble ${id}`) : ok({ bubble, directory: bubble.directory ?? cwd });
+}
+
 async function pluginScope(args: string[], readOnly: boolean): Promise<Result<Scope>> {
   const cwd = process.cwd(),
     at = args.indexOf("--bubble"),
-    global = args.includes("--global");
-  if (at >= 0 && global) return fail("choose one scope: --global or --bubble [id]");
-  if (global || (at < 0 && process.env.ORCA_CONVERSATION === undefined)) return ok({ bubble: null, directory: cwd });
-  const given = at < 0 ? undefined : args[at + 1];
-  if (given !== undefined && !given.startsWith("--")) {
-    const bubble = await readBubble(given);
-    return bubble === null ? fail(`unknown bubble ${given}`) : ok({ bubble, directory: bubble.directory ?? cwd });
-  }
+    global = args.includes("--global"),
+    named = option(args, "--conversation");
+  if ([at >= 0, global, named !== null].filter(chosen => chosen).length > 1) return fail("choose one scope: --global, --bubble [id] or --conversation <id>");
+  if (named !== null) return conversationScope(named, readOnly);
   const current = process.env.ORCA_CONVERSATION;
+  if (global || (at < 0 && current === undefined)) return ok({ bubble: null, directory: cwd });
+  const given = at < 0 ? undefined : args[at + 1];
+  if (given !== undefined && !given.startsWith("--")) return bubbleScope(given, cwd);
   const matches = current === undefined ? (await listConversations()).filter((c) => c.directory === cwd) : [];
   if (current === undefined && new Set(matches.map((c) => c.bubble ?? c.id)).size > 1)
     return fail("multiple bubbles or chats use this directory; pass --bubble <id> from orca bubbles");
@@ -146,15 +237,15 @@ async function pluginScope(args: string[], readOnly: boolean): Promise<Result<Sc
 }
 
 const namesInText = new Intl.ListFormat("en", { type: "conjunction" });
-const RESTART = "New agents load this now; a running chat keeps the plugin code, watchers and tabs it loaded until you run orca daemon stop --conversation <id> and reopen orca.\n";
+const RESTART = "New agents load this now; run orca reload [--conversation id] (or /reload) to load it into a running chat: its plugin code, watchers and tabs.\n";
 
-async function switches(names: string[], scope: Scope, state: "on" | "off" | null, out: Out): Promise<number> {
+async function switches(names: string[], scope: Scope, state: "on" | "off" | null, out: Out, err: Out): Promise<number> {
   const list = namesInText.format(names);
   if (scope.bubble !== null) {
     const changed = await setBubblePlugin(scope.bubble.id, names, state);
     if (!changed.ok) { out(changed.error + "\n"); return 1; }
   } else {
-    if (state === null) { out("inherit requires a bubble\n"); return 2; }
+    if (state === null) { err("orca: inherit needs a bubble: pass --bubble [id] or --conversation <id>\n"); return 2; }
     const config = await loadConfig();
     const plugins = config.plugins.filter(name => !names.includes(name));
     if (state === "on") plugins.push(...names);
@@ -184,9 +275,9 @@ async function localPlugin(name: string, from: string | null, scope: Scope): Pro
     return from === null ? ok(null) : fail(`${name} is supplied by Orca; choose another name for a custom plugin`);
   }
   const folder = from === null ? join(paths.plugins, name) : resolve(from);
-  if (!existsSync(join(folder, "index.ts"))) {
-    const repo = join(repoPluginsDir(scope.directory), name, "index.ts");
-    if (from === null && existsSync(repo) && await trustState(scope.directory) === "trusted") {
+  if (!isPluginFolder(folder)) {
+    const repo = join(repoPluginsDir(scope.directory), name);
+    if (from === null && isPluginFolder(repo) && await trustState(scope.directory) === "trusted") {
       return scope.bubble === null ? fail("use --bubble to enable a repository plugin for its conversation") : ok(null);
     }
     return fail(`no plugin ${name} at ${folder}`);
@@ -205,10 +296,15 @@ async function validateAndInstall(plugin: LocalPlugin): Promise<Result<null>> {
       await cp(plugin.source, checked, { recursive: true, filter: path => basename(path) !== "node_modules" });
     }
     if (await pluginHash(checked) !== plugin.hash) return fail(`${plugin.name} changed during approval; retry`);
-    const loaded = await loadForCheck(checked, plugin.name);
-    if (!loaded.ok) return loaded;
-    const description = await describePlugin(loaded.data);
-    if (!description.ok) return description;
+    if (existsSync(join(checked, MANIFEST_FILE))) {
+      const manifest = await checkManifest(checked, plugin.name);
+      if (!manifest.ok) return manifest;
+    } else {
+      const loaded = await loadForCheck(checked, plugin.name);
+      if (!loaded.ok) return loaded;
+      const description = await describePlugin(loaded.data);
+      if (!description.ok) return description;
+    }
     if (staging !== null) {
       const backup = join(staging, "previous"), replaced = existsSync(plugin.dest);
       if (replaced) await rename(plugin.dest, backup);
@@ -243,17 +339,18 @@ async function installAndApprove(locals: LocalPlugin[], confirm: Confirm): Promi
   return null;
 }
 
-function fromFolder(names: string[], flags: string[], out: Out): string | null | false {
-  const from = option(flags, "--from");
-  if (flags.includes("--from") && (names.length !== 1 || from === null || from.startsWith("--"))) {
-    out("--from requires one plugin name and one folder\n"); return false;
+export async function installStaged(plugins: { name: string; folder: string }[], from: string, yes: boolean, out: Out, ask: Ask, interactive: boolean): Promise<number> {
+  const locals: LocalPlugin[] = [];
+  for (const plugin of plugins) {
+    const local = await pluginAt(plugin.name, plugin.folder);
+    if (!local.ok) { out(`${plugin.name}: ${local.error}\n`); return 1; }
+    locals.push(local.data);
   }
-  return from;
+  return await installAndApprove(locals, { from, yes, out, ask, interactive }) ?? 0;
 }
 
-async function enable(names: string[], flags: string[], scope: Scope, out: Out, ask: Ask, interactive: boolean): Promise<number> {
-  const from = fromFolder(names, flags, out);
-  if (from === false) return 2;
+async function enable(names: string[], flags: string[], scope: Scope, out: Out, err: Out, ask: Ask, interactive: boolean): Promise<number> {
+  const from = option(flags, "--from");
   const locals: LocalPlugin[] = [];
   for (const name of names) {
     const plugin = await localPlugin(name, from, scope);
@@ -261,23 +358,22 @@ async function enable(names: string[], flags: string[], scope: Scope, out: Out, 
     if (plugin.data !== null) locals.push(plugin.data);
   }
   const installed = await installAndApprove(locals, { from, yes: flags.includes("--yes"), out, ask, interactive });
-  return installed ?? switches(names, scope, "on", out);
+  return installed ?? switches(names, scope, "on", out, err);
 }
 
 async function update(names: string[], flags: string[], out: Out, ask: Ask, interactive: boolean): Promise<number> {
-  const from = fromFolder(names, flags, out);
-  if (from === false) return 2;
+  const from = option(flags, "--from");
   const locals: LocalPlugin[] = [];
   const current: string[] = [];
   const config = await loadConfig();
   for (const name of names) {
     if (builtinPlugins().some(p => p.name === name)) { out(`${name} is supplied by Orca and updates with orca\n`); return 1; }
     const dest = join(paths.plugins, name);
-    if (!existsSync(join(dest, "index.ts"))) {
+    if (!isPluginFolder(dest)) {
       out(`${name} is not an installed plugin; install it with orca plugin enable ${name} --from <folder>\n`); return 1;
     }
     const folder = from === null ? dest : resolve(from);
-    if (!existsSync(join(folder, "index.ts"))) { out(`no plugin ${name} at ${folder}\n`); return 1; }
+    if (!isPluginFolder(folder)) { out(`no plugin ${name} at ${folder}\n`); return 1; }
     const plugin = await pluginAt(name, folder);
     if (!plugin.ok) { out(plugin.error + "\n"); return 1; }
     const fresh = config.approved.includes(`${name}@${plugin.data.hash}`) && (!plugin.data.copy || await pluginHash(dest) === plugin.data.hash);
@@ -290,88 +386,115 @@ async function update(names: string[], flags: string[], out: Out, ask: Ask, inte
   return 0;
 }
 
-export const PLUGIN_USAGE = `orca plugin list [--bubble [id] | --global] [--json]
-  orca plugin show <name> [--bubble [id] | --global] [--json]
-  orca plugin config <name> [--set <key> <JSON> | --unset <key>] [--bubble [id] | --global]
-  orca plugin new <name> [--dir <folder>]
+const SCOPE_USAGE = "[--bubble [id] | --global | --conversation <id>]";
+
+export const PLUGIN_USAGE = `orca plugin list ${SCOPE_USAGE} [--json]
+  orca plugin show <name> ${SCOPE_USAGE} [--json]
+  orca plugin config <name> [--set <key> <JSON> | --unset <key>] ${SCOPE_USAGE}
+  orca plugin new <name> [--dir <folder>] [--legacy]
   orca plugin check <name|folder>
-  orca plugin enable <name> [name ...] [--from <folder>] [--bubble [id] | --global] [--yes]
+  orca plugin enable <name> [name ...] [--from <folder>] ${SCOPE_USAGE} [--yes]
   orca plugin update <name> [name ...] [--from <folder>] [--yes]
-  orca plugin disable <name> [--bubble [id] | --global]
-  orca plugin inherit <name> --bubble [id]
-  Inside an agent, the default scope is the current conversation's bubble. --yes approves the installed content for non-interactive use.
+  orca plugin disable <name> ${SCOPE_USAGE}
+  orca plugin inherit <name> [--bubble [id] | --conversation <id>]
+  Inside an agent, the default scope is the current conversation's bubble; --conversation <id> means that conversation's bubble.
+  --yes approves the installed content for non-interactive use.
   After changing an installed plugin, update re-approves it (copying --from first) and keeps it on or off as it was.`;
 
-export async function runPlugin(args: string[], out: Out, ask: Ask, interactive: boolean): Promise<number> {
+type Values = string[] | "optional";
+const SCOPE: Record<string, Values> = { "--bubble": "optional", "--global": [], "--conversation": ["id"] };
+const FLAGS: Record<string, Record<string, Values>> = {
+  list: { ...SCOPE, "--json": [] },
+  show: { ...SCOPE, "--json": [] },
+  config: { ...SCOPE, "--set": ["key", "JSON"], "--unset": ["key"] },
+  new: { "--dir": ["folder"], "--legacy": [] },
+  check: {},
+  enable: { ...SCOPE, "--from": ["folder"], "--yes": [] },
+  update: { "--from": ["folder"], "--yes": [] },
+  disable: SCOPE,
+  inherit: { "--bubble": "optional", "--conversation": ["id"] },
+};
+
+function rejected(action: string, arg: string): string {
+  if (!arg.startsWith("-")) return `unexpected argument ${arg} for orca plugin ${action}`;
+  if (action === "inherit" && arg === "--global") return "orca plugin inherit takes no --global: it removes one bubble's own on/off, so name the bubble with --bubble [id] or --conversation <id>";
+  if (action === "update" && SCOPE[arg] !== undefined) return `orca plugin update takes no ${arg}: an installed plugin is one copy for every bubble and conversation`;
+  return `unknown flag ${arg} for orca plugin ${action}`;
+}
+
+function taken(flag: string, values: Values, following: string[]): Result<number> {
+  const first = following[0] ?? "--";
+  if (values === "optional") return ok(first.startsWith("--") ? 0 : 1);
+  if (values.length > 0 && (following.length < values.length || first.startsWith("--"))) return fail(`${flag} needs ${values.map(value => `<${value}>`).join(" ")}`);
+  return ok(values.length);
+}
+
+function flagProblem(action: string, allowed: Record<string, Values>, flags: string[]): string | null {
+  for (let i = 0; i < flags.length; i++) {
+    const flag = flags[i] ?? "", values = allowed[flag];
+    if (values === undefined) return rejected(action, flag);
+    const count = taken(flag, values, flags.slice(i + 1));
+    if (!count.ok) return count.error;
+    i += count.data;
+  }
+  return flags.filter(flag => flag === "--set" || flag === "--unset").length > 1 ? "orca plugin config takes one --set or --unset" : null;
+}
+
+function nameProblem(action: string, targets: string[], first: string): string | null {
+  if (action === "list" || action === "check") return null;
+  const misnamed = (targets.length > 0 ? targets : [first]).find(name => !NAME.test(name));
+  if (misnamed === undefined) return null;
+  return `orca plugin ${action} needs a plugin name first (lowercase letters, digits, dashes)${misnamed === "" ? "" : `, not ${misnamed}`}`;
+}
+
+function pluginArguments(action: string, rest: string[]): Result<{ targets: string[]; flags: string[] }> {
+  const allowed = FLAGS[action];
+  if (allowed === undefined) return fail(`unknown command orca plugin ${action}`);
+  const firstFlag = rest.findIndex(arg => arg.startsWith("--"));
+  const many = action === "enable" || action === "update";
+  const count = many ? (firstFlag < 0 ? rest.length : firstFlag) : action === "list" ? 0 : 1;
+  const targets = [...new Set(rest.slice(0, count))], flags = rest.slice(count);
+  const problem = nameProblem(action, targets, rest[0] ?? "") ?? flagProblem(action, allowed, flags) ?? (flags.includes("--from") && targets.length !== 1 ? "--from takes one plugin name and one folder" : null);
+  return problem === null ? ok({ targets, flags }) : fail(problem);
+}
+
+export async function runPlugin(args: string[], out: Out, err: Out, ask: Ask, interactive: boolean): Promise<number> {
   const [action = "list", ...rest] = args;
-  if (action === "new") return newPlugin(rest, out);
-  if (action === "check") return checkPlugin(rest, out);
   if (["help", "--help", "-h"].includes(action)) {
     out(PLUGIN_USAGE + "\n");
     return 0;
   }
-  if (
-    !["list", "show", "config", "enable", "update", "disable", "inherit"].includes(action) ||
-    (action !== "list" && !NAME.test(rest[0] ?? ""))
-  ) {
-    out(PLUGIN_USAGE + "\n");
+  const parsed = pluginArguments(action, rest);
+  if (!parsed.ok) {
+    err(`orca: ${parsed.error}\nusage:\n  ${PLUGIN_USAGE}\n`);
     return 2;
   }
-  const firstFlag = rest.findIndex(arg => arg.startsWith("--"));
-  const many = action === "enable" || action === "update";
-  const count = many ? (firstFlag < 0 ? rest.length : firstFlag) : action === "list" ? 0 : 1;
-  const targets = [...new Set(rest.slice(0, count))];
-  if (many && !targets.every(name => NAME.test(name))) { out(PLUGIN_USAGE + "\n"); return 2; }
-  const flags = rest.slice(count);
-  for (let i = 0; i < flags.length; i++) {
-    const flag = flags[i];
-    if (flag === "--bubble" && action !== "update") {
-      const next = flags[i + 1];
-      if (next !== undefined && !next.startsWith("--")) i++;
-    } else if (action === "config" && (flag === "--set" || flag === "--unset")) {
-      const count = flag === "--set" ? 2 : 1;
-      if (
-        flags.length <= i + count ||
-        (flags[i + 1] ?? "").startsWith("--") ||
-        flags.slice(i + count + 1).some((f) => f === "--set" || f === "--unset")
-      ) {
-        out(PLUGIN_USAGE + "\n");
-        return 2;
-      }
-      i += count;
-    } else if (flag === "--from" && many) i++;
-    else if (!(
-      (flag === "--global" && action !== "update") ||
-      (flag === "--yes" && many) ||
-      (flag === "--json" && (action === "list" || action === "show"))
-    )) {
-      out(PLUGIN_USAGE + "\n");
-      return 2;
-    }
-  }
+  const { targets, flags } = parsed.data;
+  if (action === "new") return newPlugin(rest, out);
+  if (action === "check") return checkPlugin(rest, out);
   if (action === "update") return withStorageLock(join(paths.runtime, "plugin-config-lock"), () => update(targets, flags, out, ask, interactive));
   const scope = await pluginScope(
     rest,
     action === "list" || action === "show" || (action === "config" && !rest.includes("--set") && !rest.includes("--unset")),
   );
   if (!scope.ok) {
-    out(scope.error + "\n");
+    err(`orca: ${scope.error}\n`);
     return 2;
   }
   const name = rest[0] ?? "";
   if (action === "enable" || action === "disable" || action === "inherit") {
     return withStorageLock(join(paths.runtime, "plugin-config-lock"), async () =>
       action === "enable"
-        ? enable(targets, flags, scope.data, out, ask, interactive)
-        : switches([name], scope.data, action === "disable" ? "off" : null, out),
+        ? enable(targets, flags, scope.data, out, err, ask, interactive)
+        : switches([name], scope.data, action === "disable" ? "off" : null, out, err),
     );
   }
   const { bubble, directory } = scope.data;
   if (action === "config") {
     const present =
       builtinPlugins().some((p) => p.name === name) ||
-      existsSync(join(paths.plugins, name, "index.ts")) ||
-      ((await trustState(directory)) === "trusted" && existsSync(join(repoPluginsDir(directory), name, "index.ts")));
+      isPluginFolder(join(paths.plugins, name)) ||
+      ((await trustState(directory)) === "trusted" && isPluginFolder(join(repoPluginsDir(directory), name)));
     if (!present) {
       out(`no plugin ${name}\n`);
       return 1;
@@ -398,8 +521,18 @@ export async function runPlugin(args: string[], out: Out, ask: Ask, interactive:
     return 0;
   }
   const config = await loadConfig();
-  const { plugins, problems } = await availablePlugins(directory, (await trustState(directory)) === "trusted");
-  const names = [...new Set([...plugins.keys(), ...problems.map((p) => p.name)])]
+  const trusted = (await trustState(directory)) === "trusted";
+  const { plugins, problems } = await availablePlugins(directory, trusted);
+  const manifests = new Map<string, { manifest: Manifest; dir: string; source: PluginSource }>();
+  for (const { root, source } of await pluginRoots(directory, trusted)) for (const folder of await manifestFolders(root)) {
+    const dir = join(root, folder);
+    if (manifests.has(folder)) continue;
+    const unapproved = source === "user" ? await approvalProblem(folder, dir, config.approved) : null;
+    const manifest = unapproved === null ? await checkManifest(dir, folder) : fail(unapproved);
+    if (manifest.ok) manifests.set(folder, { manifest: manifest.data, dir, source });
+    else problems.push({ name: folder, dir, problem: manifest.error });
+  }
+  const names = [...new Set([...plugins.keys(), ...manifests.keys(), ...problems.map((p) => p.name)])]
     .sort()
     .filter((n) => action === "list" || n === name);
   if (names.length === 0 && action === "show") {
@@ -408,15 +541,16 @@ export async function runPlugin(args: string[], out: Out, ask: Ask, interactive:
   }
   const rows = names.map((n) => {
     const loaded = plugins.get(n),
+      shaped = manifests.get(n),
       problem = problems.find((p) => p.name === n);
     const override = bubble?.plugins.on.includes(n) === true ? "on" : bubble?.plugins.off.includes(n) === true ? "off" : null;
     return {
       name: n,
-      enabled: loaded !== undefined && (override === null ? config.plugins.includes(n) : override === "on"),
+      enabled: (loaded !== undefined || shaped !== undefined) && (override === null ? config.plugins.includes(n) : override === "on"),
       override,
-      source: loaded?.source ?? null,
-      directory: loaded?.dir ?? problem?.dir ?? null,
-      description: loaded?.plugin.description ?? "",
+      source: loaded?.source ?? shaped?.source ?? null,
+      directory: loaded?.dir ?? shaped?.dir ?? problem?.dir ?? null,
+      description: loaded?.plugin.description ?? shaped?.manifest.description ?? "",
       problem: problem?.problem ?? null,
     };
   });
@@ -425,7 +559,8 @@ export async function runPlugin(args: string[], out: Out, ask: Ask, interactive:
     return 0;
   }
   for (const r of rows) out(`${r.enabled ? "on " : "off"} ${r.name.padEnd(14)} ${r.problem ?? r.description}\n`);
-  const loaded = plugins.get(name);
+  const loaded = plugins.get(name), shown = manifests.get(name);
+  if (action === "show" && shown !== undefined) out(describeManifest(shown.manifest, shown.dir).join("\n") + "\n");
   if (action === "show" && loaded !== undefined) {
     const details = await describePlugin(loaded);
     if (!details.ok) {

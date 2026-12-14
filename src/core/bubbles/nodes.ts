@@ -1,4 +1,4 @@
-import { mkdir, readdir } from "node:fs/promises";
+import { mkdir, readdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { withStorageLock } from "../lock";
@@ -30,6 +30,7 @@ const NODE_ID = new RegExp(`^(?:${OVERVIEW}|(?:${Object.keys(BRANCHES).join("|")
 function nodeIdProblem(id: string): string | null {
   return NODE_ID.test(id) ? null : `invalid memory node id ${JSON.stringify(id)}: use "${OVERVIEW}" or <branch>/<slug> with a branch of ${Object.keys(BRANCHES).join(", ")}`;
 }
+export const validNodeId = (id: string): boolean => NODE_ID.test(id);
 const memoryDir = (bubble: string) => join(bubbleDir(bubble), "memory");
 const nodeFile = (bubble: string, id: string) => join(memoryDir(bubble), `${id}.md`);
 const versionFile = (bubble: string) => join(memoryDir(bubble), ".version");
@@ -155,5 +156,36 @@ export async function replaceNodes(bubble: string, nodes: readonly MemoryNode[])
     loaded.delete(bubble);
     await writeIndex(bubble);
     return ok(nodes.length);
+  });
+}
+export async function removeNodes(bubble: string, ids: readonly string[]): Promise<Result<number>> {
+  const bad = ids.find(id => nodeIdProblem(id) !== null);
+  if (bad !== undefined) return fail(nodeIdProblem(bad) ?? "invalid node");
+  return withStorageLock(join(bubbleDir(bubble), ".memory-lock"), async (): Promise<Result<number>> => {
+    for (const id of ids) await rm(nodeFile(bubble, id), { force: true });
+    await mkdir(memoryDir(bubble), { recursive: true });
+    await writeFileAtomic(versionFile(bubble), crypto.randomUUID());
+    loaded.delete(bubble);
+    await writeIndex(bubble);
+    return ok(ids.length);
+  });
+}
+export type NodePlan = { write: MemoryNode[]; remove: string[] };
+export async function updateNodes(bubble: string, plan: (current: readonly MemoryNode[]) => NodePlan): Promise<Result<number>> {
+  return withStorageLock(join(bubbleDir(bubble), ".memory-lock"), async (): Promise<Result<number>> => {
+    loaded.delete(bubble);
+    const { write, remove } = plan(await memoryNodes(bubble));
+    const bad = [...write.map(node => node.id), ...remove].find(id => nodeIdProblem(id) !== null);
+    if (bad !== undefined) return fail(nodeIdProblem(bad) ?? "invalid node");
+    for (const node of write) {
+      await mkdir(dirname(nodeFile(bubble, node.id)), { recursive: true });
+      await writeFileAtomic(nodeFile(bubble, node.id), serializeNode(node));
+    }
+    for (const id of remove) await rm(nodeFile(bubble, id), { force: true });
+    await mkdir(memoryDir(bubble), { recursive: true });
+    await writeFileAtomic(versionFile(bubble), crypto.randomUUID());
+    loaded.delete(bubble);
+    await writeIndex(bubble);
+    return ok(write.length + remove.length);
   });
 }

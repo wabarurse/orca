@@ -23,19 +23,30 @@ Rules:
   `orca2/plugin/testing` stay registered there as deprecated aliases for plugins written for orca2). What a plugin
   needs from the core is exported there.
 - Keep tool descriptions and role prompts stable (the prompt cache depends on them); plugin prompt lines too.
-- A new slot or hook goes into `src/core/plugins/types.ts`, the `orca-plugin` skill and the example plugin
-  (`src/test/plugins/example`, a test fixture) together.
+- The system prompt is rebuilt on every request (`src/core/system-prompt.ts`): the built-in role prompt
+  (`src/core/prompt.ts`: environment only, no preferences; orchestrator and worker differ only in `<workflow>`), then
+  `~/.orca/system-prompt.md` (created with one comment line on first run, never overwritten; `orca prompt
+  show|path|add`), then the bubble's behavior lines (rules for that bubble only; rules for every agent go through
+  `orca prompt add`), then plugin prompt lines. Working directory, git branch, platform and date go in the
+  `environment` reference section (`src/core/knowledge.ts`), not the system prompt.
+- A new manifest section or core event goes into `src/core/host/manifest.ts` / `src/core/host/api.ts`, the
+  `orca-plugin` skill (`skills/orca-plugin/manifest.md`) and the example plugin (`src/test/plugins/example-host`,
+  plugin.json + main.ts, a test fixture) together. The older shape (`src/core/plugins/types.ts`, fixture
+  `src/test/plugins/example`) is kept loading through the host's legacy adapter (`src/core/host/legacy.ts`, which
+  derives a manifest from it); change it only to keep existing plugins working.
 - `install.sh` clones the app into `~/.orca/.runtime/app` and runs `bun run install:local`, which builds
   `dist/orca` and installs `~/.local/bin/orca` atomically with a receipt (`src/core/install/installation.ts`).
   `src/cli/scripts/` holds the run-and-exit scripts: `build.ts`, `install.ts`, `pull.ts`, `clean.ts` and
   `migrate-home.ts` (the one-off `~/.orca2` → `~/.orca` cutover; it never runs at startup).
+  Copy the runtime only with `git clone --no-hardlinks ~/.orca/.runtime/app <dir>`: a plain local clone hard-links
+  its objects. `orca pull` accepts hard-linked files inside the runtime's `.git`, but refuses them everywhere else.
 
 From a checkout:
 
 ```bash
 bun install
 bun run install:local                  # build dist/orca and install ~/.local/bin/orca
-bun src/cli/main.ts login anthropic    # or openai; --import copies an existing Claude Code / Codex login
+bun src/cli/main.ts login anthropic personal    # or openai personal; --import copies an existing Claude Code / Codex login
 bun src/cli/main.ts                    # TUI for the current folder's conversation (bun run dev)
 bun src/cli/main.ts -p "task" --json   # headless: every event as JSON lines
 bun run check && bun run lint && bun test
@@ -56,27 +67,112 @@ What the core is:
 - One agent loop (`src/core/loop/agent.ts`) for the orchestrator, workers and plugin bundles: inbox → model → tools
   (through plugin hooks) → inbox, until the model stops and nothing new arrived. Enter queues input as steer (read
   after the current tool batch), Tab while busy as follow-up.
-- The orchestrator daemon (`src/core/daemon/`): one process per conversation runs every orchestrator turn, the
-  plugins' background watchers and an exit watchdog; TUIs and `orca msg` only read files and write the inbox.
+- The orchestrator daemon (`src/core/daemon/`): one process per conversation runs every orchestrator turn and an
+  exit watchdog, and supervises the plugin host; TUIs and `orca msg` only read files and write the inbox.
+- The plugin host (`src/core/host/`): one `orca host --conversation <id>` process per conversation is the only
+  importer of plugin code. It reads `plugin.json` manifests (or derives one from an `index.ts` plugin), activates
+  plugins lazily and serves tools, hooks (`core/tool.before` fails closed when it is down), tabs, status counts,
+  commands, events and boxes (stored as fixed parts), watchers/timers, memory, retention and runners over a JSON-lines
+  Unix socket (`conversations/<id>/host/sock`, or `$TMPDIR/orca-<hash>.sock` when that path is too long). Agents,
+  the daemon, the TUI and the CLI get the registry and call it through `src/core/host/client.ts`/`remote.ts`;
+  `orca reload` restarts only the host. Test runs (a `*.test.ts` entry or registered builtins) serve the same host
+  in-process; `ORCA_HOST=process|inprocess` forces one.
+- Deleting a chat (`removeConversation`, `src/core/lifecycle.ts`) first writes `conversations/<id>/deleting`. From
+  then on the chat is in no list and gets no message, daemon, reload or TUI switch (`listConversations`, `say`,
+  `ensureDaemon`, `runDaemon`, `reloadDaemon`), while `readConversation` still serves the plugins' `remove` hooks (run in the plugin host, which is then stopped and its socket removed). A
+  delete that stops halfway stays hidden; `orca delete --conversation <id>` (or `orca clean`) finishes it.
 - The plain runner (`src/core/runner/`): agents are detached child processes with a log and a run record
   (`runs/<agent>.json`); workers in a Git checkout get a worktree under `~/.orca/worktrees/`. Runner plugins (tmux,
   rex) start agents through the core's `launchCommand`; `/mux` saves the choice as `runner` in config.toml.
+- One default model: the chat's `/model` (`meta.model ?? config.model`) with its effort and fast mode, for the
+  orchestrator and every agent (there are no per-role models; an old `workerModel` key in config.toml is ignored).
+  `subagent` spawn takes optional `model` and `effort`, checked before launch (`src/core/agent-model.ts`: account,
+  model list, effort levels) and stored in the run record, so a respawn of the branch keeps them unless new ones are
+  given; `resolveModel(conversation, model, effort)` gives an agent on its own model only the effort it was given.
+  `/model <id>` checks the id first (`checkModel`, `src/core/settings.ts`): it is saved when its account lists it
+  (also as an OpenRouter routing variant, an untagged Ollama name or an OpenAI fine-tune of a listed model), when
+  it is in the built-in window table, or when the list is empty; otherwise the command exits 2 and nothing changes.
+  `list [text]` or no argument prints the signed-in accounts' models. `resolveModel` fails a turn early only for a
+  name that cannot be a model (an option, a command word, spaces); a turn whose model cannot be resolved still
+  opens, reads its input and ends with that error. An id missing from the fetched list is sent as it is, and a
+  provider's rejection then also says what the account offers (`withModelHint`, `src/core/loop/agent.ts`).
+- Started once: an agent process holds the storage lock `runs/<agent>.holder` while it runs, and a second process
+  for the same agent exits with 70. A run record changes only under `runs/<agent>.json.lock`; the launcher adds the
+  runner's handle, the agent its own pid, and a process writes only the record whose `run` id it was started with
+  (`updateOwnRun`). A daemon start holds `daemon/starting` (`ensureDaemon`): other callers wait for it instead of
+  launching, a dead owner's marker is taken over, and a live owner gives its start up after 120 s. A plugin host start is
+  claimed the same way (`host/starting`): one caller spawns `orca host`, the others wait for its socket; the host
+  itself serves only while it holds `host/lock`, and writes `host/sock.path` atomically after it listens. A start
+  waits while the host process lives (120 s at most, then it is killed) and a failed start is not repeated for 3 s.
+  Host calls have deadlines (`HOST_LIMITS` in `src/core/host/client.ts`: 45 s for hooks and reads, none for tools
+  and commands); a host that answers nothing for 30 s while a call waits is killed and the next call starts a new
+  one; a host of another build is stopped only by a client that started after it; hooks other than `tool.after`
+  and reads are asked again when the host restarted mid-call; the host exits when its `meta.json` is gone.
+- Accounts (`src/api/auth/`): a named account is `<provider>:<name>`. Subscriptions (Claude, Codex OAuth) and API
+  keys (`orca login openrouter|openai|anthropic <name> --key`; `src/api/auth/api-keys.ts`, stored 0600 under
+  `.runtime/auth/api-keys/<provider>/`, checked once on save). `orca login openrouter <name>` gets that key through
+  OpenRouter's OAuth PKCE flow (`loginOpenRouter`, sharing `loginOAuth`'s callback server; it overwrites the same
+  file). All share `/accounts`, `/model` and the
+  per-provider selection in config.toml (`account`, `openaiAccount`, `openrouterAccount`, `ollamaAccount`). The model
+  picks the provider (`providerFor`): `ollama:*` Ollama, `claude*` Anthropic, ids with a `/` OpenRouter, the rest
+  OpenAI. Anthropic keys use the native Messages client, OpenAI keys the Responses API on api.openai.com, OpenRouter
+  and Ollama the one Chat Completions client (`chatCompletions` in `src/api/openrouter.ts`, given a base URL).
+  `orca login ollama <name> [--url]` (`src/api/auth/ollama.ts`) stores only the server address (same folder, 0600,
+  http only for loopback hosts), checked once with `/api/tags`; `/model` lists the server's models live
+  (`src/api/ollama.ts`: `/api/tags`, `/api/show` capabilities, tool-less models hidden). Ollama's OpenAI endpoint
+  cannot set `num_ctx`, so login and `/model` warn when `/api/ps` or the model's `num_ctx` shows (or cannot show) a
+  context under 64k and suggest `OLLAMA_CONTEXT_LENGTH`.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% (~50k verbatim tail). Everything compaction replaces is archived in `archive.sqlite`; `memory search`
   finds it. Bubbles share memory nodes, notebook pages, behavior lines and plugin switches.
+- Sync (`src/core/sync/`, `src/cli/sync.ts`, `server/`): `orca sync` pushes and pulls each bubble and the user's
+  `system-prompt.md` (scope `user`; behavior lines are bubble-only) with a self-hosted server, one item at a time (memory entry,
+  node head, page, behavior line, plugin switch, bubble name); the later hybrid-clock stamp wins, deletes are
+  tombstones, and each device keeps a manifest and cursor per scope in `~/.orca/sync/` (token in `~/.orca/sync.json`,
+  0600; the server URL must be https except loopback). Items are stamped when they were edited or deleted
+  (`stampPending`, `manifest.ts`: the item's own edit time, a deletion when first seen, always above the last known
+  stamp) and kept as `pending` until the server accepts them; only accepted items count as pushed. A first sync of an
+  existing bubble takes the server's value for items that differ after saving the local value in `~/.orca/sync/backups/`.
+  An apply that fails keeps the cursor; a body that cannot be read is skipped, never a deletion; a page id must match
+  `PAGE_ID`. `items.ts` is pure and shared with the server; `local.ts` flattens and applies through the bubble writers
+  (memory and behavior are read, merged and written under their locks: `updateNodes`, `updateBehavior`); `auto.ts` runs in
+  the daemon maintenance check (pull at start, then after 5 idle minutes since the last chat activity, never while a turn
+  or a live agent is running in the bubble, under `.runtime/sync-locks/<scope>`). A bubble deleted elsewhere is removed
+  here except its plugin data (`removeBubbleShared`). Approved plugins (`plugins.ts`, `stage.ts`) are uploaded as
+  `name@hash` bundles: a file list whose contents are content-addressed blobs (sha256), leaving out dependency/build
+  folders, dotfiles, symlinks, `.gitignore` matches and the git repos `plugin.json` pins under `repos` (url + commit + path).
+  They are pulled into `~/.orca/sync/plugins/` (staging only, size and path checked first); only `orca sync` installs
+  them: it lists each plugin, hash and pinned repo (url, commit), asks (or needs `--yes`; a non-interactive sync without
+  it never fetches), and only then clones (`repos.ts`: https/ssh only, isolated git config, no hooks or prompts, no
+  symlinks, no nested or overlapping destinations, no `.git` path parts) before `installStaged` in `cli/plugin.ts`.
+  Plugin data never syncs. `server/` (Bun; metadata in Postgres in the shared `infra-postgres`, file contents in the
+  `infra-minio` bucket `orca` through Bun's S3 client; SQL migrations in `server/migrations/`; Dokploy compose, Tailscale
+  only) imports only `src/core/sync/items.ts` and `src/config/result.ts`; see `server/README.md`.
 - Spans: model requests, tool calls, waits, launches and compactions go to the conversation's `spans.jsonl`
   (`orca spans`). The 12 tools: `bash`, `read`, `write`, `edit` (orchestrator: `read` only), `subagent`, `inbox`,
   `memory`, `notebook`, `behavior`, `skill`, `web_search`, `mcp`.
+- Skills: the `skill` tool returns one file in at most 32,000 bytes (`SKILL_BYTES`, `src/core/tools/skill.ts`); a
+  longer one is cut at a line with a note naming the bash command that reads on. `skill({name: "<skill>/<file>"})`
+  loads another `.md` file of the skill's folder (regular files only, no symlinks), so a long skill is a short
+  `SKILL.md` (the steps and an index) plus reference files. The shipped skills (`skills/orca`: the common commands,
+  then `orca skill` for the rest; `skills/orca-plugin` with `manifest.md`, `older-shape.md`,
+  `older-shape-ui-background.md`) are embedded by `src/core/builtin-skills.ts` and written to `.runtime/skills/`:
+  list a new file there.
+- CLI misuse (a wrong flag or argument) exits 2 with `orca: <reason>` and then the usage, both on stderr
+  (`pluginArguments` in `src/cli/plugin.ts` for every `orca plugin` subcommand, `misuse` in `src/cli/main.ts`).
+  `orca plugin` commands with a scope take `--bubble [id]`, `--global` or `--conversation <id>` (that chat's bubble;
+  a change is refused when the chat has none or is being deleted).
 - The composer is one `TextInput` (`src/tui/components/text-input.ts`; pure model `editor.ts`, `undo.ts`).
   `ORCA_KEYLOG=/tmp/orca-keys.log bun run dev` logs what each key delivers. Terminal notifications (OSC 9/99/777,
   7501 tab status, 9;4 progress) are written only by the visible TUI through OpenTUI's `NativeSession.write`.
 
 Layout: `src/config` (paths, config.toml, state.sqlite, usage.jsonl), `src/api` (providers, accounts, OAuth),
 `src/core` (transcript, inbox, bubbles, archive, images, `loop/`, `tools/`, `plugins/`, `runner/`, `daemon/`,
-session, headless, trust, knowledge), `src/tui` (OpenTUI view, app shell, work page), `src/cli`, `src/test` (shared
-fixtures), `skills/` (shipped with orca). Home: `config.toml`, `mcp.json`, `usage.jsonl`, `archive.sqlite`,
-`plugins/`, `skills/`, `global/<plugin>/`, `bubbles/<id>/`, `conversations/<id>/{meta.json, transcript/, inbox/,
-runs/, logs/, daemon/, data/, images/}`, `worktrees/<conversation>/<branch>`, `.runtime/`.
+`sync/`, session, headless, trust, knowledge), `src/tui` (OpenTUI view, app shell, work page), `src/cli`, `src/test`
+(shared fixtures), `skills/` (shipped with orca), `server/` (the sync server; secrets such as `server/.env` are
+gitignored). Home: `config.toml`, `system-prompt.md`, `mcp.json`, `usage.jsonl`, `archive.sqlite`,
+`sync.json`, `sync/`, `plugins/`, `skills/`, `global/<plugin>/`, `bubbles/<id>/`, `conversations/<id>/{meta.json, transcript/, inbox/,
+runs/, logs/, daemon/, host/, data/, images/}`, `worktrees/<conversation>/<branch>`, `.runtime/`.
 
 Tests: `bunfig.toml` preloads a temporary `ORCA_HOME` for every test file. `ORCA_SCRIPTED=<folder>` swaps the model
 for scripted replies (`<folder>/<agent>.json`) so tests can cross processes (`src/core/e2e.test.ts`), and

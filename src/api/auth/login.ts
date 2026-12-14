@@ -1,24 +1,57 @@
 import { fail, ok, type Result } from "../../config";
 import { importClaudeCode, loginClaude } from "./claude";
 import { importCodex, loginCodex } from "./codex";
-import type { LoginOptions } from "./oauth";
-import type { ProviderName } from "./accounts";
+import { loginOpenRouter } from "./api-keys";
+import { parseProfile, type LoginOptions } from "./oauth";
 
-export const LOGIN_USAGE = "usage: login anthropic|openai [profile] [--import]";
+export const LOGIN_USAGE = "usage: login gemini <name> | login openai|anthropic [name] [--import|--key] | login openrouter [name] [--key] | login ollama [name] [--url <address>]";
+export const DEFAULT_PROFILE = "default";
 
-export type LoginRequest = { provider: ProviderName; profile: string; imported: boolean };
+type ProfileLogin = { provider: "anthropic" | "openai" | "openrouter"; profile: string; imported: boolean };
+export type KeyLogin = { provider: "anthropic" | "openai" | "openrouter"; profile: string; apiKey: true };
+export type OllamaLogin = { provider: "ollama"; profile: string; url: string | null };
+export type LoginRequest = ProfileLogin | KeyLogin | OllamaLogin | { provider: "gemini"; profile: string };
 
-export function parseLogin(args: string[]): Result<LoginRequest> {
-  const [alias = "", ...rest] = args;
-  const provider = alias === "claude" ? "anthropic" : alias === "codex" ? "openai" : alias;
-  if (provider !== "anthropic" && provider !== "openai") return fail(LOGIN_USAGE);
-  const flags = rest.filter(a => a.startsWith("--"));
-  const names = rest.filter(a => !a.startsWith("--"));
-  if (names.length > 1 || flags.length > 1 || flags.some(f => f !== "--import" && f !== "--from-claude-code" && f !== "--from-codex")) return fail(LOGIN_USAGE);
-  return ok({ provider, profile: names.at(0) ?? "default", imported: flags.length > 0 });
+function parseOllamaLogin(args: string[]): Result<OllamaLogin> {
+  const [first, ...after] = args;
+  const named = first !== undefined && !first.startsWith("--");
+  const flags = named ? after : args;
+  const profile = parseProfile(named ? first : DEFAULT_PROFILE);
+  if (!profile.ok) return profile;
+  if (flags.length === 0) return ok({ provider: "ollama", profile: profile.data, url: null });
+  const [flag, url, ...rest] = flags;
+  if (flag !== "--url" || url === undefined || url.trim() === "" || rest.length > 0) return fail(LOGIN_USAGE);
+  return ok({ provider: "ollama", profile: profile.data, url });
 }
 
-export async function signIn(request: LoginRequest, options: LoginOptions): Promise<Result<null>> {
-  if (request.imported) return request.provider === "anthropic" ? importClaudeCode(request.profile) : importCodex(request.profile);
-  return request.provider === "anthropic" ? loginClaude(request.profile, options) : loginCodex(request.profile, options);
+function parseFlag(provider: LoginRequest["provider"], flag: string | undefined): "browser" | "import" | "key" | null {
+  if (provider === "gemini") return flag === undefined ? "browser" : null;
+  if (provider === "openrouter") return flag === undefined ? "browser" : flag === "--key" ? "key" : null;
+  if (flag === undefined) return "browser";
+  return flag === "--import" ? "import" : flag === "--key" ? "key" : null;
+}
+
+export function parseLogin(args: string[]): Result<LoginRequest> {
+  const [provider, first, ...after] = args;
+  if (provider === "ollama") return parseOllamaLogin(args.slice(1));
+  if (provider !== "gemini" && provider !== "openai" && provider !== "anthropic" && provider !== "openrouter") return fail(LOGIN_USAGE);
+  const named = first !== undefined && !first.startsWith("--");
+  if (provider === "gemini" && !named) return fail(LOGIN_USAGE);
+  const name = named ? first : DEFAULT_PROFILE;
+  const flags = named ? after : args.slice(1);
+  const method = parseFlag(provider, flags[0]);
+  if (flags.length > 1 || method === null) return fail(LOGIN_USAGE);
+  const profile = parseProfile(name);
+  if (!profile.ok) return profile;
+  if (provider === "gemini") return ok({ provider, profile: name });
+  if (method === "key") return ok({ provider, profile: name, apiKey: true });
+  return ok({ provider, profile: name, imported: method === "import" });
+}
+
+export async function signIn(request: ProfileLogin, options: LoginOptions): Promise<Result<null>> {
+  switch (request.provider) {
+    case "anthropic": return request.imported ? importClaudeCode(request.profile) : loginClaude(request.profile, options);
+    case "openai": return request.imported ? importCodex(request.profile) : loginCodex(request.profile, options);
+    case "openrouter": return loginOpenRouter(request.profile, options);
+  }
 }

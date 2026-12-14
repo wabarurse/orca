@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -13,8 +13,18 @@ import { commands } from "./bash/guard/shell";
 import { HINT_LIMIT, hintFor, limitedHints } from "./bash/hints";
 import { readOnly } from "./bash/readonly";
 import { read } from "./read";
-import type { ToolContext } from "./registry";
+import { SKILL_BYTES, skill } from "./skill";
+import type { AgentListing, ToolContext } from "./registry";
+import { inbox } from "./inbox";
+import { pending } from "../inbox";
+import { newRun, writeRun, type RunRecord } from "../runner/runs";
 import { write } from "./write";
+import { behaviorTool } from "./behavior";
+import { memory } from "./memory";
+import { subagent } from "./subagent";
+import { createConversation } from "../conversations";
+import { leaveBubbles } from "../bubbles";
+import { ensureBuiltinSkills } from "../builtin-skills";
 
 describe("the bash guard", () => {
   const root = mkdtempSync(join(tmpdir(), "orca-guard-"));
@@ -272,5 +282,217 @@ describe("the read tool", () => {
       expect(z.object({ content: z.string() }).parse(JSON.parse(typeof text === "string" ? text : "")).content).toBe("1: one\n2: two\n3: ");
       expect(await write.run({ path: ".env.local", content: "A=1\n" }, ctx())).toContain("\"previous_revision\":null");
     });
+  });
+});
+
+describe("the skill tool", () => {
+  const home = tempHome("skill");
+  const elsewhere = mkdtempSync(join(tmpdir(), "orca-skill-cwd-"));
+  afterAll(() => { rmSync(elsewhere, { recursive: true, force: true }); });
+
+  const ctx = (cwd: string, pluginSkills: string[]): ToolContext => ({ conversation: "c-00000000", agent: "worker", role: "worker", branch: null, cwd, data: cwd, trusted: false, pluginSkills, guard: [],
+    callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+    runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks });
+  const load = async (name: string, skills: string[]): Promise<string> => {
+    const result = await skill.run({ name }, ctx(home.path(), skills));
+    return typeof result === "string" ? result : "";
+  };
+  const lines = async (input: Record<string, unknown>, context: ToolContext): Promise<string> => {
+    const result = await read.run(input, context);
+    return z.object({ content: z.string() }).parse(JSON.parse(typeof result === "string" ? result : "")).content;
+  };
+  const folder = (name: string, files: Record<string, string>): string => {
+    const dir = join(home.path(), "plugin", "skills", name);
+    mkdirSync(dir, { recursive: true });
+    for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text);
+    return dir;
+  };
+
+  test("a SKILL.md over the limit is cut at a line, says which lines are missing and names the command that reads on", async () => {
+    const steps = Array.from({ length: 700 }, (_, i) => `step ${String(i + 1).padStart(3, "0")}: ${"x".repeat(60)}`);
+    const dir = folder("big", { "SKILL.md": ["---", "description: a big skill", "---", ...steps].join("\n") });
+    const file = join(dir, "SKILL.md");
+    expect(SKILL_BYTES).toBe(32000);
+    const loaded = await load("big", [dir]);
+    expect(loaded).toStartWith(`Skill source: ${file}\n---\ndescription: a big skill\n---\nstep 001: `);
+    expect(loaded).toEndWith(`step 450: ${"x".repeat(60)}\n[cut here: lines 1-453 of 703 are above (31983 of 49732 bytes); the rest is not in this result. Read it with bash, 200 lines at a time: sed -n '454,653p' '${file}']`);
+  });
+
+  test("a skill's other .md files load by <skill>/<file>, with or without .md; a wrong name lists the ones it has, and a symlinked file is not one of them", async () => {
+    const dir = folder("guide", { "SKILL.md": "---\ndescription: a guide\n---\nthe steps\n", "details.md": "the details\n", "more.md": "more\n", "notes.txt": "not a reference\n" });
+    const bare = folder("bare", { "SKILL.md": "---\ndescription: bare\n---\nall of it\n" });
+    writeFileSync(join(home.path(), "outside.md"), "not part of the skill\n");
+    symlinkSync(join(home.path(), "outside.md"), join(dir, "linked.md"));
+    symlinkSync(join(home.path(), "outside.md"), join(bare, "linked.md"));
+    expect(await load("guide", [dir, bare])).toBe(`Skill source: ${join(dir, "SKILL.md")}\n---\ndescription: a guide\n---\nthe steps\n`);
+    expect(await load("guide/details", [dir, bare])).toBe(`Skill source: ${join(dir, "details.md")}\nthe details\n`);
+    expect(await load("guide/more.md", [dir, bare])).toBe(`Skill source: ${join(dir, "more.md")}\nmore\n`);
+    for (const name of ["guide/nothing", "guide/notes", "guide/SKILL", "guide/../bare/SKILL", "guide/linked"]) {
+      await expect(skill.run({ name }, ctx(home.path(), [dir, bare]))).rejects.toThrow('skill guide has the reference files details, more; load one with skill({"name": "guide/<file>"})');
+    }
+    await expect(skill.run({ name: "bare/details" }, ctx(home.path(), [dir, bare]))).rejects.toThrow('skill bare has no reference files; load it with skill({"name": "bare"})');
+    await expect(skill.run({ name: "nothing/details" }, ctx(home.path(), [dir, bare]))).rejects.toThrow("unknown skill");
+  });
+
+  test("the shipped orca-plugin skill loads whole in one result, and so does each reference file its index names, by skill or by read", async () => {
+    const dirs = await ensureBuiltinSkills();
+    const index = await load("orca-plugin", dirs);
+    expect(index).not.toContain("[cut here");
+    expect(index).toContain("## The loop");
+    expect(index).toContain("## Mistakes to avoid");
+    const named = [...index.matchAll(/skill\(\{"name": "(orca-plugin\/[a-z-]+)"\}\)/g)].map(match => match[1] ?? "");
+    const holds = ["## plugin.json", "## index.ts: the Plugin", "## background.ts: the PluginBackground"];
+    expect(named).toEqual(["orca-plugin/manifest", "orca-plugin/older-shape", "orca-plugin/older-shape-ui-background"]);
+    for (const [i, name] of named.entries()) {
+      const part = await load(name, dirs);
+      expect(part).not.toContain("[cut here");
+      expect(part).toContain(holds[i] ?? "missing");
+    }
+    const manifest = join(dirs.find(dir => dir.endsWith("orca-plugin")) ?? "", "manifest.md");
+    expect(await lines({ path: manifest }, ctx(elsewhere, dirs))).toStartWith("1: # plugin.json and main.ts");
+  });
+});
+
+describe("the behavior tool", () => {
+  const home = tempHome("behavior");
+
+  test("a chat without a bubble keeps no behavior lines and is pointed to orca prompt add", async () => {
+    const chat = await createConversation(home.path(), "solo");
+    expect((await leaveBubbles(chat.id)).ok).toBe(true);
+    const ctx: ToolContext = { conversation: chat.id, agent: "orchestrator", role: "orchestrator", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
+      callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+      runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
+    await expect(behaviorTool.run({ action: "list" }, ctx)).rejects.toThrow("orca prompt add");
+    await expect(behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).rejects.toThrow("orca prompt add");
+  });
+});
+
+describe("the subagent list", () => {
+  const home = tempHome("subagent-list");
+  const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+
+  const listing = (agent: string, patch: Partial<AgentListing>): AgentListing => ({ agent, role: "worker", bundle: "worker", branch: agent, state: "running", pid: 1, runner: "plain", startedAt: "2026-12-10T10:00:00.000Z",
+    endedAt: null, log: `/logs/${agent}.log`, lastTool: "bash", model: null, effort: null, active: true, logAt: null, ...patch });
+
+  const list = async (agents: AgentListing[], input: Record<string, unknown>): Promise<string> => {
+    const ctx: ToolContext = { conversation: "c-00000000", agent: "orchestrator", role: "orchestrator", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
+      callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+      runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => agents, stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
+    const now = Date.now;
+    Date.now = () => NOW;
+    try { return String(await subagent.run({ action: "list", ...input }, ctx)); } finally { Date.now = now; }
+  };
+
+  const ended = (n: number): AgentListing => listing(`worker-old-${n}`, { state: "exited", active: false, endedAt: new Date(NOW - n * 60_000).toISOString(), logAt: new Date(NOW - n * 60_000).toISOString() });
+
+  test("by default only active agents are listed, each with its log's age, and one line counts the ended ones left out", async () => {
+    const out = (await list([ended(1), listing("worker-a", { logAt: new Date(NOW - 12_000).toISOString() }), listing("worker-b", { state: "starting", logAt: null }), ended(2)], {})).split("\n");
+    expect(out).toHaveLength(2);
+    expect(z.array(z.looseObject({ agent: z.string(), state: z.string(), lastTool: z.string(), model: z.string(), log: z.string(), logChanged: z.string().nullable() })).parse(JSON.parse(out[0] ?? "")).map(a => [a.agent, a.state, a.lastTool, a.model, a.log, a.logChanged]))
+      .toEqual([["worker-a", "running", "bash", "default", "/logs/worker-a.log", "12 s ago"], ["worker-b", "starting", "bash", "default", "/logs/worker-b.log", null]]);
+    expect(out[1]).toBe("2 ended subagents left out; list with ended=true shows the newest 20");
+  });
+
+  test("ended=true adds the ended agents newest first, at most 20, with a line for the rest; nothing active says so", async () => {
+    const all = Array.from({ length: 23 }, (_, n) => ended(n + 1));
+    const out = (await list([...all].reverse(), { ended: true })).split("\n");
+    const rows = z.array(z.object({ agent: z.string() }).loose()).parse(JSON.parse(out[0] ?? ""));
+    expect(rows.map(r => r.agent)).toEqual(all.slice(0, 20).map(a => a.agent));
+    expect(out[1]).toBe("3 more ended subagents not shown");
+    expect(await list([ended(1)], {})).toBe("no active subagents\n1 ended subagent left out; list with ended=true shows the newest 20");
+    expect(await list([], { ended: true })).toBe("no subagents");
+  });
+
+  test("a log's age reads in seconds, minutes, hours and days", async () => {
+    const ages = async (ms: number): Promise<string> => {
+      const row = z.array(z.looseObject({ logChanged: z.string() })).parse(JSON.parse((await list([listing("worker-a", { logAt: new Date(NOW - ms).toISOString() })], {})).split("\n")[0] ?? ""))[0];
+      return row?.logChanged ?? "";
+    };
+    expect([await ages(0), await ages(59_000), await ages(5 * 60_000), await ages(3 * 3_600_000), await ages(2 * 86_400_000)]).toEqual(["0 s ago", "59 s ago", "5 min ago", "3 h ago", "2 d ago"]);
+  });
+});
+
+describe("the memory tool", () => {
+  const home = tempHome("memory-tool");
+
+  const as = (conversation: string, agent: string, role: "orchestrator" | "worker"): ToolContext => ({ conversation, agent, role, branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
+    callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+    runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks });
+
+  test("a worker writes memory like the orchestrator: its entry carries its agent id, a rewrite needs the current revision, and both see each other's entries", async () => {
+    const chat = await createConversation(home.path(), "shared");
+    const orchestrator = as(chat.id, "orchestrator", "orchestrator"), worker = as(chat.id, "worker-fix", "worker");
+    expect(await memory.run({ action: "write", node: "work-log/pr-1", title: "PR 1", summary: "what it does", add: [{ text: "opened", sources: ["pr 1"] }] }, orchestrator)).toContain("wrote work-log/pr-1 (rev 1, 1 current entries)");
+    expect(await memory.run({ action: "write", node: "work-log/pr-1", add: [{ text: "checks pass" }] }, worker)).toContain("(rev 2, 2 current entries)");
+    await expect(memory.run({ action: "write", node: "work-log/pr-1", retire: [0] }, worker)).rejects.toThrow("is at revision 2, not none");
+    expect(await memory.run({ action: "write", node: "work-log/pr-1", retire: [0], revision: 2, add: [{ text: "merged" }] }, worker)).toContain("(rev 3, 2 current entries)");
+    const read = String(await memory.run({ action: "read", ids: ["work-log/pr-1"] }, orchestrator));
+    expect(read).toContain("checks pass (");
+    expect(read).toContain(", worker-fix)");
+    expect(read).not.toContain("[0] opened");
+    expect(read).toContain("(1 retired entry kept as history)");
+  });
+
+  test("two writers adding to one node at once both land", async () => {
+    const chat = await createConversation(home.path(), "race");
+    await memory.run({ action: "write", node: "decisions/race", title: "Race", summary: "two writers" }, as(chat.id, "orchestrator", "orchestrator"));
+    await Promise.all(["worker-a", "worker-b", "orchestrator"].map((agent, n) => memory.run({ action: "write", node: "decisions/race", add: [{ text: `entry ${n}` }] }, as(chat.id, agent, agent === "orchestrator" ? "orchestrator" : "worker"))));
+    const read = String(await memory.run({ action: "read", ids: ["decisions/race"] }, as(chat.id, "worker-a", "worker")));
+    expect(["entry 0", "entry 1", "entry 2"].every(text => read.includes(text))).toBe(true);
+    expect(read).toContain("(rev 4)");
+  });
+});
+
+describe("the inbox tool", () => {
+  const home = tempHome("inbox-tool");
+  const ENDED = "2026-12-10T16:55:23.000Z";
+  const queuedFor = (branch: string, state: string): string =>
+    `queued for worker-${branch}, which is not running (${state}): it reads the message only when subagent spawn on its branch ${branch} continues it`;
+
+  const record = (conversation: string, branch: string, patch: Partial<RunRecord>): Promise<void> =>
+    writeRun({ ...newRun({ conversation, agent: `worker-${branch}`, role: "worker", bundle: "worker", branch, runner: "plain" }), ...patch });
+
+  async function send(conversation: string, to: string): Promise<{ result: unknown; queued: string[] }> {
+    const ctx: ToolContext = { conversation, agent: "worker-sender", role: "worker", branch: "sender", cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
+      callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+      runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
+    const result = await inbox.run({ to, text: "are you there" }, ctx);
+    return { result, queued: (await pending(conversation, to)).map(row => `${row.message.from}: ${row.message.text}`) };
+  }
+
+  test("a message to an agent whose process is alive, to one that started a moment ago, to the orchestrator or to an unknown agent is answered with sent to", async () => {
+    const chat = await createConversation(home.path(), "running");
+    const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+    try {
+      await record(chat.id, "live", { state: "running", pid: child.pid });
+      await record(chat.id, "answered", { state: "reported", reported: true, pid: child.pid });
+      await record(chat.id, "starting", {});
+      for (const to of ["worker-live", "worker-answered", "worker-starting", "orchestrator", "worker-unknown"])
+        expect([to, await send(chat.id, to)]).toEqual([to, { result: `sent to ${to}`, queued: ["worker-sender: are you there"] }]);
+    } finally {
+      child.kill();
+      await child.exited;
+    }
+  });
+
+  test("a message to an agent that was stopped, exited, ended after its report or failed is queued, and the result says its state, when it ended and that spawning its branch continues it", async () => {
+    const chat = await createConversation(home.path(), "ended");
+    const ended: [string, RunRecord["state"]][] = [["stopped", "stopped"], ["done", "exited"], ["reported", "reported"], ["broke", "failed"]];
+    for (const [branch, state] of ended) {
+      await record(chat.id, branch, { state, endedAt: ENDED, reported: state === "reported" });
+      expect(await send(chat.id, `worker-${branch}`)).toEqual({ result: queuedFor(branch, `${state} at ${ENDED}`), queued: ["worker-sender: are you there"] });
+    }
+  });
+
+  test("a message to an agent whose record still says running, reported or starting but whose process is gone is queued, and the result says it has no live process", async () => {
+    const chat = await createConversation(home.path(), "gone");
+    const gone = Bun.spawn(["true"], { stdout: "ignore", stderr: "ignore" });
+    await gone.exited;
+    await record(chat.id, "crashed", { state: "running", pid: gone.pid });
+    await record(chat.id, "killed", { state: "reported", reported: true, pid: gone.pid });
+    await record(chat.id, "unstarted", { startedAt: new Date(Date.now() - 60_000).toISOString() });
+    const last: [string, string][] = [["crashed", "running"], ["killed", "reported"], ["unstarted", "starting"]];
+    for (const [branch, state] of last)
+      expect(await send(chat.id, `worker-${branch}`)).toEqual({ result: queuedFor(branch, `no live process, last state ${state}`), queued: ["worker-sender: are you there"] });
   });
 });

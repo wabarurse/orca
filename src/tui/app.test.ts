@@ -1,25 +1,68 @@
-import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { describe, expect, spyOn, test } from "bun:test";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { main } from "../cli/main";
-import { loadConfig, saveConfig } from "../config";
+import { loadConfig, paths, saveConfig, type Result } from "../config";
+import { drainEvents } from "../core/events";
 import { ensureBubble, readBubble } from "../core/bubbles";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
-import { createConversation, readConversation } from "../core/conversations";
+import { createConversation, markDeleting, readConversation } from "../core/conversations";
+import { writeStatus } from "../core/daemon/channel";
+import { reloadHost } from "../core/host/client";
 import { pending } from "../core/inbox";
-import { registerBuiltins } from "../core/plugins";
+import { removeConversation } from "../core/lifecycle";
+import { pluginHash } from "../core/plugins/loader";
+import { say } from "../core/daemon/client";
+import { builtinPlugins, defineBackground, definePlugin, defineUi, noHooks, registerBuiltins, type BuiltinPlugin } from "../core/plugins";
+import type { Row } from "../core/plugins/types";
+import { newRun, updateRun, writeRun, type RunRecord } from "../core/runner/runs";
+import { openTranscript } from "../core/transcript";
 import { setTrust } from "../core/trust";
 import { tempHome } from "../test/home";
+import { fakeOllama } from "../test/ollama";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
+import type { NewEntry } from "../core/types";
+import { agentRows, type AgentRun, type Clock } from "./agents";
 import { App } from "./app";
-import { type Key, type screens, selectionMarks, type Terminal } from "./components";
-import { pickHint, pickKey, pickRows, pickStart, type PickState } from "./pick";
-import { renderWork } from "./work";
+import { groupHeading, isHeading } from "./archive";
+import { toolLabel } from "../core/toolview";
+import { keyLogRedacted, type Key, type screens, selectionMarks, type Terminal } from "./components";
+import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
+import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
 
 describe("the app", () => {
   const home = tempHome("tui");
+
+  function googleFixture(directory: string) {
+    const savedEnv = { PATH: process.env.PATH, SSH_CONNECTION: process.env.SSH_CONNECTION, SSH_TTY: process.env.SSH_TTY };
+    const catalog = join(directory, "models");
+    const approval = join(directory, "approval");
+    writeFileSync(catalog, "test-high\tGemini High");
+    writeFileSync(join(directory, "agy"), `#!${process.execPath}
+const file = name => Bun.file(import.meta.dir + "/" + name);
+if (process.argv[2] === "models") { console.log(await file("models").text()); process.exit(0); }
+for await (const line of console) {
+  const { id, method } = JSON.parse(line);
+  if (method === "authenticate") {
+    while (!await file("approval").exists()) await Bun.sleep(10);
+  }
+  const result = method === "initialize" ? {
+    protocolVersion: 1, authMethods: [{ id: "oauth-personal" }], agentCapabilities: { auth: { logout: {} } },
+  } : {};
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+}
+`, { mode: 0o700 });
+    process.env.PATH = directory + ":" + (savedEnv.PATH ?? "");
+    delete process.env.SSH_CONNECTION;
+    delete process.env.SSH_TTY;
+    return { catalog, approval, restore() {
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    } };
+  }
 
   function fakeTerminal() {
     const keys: ((key: Key) => void)[] = [];
@@ -42,20 +85,34 @@ describe("the app", () => {
     };
     const dismiss = async (): Promise<void> => { if ((await shows("bubble for this chat", 300)).includes("bubble for this chat")) await press({ name: "escape" }); };
     const act = async (action: screens.ScreenAction): Promise<void> => { for (const cb of acts) cb(action); await Bun.sleep(20); };
-    return { terminal, press, type, text, shows, act, dismiss, screen: (): screens.Screen | null => state.screen };
+    const header = (): string => state.screen?.kind === "chat" ? state.screen.header?.account ?? "" : "";
+    const command = (line: string) => press({ name: "paste", text: line }, { name: "enter" });
+    return { terminal, press, type, text, shows, act, dismiss, header, command, screen: (): screens.Screen | null => state.screen };
   }
 
-  async function app(dir: string) {
+  async function app(dir: string, now = 0) {
     const t = fakeTerminal();
     const started: string[] = [];
     const stopped: string[] = [];
     const exits: number[] = [];
-    const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
+    const a = new App({ terminal: t.terminal, directory: dir, now: () => now, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
       stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); } });
     await a.start();
     await t.dismiss();
     return { ...t, app: a, started, stopped, exits };
   }
+
+  const said = (text: string): NewEntry => ({ type: "message", inbox: [], message: { role: "assistant", content: text } });
+  const reported = (from: string, text: string): NewEntry => ({ type: "replies", messages: [{ from, text }] });
+
+  function writeHistory(conversation: string, entries: NewEntry[]): void {
+    const file = paths.transcript(conversation, "orchestrator");
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, entries.map((entry, i) => JSON.stringify({ ...entry, uuid: `e-${i}`, parent: i === 0 ? null : `e-${i - 1}`, ts: new Date(i).toISOString() })).join("\n") + "\n");
+  }
+
+  const shownItems = (screen: screens.Screen | null): screens.ScreenItem[] => screen?.kind === "chat" ? screen.items : [];
+  const itemLines = (list: screens.ScreenItem[]): string[] => list.map(item => Bun.stripANSI(item.kind === "fold" ? item.title : item.rows.join(" ")).trim());
 
   describe("tui", () => {
     test("Enter sends input to the orchestrator, shown at once in the chat while nothing runs; Tab queues it for after the work; Esc takes the newest back", async () => {
@@ -79,6 +136,44 @@ describe("the app", () => {
       t.app.stop();
     });
 
+    test("when the daemon's plugin set changes (orca reload after a plugin update), the open TUI reloads that plugin's commands and tabs by itself", async () => {
+      registerBuiltins([]);
+      const dir = join(paths.plugins, "glow");
+      const install = async (version: string): Promise<string> => {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "index.ts"), `import { definePlugin, noHooks } from "orca/plugin";
+export default definePlugin({ name: "glow", description: "glow", tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), bundles: [], guard: [],
+  retention: [], provides: [], uses: [], emits: [], on: [], ui: "./ui.ts", background: null });
+`);
+        writeFileSync(join(dir, "ui.ts"), `import { defineUi } from "orca/plugin";
+export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, commands: [{ name: "glow", description: "glow", run: async (_args, host) => { host.note("glow ${version}"); } }] });
+`);
+        const hash = await pluginHash(dir);
+        await saveConfig({ plugins: ["glow"], approved: [`glow@${hash}`] });
+        return hash;
+      };
+      const folder = mkdtempSync(join(tmpdir(), "orca-tui-reload-"));
+      const first = await install("v1");
+      const t = await app(folder);
+      const id = t.app.conversationId();
+      const status = { pid: process.pid, run: "r1", build: "test", antigravity: true, antigravityRevision: 2, state: "idle" as const, since: new Date().toISOString(), turns: 0, error: null, contextTokens: null, phase: null };
+      await writeStatus(id, { ...status, plugins: { glow: first } });
+      await t.app.poll();
+      await t.type("/glow");
+      await t.press({ name: "enter" });
+      expect(await t.shows("glow v1")).toContain("glow v1");
+      const second = await install("v2");
+      expect((await reloadHost(id)).ok).toBe(true);
+      await writeStatus(id, { ...status, run: "r2", plugins: { glow: second } });
+      await t.app.poll();
+      expect(await t.shows("plugins reloaded")).toContain("plugins reloaded");
+      await t.type("/glow");
+      await t.press({ name: "enter" });
+      expect(await t.shows("glow v2")).toContain("glow v2");
+      t.app.stop();
+      await saveConfig({ plugins: [], approved: [] });
+    });
+
     test("a new folder opens without a trust question; a plugin tab, its count and its command work", async () => {
       registerBuiltins([EXAMPLE]);
       await saveConfig({ plugins: ["example"] });
@@ -98,6 +193,58 @@ describe("the app", () => {
       expect(t.text()).toContain("[Pins]");
       expect(t.text()).toContain("buy milk");
       a.stop();
+    });
+
+    test("a plugin.json plugin: /<plugin> <command> asks its own dialog, its status count and tab show the result, and its tool line comes from its label template", async () => {
+      registerBuiltins([]);
+      const dest = join(paths.plugins, "example-host");
+      mkdirSync(paths.plugins, { recursive: true });
+      cpSync(join(import.meta.dir, "../test/plugins/example-host"), dest, { recursive: true });
+      await saveConfig({ plugins: ["example-host"], approved: [`example-host@${await pluginHash(dest)}`] });
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-manifest-")));
+      await t.type("/example-host add");
+      await t.press({ name: "enter" });
+      expect(await t.shows("note")).toContain("note");
+      await t.type("buy milk");
+      await t.press({ name: "enter" });
+      expect(await t.shows("noted n1")).toContain("noted n1");
+      await t.app.refresh();
+      expect(t.text()).toContain("1 note");
+      await t.press({ name: "a", ctrl: true });
+      await t.press({ name: "tab" });
+      expect(await t.shows("[Notes]")).toContain("buy milk");
+      expect(toolLabel("note", { action: "add", text: "buy milk" })).toBe("note(add: buy milk)");
+      expect(toolLabel("note", { action: "list" })).toBe("note(list)");
+      t.app.stop();
+      await saveConfig({ plugins: [], approved: [] });
+    });
+
+    test("a plugin tab action shows a block in the chat: it wakes the daemon, which appends it, and the chat draws it boxed", async () => {
+      registerBuiltins([EXAMPLE]);
+      await saveConfig({ plugins: ["example"] });
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-block-"));
+      const t = fakeTerminal();
+      const started: string[] = [];
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      await a.start();
+      await t.dismiss();
+      await t.type("/pin buy milk");
+      await t.press({ name: "enter" });
+      await t.press({ name: "a", ctrl: true });
+      await t.press({ name: "tab" });
+      expect(await t.shows("buy milk")).toContain("[Pins]");
+      const before = started.length;
+      await t.press({ name: "char", text: "c" });
+      expect(await t.shows("p1 shown in the chat")).toContain("p1 shown in the chat");
+      expect(started.length).toBeGreaterThan(before);
+      await drainEvents(a.conversationId(), openTranscript(paths.transcript(a.conversationId(), "orchestrator")));
+      await t.press({ name: "escape" });
+      await a.poll();
+      const screen = t.screen();
+      const blocks = screen?.kind === "chat" ? screen.items.flatMap(i => i.kind === "block" ? [[i.title, ...i.rows.map(r => Bun.stripANSI(r))]] : []) : [];
+      expect(blocks).toEqual([["from plugin example · shown by the user", "◆ p1  buy milk", "by user · 1 pin in this conversation"]]);
+      a.stop();
+      registerBuiltins([]);
     });
 
     test("/effort and /fast open v1's menus: the current choice marked and selected, Enter saves it for the chat and the header shows it", async () => {
@@ -135,19 +282,280 @@ describe("the app", () => {
       const t = await app(home.path());
       await t.type("/login");
       await t.press({ name: "enter" });
-      expect(await t.shows("sign in   (/login")).toMatch(/❯ anthropic/);
+      const choices = await t.shows("sign in   (/login");
+      expect(choices).toMatch(/❯ anthropic/);
+      expect(choices).toContain("openai");
+      expect(choices).toContain("gemini");
       await t.press({ name: "enter" });
+      expect(await t.shows("Account name for anthropic")).toContain("Account name for anthropic");
+      await t.press({ name: "paste", text: "work" }, { name: "enter" });
       const waiting = await t.shows("waiting for login");
       expect(waiting).toContain("http://localhost:53692/login/");
       expect(waiting).toContain("esc cancels");
       await t.press({ name: "escape" });
       expect(await t.shows("login cancelled")).not.toContain("waiting for login");
-      await t.type("/login gemini");
+      await t.type("/login unknown");
       await t.press({ name: "enter" });
-      await t.shows("/login: usage: login anthropic|openai");
+      expect(await t.shows("/login: usage: login")).toContain("/login: usage: login");
       await t.type("/accounts");
       await t.press({ name: "enter" });
       expect(await t.shows("no accounts")).toContain("/accounts: no accounts; login signs in");
+    });
+
+    test("an API key is typed into a hidden field that the screen and the key log never show", async () => {
+      const log = join(mkdtempSync(join(home.path(), "keylog-")), "keys.log");
+      const before = process.env.ORCA_KEYLOG;
+      process.env.ORCA_KEYLOG = log;
+      const sent: string[] = [];
+      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+          sent.push(`${request.url} ${request.headers.get("authorization") ?? ""}`);
+          return Response.json({}, { status: 401 });
+        }, { preconnect: fetch.preconnect },
+      ));
+      try {
+        const t = await app(home.path());
+        await t.command("/login openrouter work --key");
+        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
+        expect(keyLogRedacted()).toBe(true);
+        await t.type("sk-or-typed");
+        await t.press({ name: "paste", text: "-pasted" });
+        const hidden = await t.shows("•".repeat(18));
+        expect(hidden).toContain("•".repeat(18));
+        expect(hidden).not.toContain("sk-or-typed");
+        expect(hidden).not.toContain("pasted");
+        await t.press({ name: "enter" });
+        expect(await t.shows("rejected")).toContain("/login: OpenRouter rejected this API key; nothing was saved.");
+        expect(keyLogRedacted()).toBe(false);
+        expect(sent).toEqual(["https://openrouter.ai/api/v1/key Bearer sk-or-typed-pasted"]);
+        const logged = readFileSync(log, "utf8");
+        expect(logged).toContain("modal=input");
+        expect(logged).not.toContain("sk-or");
+        expect(logged).not.toContain("pasted");
+        t.app.stop();
+      } finally {
+        mock.mockRestore();
+        if (before === undefined) delete process.env.ORCA_KEYLOG; else process.env.ORCA_KEYLOG = before;
+      }
+    });
+
+    test("logging in to OpenRouter switches the chat to an OpenRouter model and the header to openrouter:<name>", async () => {
+      const directory = mkdtempSync(join(home.path(), "openrouter-ui-"));
+      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
+          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
+            { id: "acme/fresh:free", supported_parameters: ["tools"] },
+            { id: "anthropic/claude-sonnet-4.5", context_length: 200000, supported_parameters: ["tools"] },
+          ] });
+          return new Response("unexpected", { status: 500 });
+        }, { preconnect: fetch.preconnect },
+      ));
+      try {
+        const t = await app(directory);
+        expect(t.header()).toContain("anthropic:default · claude-sonnet-5-5");
+        await t.command("/login openrouter work --key");
+        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
+        await t.press({ name: "paste", text: "sk-or-ui" }, { name: "enter" });
+        expect((await t.shows("the model changed")).replace(/\s+/g, " ")).toContain("using openrouter:work; the model changed from claude-sonnet-5-5 to anthropic/claude-sonnet-4.5");
+        expect(t.header()).toContain("openrouter:work · anthropic/claude-sonnet-4.5");
+        t.app.stop();
+      } finally {
+        mock.mockRestore();
+        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
+        await saveConfig({ openrouterAccount: "" });
+      }
+    });
+
+    test("/login openrouter --key without a name saves openrouter:default; in the /login picker a blank account name means default too", async () => {
+      const directory = mkdtempSync(join(home.path(), "login-default-"));
+      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
+          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [{ id: "anthropic/claude-sonnet-4.5", context_length: 200000, supported_parameters: ["tools"] }] });
+          return new Response("unexpected", { status: 500 });
+        }, { preconnect: fetch.preconnect },
+      ));
+      try {
+        const t = await app(directory);
+        await t.command("/login openrouter --key");
+        expect(await t.shows("API key for openrouter:default")).toContain("API key for openrouter:default");
+        await t.press({ name: "paste", text: "sk-or-one" }, { name: "enter" });
+        expect(await t.shows("the model changed")).toContain("using openrouter:default");
+        expect(t.header()).toContain("openrouter:default · anthropic/claude-sonnet-4.5");
+        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "openrouter", "default.json"), "utf8")).toContain("sk-or-one");
+
+        await t.command("/login");
+        expect(await t.shows("sign in   (/login <provider> [name])")).toContain("❯ anthropic");
+        await t.type("openrouter api");
+        await t.press({ name: "enter" });
+        expect(await t.shows("Account name for openrouter (API key) [default]:")).toContain("Account name for openrouter (API key) [default]:");
+        await t.press({ name: "enter" });
+        expect(await t.shows("API key for openrouter:default")).toContain("API key for openrouter:default");
+        await t.press({ name: "paste", text: "sk-or-two" }, { name: "enter" });
+        expect(await t.shows("using openrouter:default")).toContain("using openrouter:default");
+        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "openrouter", "default.json"), "utf8")).toContain("sk-or-two");
+        t.app.stop();
+      } finally {
+        mock.mockRestore();
+        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
+        await saveConfig({ openrouterAccount: "" });
+      }
+    });
+
+    test("/login ollama from the picker asks for a name and the server address (localhost prefilled), switches the chat to an installed model and the header to ollama:<name>", async () => {
+      const directory = mkdtempSync(join(home.path(), "ollama-ui-"));
+      const server = fakeOllama([{ name: "qwen3:8b", capabilities: ["completion", "tools"], numCtx: null, maximum: 40960, loaded: 65536 }], []);
+      try {
+        const t = await app(directory);
+        await t.command("/login");
+        expect(await t.shows("sign in   (/login <provider> [name])")).toContain("❯ anthropic");
+        await t.type("ollama");
+        await t.press({ name: "enter" });
+        expect(await t.shows("Account name for ollama [default]:")).toContain("Account name for ollama [default]:");
+        await t.type("home");
+        await t.press({ name: "enter" });
+        expect(await t.shows("Ollama server address for ollama:home: http://localhost:11434")).toContain("Ollama server address for ollama:home: http://localhost:11434");
+        await t.press({ name: "u", ctrl: true }, { name: "paste", text: server.url }, { name: "enter" });
+        expect((await t.shows("the model changed")).replace(/\s+/g, " ")).toContain("using ollama:home; the model changed from claude-sonnet-5-5 to ollama:qwen3:8b");
+        expect(t.header()).toContain("ollama:home · ollama:qwen3:8b");
+        expect(server.requests.map(request => request.path)).toContain("/api/tags");
+        t.app.stop();
+      } finally {
+        await server.stop();
+        rmSync(join(paths.runtime, "auth", "api-keys", "ollama"), { recursive: true, force: true });
+        await saveConfig({ ollamaAccount: "" });
+      }
+    });
+
+    test("a chat picker turns the composer into a / search bar: typing filters the options live, arrows move through the matches, Enter picks the original option and the › prompt returns", async () => {
+      const directory = mkdtempSync(join(home.path(), "picker-search-"));
+      const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-opus-4.5", "openai/gpt-5", "openai/gpt-5-mini", "google/gemini-2.5-pro", "meta/llama-4", "jkl/kimi-k2", "qwen/qwen3-coder", "x/grok-4", "mistral/devstral"];
+      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
+        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
+          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: models.map(id => ({ id, context_length: 200000, supported_parameters: ["tools"] })) });
+          return new Response("unexpected", { status: 500 });
+        }, { preconnect: fetch.preconnect },
+      ));
+      const composer = (t: Awaited<ReturnType<typeof app>>): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.filter(line => line.includes("│")).join("\n")) : ""; };
+      const options = (t: Awaited<ReturnType<typeof app>>): string[] => { const screen = t.screen(); return screen?.kind === "chat" ? screen.footer.map(line => Bun.stripANSI(line)).filter(line => /^(❯| ) /.test(line)).map(line => line.trimEnd()) : []; };
+      try {
+        const t = await app(directory);
+        await t.command("/login openrouter work --key");
+        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
+        await t.press({ name: "paste", text: "sk-or-ui" }, { name: "enter" });
+        expect(await t.shows("the model changed")).toContain("openrouter:work");
+        expect(composer(t)).toContain("› ");
+
+        await t.command("/model");
+        expect(await t.shows("openai/gpt-5-mini")).toContain("↑↓ enter   esc cancels");
+        expect(composer(t)).toContain("/ type to filter");
+        expect(composer(t)).not.toContain("› ");
+        await t.type("CLAUDE 4.5");
+        expect(options(t)).toEqual(["❯ ● anthropic/claude-sonnet-4.5  openrouter", "    anthropic/claude-opus-4.5  openrouter"]);
+        expect(composer(t)).toContain("/ CLAUDE 4.5");
+        expect(t.text()).toContain("2 of 10 matches");
+        await t.press({ name: "down" }, { name: "down" });
+        expect(options(t)).toEqual(["  ● anthropic/claude-sonnet-4.5  openrouter", "❯   anthropic/claude-opus-4.5  openrouter"]);
+        await t.press({ name: "u", ctrl: true });
+        expect(options(t).length).toBeGreaterThan(2);
+        expect(options(t)).toContain("❯   anthropic/claude-opus-4.5  openrouter");
+        await t.type("jk");
+        expect(options(t)).toEqual(["❯   jkl/kimi-k2  openrouter"]);
+        await t.type("zz");
+        expect(options(t)).toEqual(["  no matches"]);
+        await t.press({ name: "enter" });
+        expect(composer(t)).toContain("/ jkzz");
+        await t.press({ name: "backspace" }, { name: "backspace" }, { name: "enter" });
+        expect(await t.shows("model jkl/kimi-k2")).toContain("model jkl/kimi-k2");
+        expect(composer(t)).toContain("› ");
+        expect(composer(t)).not.toContain("/ jk");
+        expect(t.header()).toContain("openrouter:work · jkl/kimi-k2");
+        t.app.stop();
+      } finally {
+        mock.mockRestore();
+        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
+        await saveConfig({ openrouterAccount: "" });
+      }
+    });
+
+    test("searching a chat picker leaves the draft alone: Esc cancels it and the › prompt comes back with the draft", async () => {
+      const t = await app(mkdtempSync(join(home.path(), "picker-draft-")));
+      const composer = (): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.filter(line => line.includes("│")).join("\n")) : ""; };
+      await t.type("my draft");
+      const cancelled = t.app["ask"]({ kind: "pick", title: "version", options: ["gpt-4.1", "gpt-5", "claude-4.5"], opts: undefined });
+      await t.type("4.");
+      expect(composer()).toContain("/ 4.");
+      expect(composer()).not.toContain("my draft");
+      expect(t.text()).toContain("❯ gpt-4.1");
+      expect(t.text()).not.toContain("gpt-5");
+      await t.press({ name: "escape" });
+      expect(await cancelled).toBeNull();
+      expect(composer()).toContain("› my draft");
+      const picked = t.app["ask"]({ kind: "pick", title: "version", options: ["gpt-4.1", "gpt-5", "claude-4.5"], opts: { current: 1, digits: true } });
+      await t.type("5");
+      expect(t.text()).toContain("❯ ● gpt-5");
+      await t.press({ name: "down" }, { name: "enter" });
+      expect(await picked).toBe(2);
+      expect(composer()).toContain("› my draft");
+      t.app.stop();
+    });
+
+    test("Google sign-in updates the header after confirmation and restores the model across restarts", async () => {
+      const directory = mkdtempSync(join(home.path(), "google-ui-"));
+      const google = googleFixture(directory);
+      let t = await app(directory);
+      try {
+        for (const invalid of ["/login gemini", "/login google work"]) {
+          await t.command(invalid);
+          expect(await t.shows("/login: usage: login")).toContain("<name>");
+        }
+        await t.command("/login gemini work");
+        expect(await t.shows("Waiting for Google sign-in")).toContain("esc cancels");
+        expect(t.header()).not.toContain("gemini:work");
+        await t.press({ name: "escape" });
+        expect(await t.shows("cancelled")).toContain("cancelled");
+
+        await t.command("/login gemini work");
+        writeFileSync(google.approval, "");
+        expect(await t.shows("signed in to Google")).toContain("gemini:work");
+        expect(t.header()).toContain("gemini:work · Gemini default");
+        await t.command("/model");
+        expect(await t.shows("Gemini High")).toContain("❯ ● Gemini default");
+        await t.press({ name: "down" }, { name: "enter" });
+        expect(await t.shows("model test-high")).toContain("model test-high");
+
+        t.app.stop();
+        t = await app(directory);
+        expect(t.header()).toContain("gemini:work · test-high");
+        await t.command("/accounts gemini:work");
+        expect(await t.shows("using gemini:work")).toContain("using gemini:work");
+        t.terminal.handOver = async (argv, cwd) => {
+          expect(argv.slice(1)).toEqual(["--model", "test-high"]);
+          expect(realpathSync(cwd)).toBe(realpathSync(directory));
+          return 0;
+        };
+        await t.command("/gemini");
+        expect(await t.shows("back from Gemini")).toContain("back from Gemini");
+        await t.command("/accounts");
+        expect(await t.shows("gemini:work")).toMatch(/❯ ● gemini:work/);
+        writeFileSync(google.catalog, "new-model\tNew Model");
+        await t.press({ name: "enter" });
+        expect(await t.shows("Switched to Gemini default")).toContain("test-high");
+        expect(t.header()).toContain("gemini:work · Gemini default");
+
+        await t.command("/logout gemini work");
+        expect(await t.shows("signed out")).toContain("gemini:work");
+        expect(t.header()).toContain("(signed out)");
+      } finally {
+        t.app.stop();
+        google.restore();
+      }
     });
 
     test("every runnable slash command and its orca CLI command call the same table entry with the same arguments", async () => {
@@ -160,8 +568,9 @@ describe("the app", () => {
       try {
         for (const c of COMMANDS.filter(x => x.run !== null && x.name !== "kill")) {
           process.stdout.write = (): boolean => true;
-          try { expect(await main([c.name, "arg", "--conversation", id])).toBe(0); } finally { process.stdout.write = write; }
-          await t.type(`/${c.name} arg`);
+          const args = c.args.length > 0 ? ["arg"] : [];
+          try { expect(await main([c.name, ...args, "--conversation", id])).toBe(0); } finally { process.stdout.write = write; }
+          await t.type(["/" + c.name, ...args].join(" "));
           await t.press({ name: "enter" });
           await t.shows(`ran ${c.name}`);
         }
@@ -171,8 +580,8 @@ describe("the app", () => {
         await t.press({ name: "enter" });
         await Bun.sleep(100);
       } finally { for (const c of COMMANDS) c.run = saved.get(c.name) ?? null; }
-      const runnable = COMMANDS.filter(c => c.run !== null && c.name !== "kill").map(c => c.name);
-      expect(calls).toEqual([...runnable.flatMap(name => [`${name} arg chat`, `${name} arg chat`]), "kill  chat", "kill  chat"]);
+      const runnable = COMMANDS.filter(c => c.run !== null && c.name !== "kill").map(c => `${c.name} ${c.args.length > 0 ? "arg" : ""} chat`);
+      expect(calls).toEqual([...runnable.flatMap(call => [call, call]), "kill  chat", "kill  chat"]);
       expect(t.app["quitting"]).toBe(true);
     });
 
@@ -408,6 +817,94 @@ describe("the app", () => {
       t.app.stop();
     });
 
+    test("the Agents page lists running agents under Active, then the rest by last use under date headings; keys and the wheel pass over the headings, the wheel moves the list or the details and never the chat, and the selection follows its agent", async () => {
+      const now = Date.parse("2026-12-09T12:30:00.000Z"), ago = (minutes: number): string => new Date(now - minutes * 60_000).toISOString();
+      const t = fakeTerminal();
+      const scrolled: string[] = [];
+      const sleeper = Bun.spawn(["sleep", "60"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-agents-")), now: () => now, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }),
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      await a.start();
+      await t.dismiss();
+      const id = a.conversationId();
+      const add = async (agent: string, patch: Partial<RunRecord>): Promise<RunRecord> => {
+        const record: RunRecord = { ...newRun({ conversation: id, agent, role: "worker", bundle: "worker", branch: agent, runner: "plain" }), state: "exited", ...patch };
+        await writeRun(record);
+        return record;
+      };
+      await add("worker-old", { startedAt: ago(3 * 24 * 60 + 60), endedAt: ago(3 * 24 * 60) });
+      const early = await add("worker-early", { startedAt: ago(120), endedAt: ago(60) });
+      await add("worker-live", { state: "running", pid: sleeper.pid, startedAt: ago(2 * 24 * 60) });
+      await add("worker-late", { state: "failed", startedAt: ago(180), endedAt: ago(10) });
+      await add("worker-yesterday", { state: "reported", startedAt: ago(25 * 60), endedAt: ago(24 * 60) });
+      mkdirSync(dirname(early.log), { recursive: true });
+      writeFileSync(early.log, Array.from({ length: 40 }, (_, i) => `log line ${i}`).join("\n"));
+      const listed = (count: number): string[] => t.text().split("\n").slice(3, 3 + count).map(line => line.slice(0, 30).trim());
+      const table = { x: 10, y: 5 }, details = { x: 10, y: 20 };
+
+      try {
+        t.terminal.scroll = by => { scrolled.push(by); };
+        await t.press({ name: "a", ctrl: true });
+        await t.shows("› worker-live");
+        expect(listed(7)).toEqual(["Active", "› worker-live", "Today", "worker-late", "worker-early", "Yesterday", "worker-yesterday"]);
+        expect(listed(9).slice(7).join(" · ")).toMatch(/^\w{3} \d Dec · worker-old$/);
+        expect(t.text()).toContain("1 of 5");
+        await t.press({ name: "up" });
+        expect(listed(2)).toEqual(["Active", "› worker-live"]);
+        await t.press({ name: "char", text: "j" });
+        await t.shows("› worker-late");
+        expect(listed(4)).toEqual(["Active", "worker-live", "Today", "› worker-late"]);
+        await t.press({ name: "enter" });
+        expect(await t.shows("worker-late is not running")).toContain("› worker-late");
+
+        await t.press({ name: "wheeldown", ...table });
+        await t.shows("› worker-early");
+        await t.press({ name: "wheeldown", ...table });
+        await t.shows("› worker-yesterday");
+        expect(listed(7).slice(4)).toEqual(["worker-early", "Yesterday", "› worker-yesterday"]);
+        await t.press({ name: "wheelup", ...table });
+        await t.shows("› worker-early");
+        expect(await t.shows("log line 18")).not.toContain("log line 19");
+        expect(t.text()).toContain("3 of 5");
+        await t.press({ name: "wheeldown", ...details });
+        expect(await t.shows("log line 19")).toContain("› worker-early");
+        await t.press({ name: "wheelup", ...details }, { name: "wheelup", ...details });
+        expect(t.text()).not.toContain("log line 19");
+        await t.press({ name: "wheeldown", ...details }, { name: "wheeldown", ...table });
+        await t.shows("› worker-yesterday");
+        await t.press({ name: "wheelup", ...table });
+        await t.shows("› worker-early");
+        expect(await t.shows("log line 18")).not.toContain("log line 19");
+        expect(scrolled).toEqual([]);
+
+        await updateRun(id, "worker-old", { endedAt: ago(1) });
+        await t.press({ name: "char", text: "r" });
+        await t.shows("4 of 5");
+        expect(listed(8)).toEqual(["Active", "worker-live", "Today", "worker-old", "worker-late", "› worker-early", "Yesterday", "worker-yesterday"]);
+      } finally {
+        sleeper.kill();
+        a.stop();
+      }
+    });
+
+    test("an agent still marked running whose process is gone is listed on the Agents page by when its log was last written", async () => {
+      const now = Date.parse("2026-12-09T12:30:00.000Z"), ago = (minutes: number): Date => new Date(now - minutes * 60_000);
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-agents-log-")), now);
+      const id = t.app.conversationId();
+      const died: RunRecord = { ...newRun({ conversation: id, agent: "worker-died", role: "worker", bundle: "worker", branch: "died", runner: "plain" }), state: "running", startedAt: ago(3 * 24 * 60).toISOString() };
+      const ended: RunRecord = { ...newRun({ conversation: id, agent: "worker-ended", role: "worker", bundle: "worker", branch: "ended", runner: "plain" }), state: "exited", startedAt: ago(120).toISOString(), endedAt: ago(60).toISOString() };
+      await writeRun(died);
+      await writeRun(ended);
+      mkdirSync(dirname(died.log), { recursive: true });
+      writeFileSync(died.log, "last words\n");
+      utimesSync(died.log, ago(30), ago(30));
+      await t.press({ name: "a", ctrl: true });
+      await t.shows("› worker-died");
+      expect(t.text().split("\n").slice(3, 6).map(line => line.slice(0, 30).trim())).toEqual(["Today", "› worker-died", "worker-ended"]);
+      expect(t.text()).toMatch(/worker-died\s+exited/);
+      t.app.stop();
+    });
+
     test("a finished selection is copied to the clipboard and a clicked link opens in the browser; only web and mail links open", async () => {
       const copied: string[] = [], opened: string[] = [];
       const t = fakeTerminal();
@@ -504,6 +1001,445 @@ describe("the app", () => {
       await saveConfig({ plugins: [] });
       t.app.stop();
     });
+
+    function removalPlugin(name: string, remove: () => Promise<void>): BuiltinPlugin {
+      return { name, dir: join(import.meta.dir, name), ui: null,
+        index: async () => ({ default: definePlugin({ name, description: name, tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), bundles: [], guard: [], retention: [],
+          provides: [], uses: [], emits: [], on: [], ui: null, background: "./background.ts" }) }),
+        background: async () => ({ default: defineBackground({ watchers: [], memory: null, runner: null, stop: null, remove }) }) };
+    }
+
+    async function until(check: () => boolean | Promise<boolean>): Promise<boolean> {
+      for (let waited = 0; waited < 5000 && !await check(); waited += 20) await Bun.sleep(20);
+      return check();
+    }
+
+    async function selectInBubbles(t: Awaited<ReturnType<typeof app>>, chat: { id: string }): Promise<void> {
+      const row = (): number => t.app["page"]?.rows.findIndex(shown => shown.id === `conversation:${chat.id}`) ?? -1;
+      await t.press({ name: "b", ctrl: true });
+      expect(await until(() => t.text().includes("[Bubbles]") && row() !== -1)).toBe(true);
+      await t.press(...Array.from({ length: row() }, (): Key => ({ name: "char", text: "j" })));
+      expect(await until(() => t.text().includes(`id ${chat.id}`))).toBe(true);
+    }
+
+    async function deleteFromBubbles(t: Awaited<ReturnType<typeof app>>, chat: { id: string; name: string }): Promise<void> {
+      await selectInBubbles(t, chat);
+      await t.press({ name: "char", text: "d" });
+      expect(await t.shows(`delete chat ${chat.name}?`, 5000)).toContain(`delete chat ${chat.name}?`);
+      await t.press({ name: "char", text: "y" });
+    }
+
+    test("d on the open chat closes its tab and row at once and says deleting; keys keep working during a slow cleanup, the chat is never restarted, and deleted is shown with the plugins' notes when it ends", async () => {
+      const cleanup = Promise.withResolvers<null>();
+      const builtins = builtinPlugins();
+      registerBuiltins([removalPlugin("closer", async () => { await cleanup.promise; throw new Error("its window stayed open"); })]);
+      await saveConfig({ plugins: ["closer"] });
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-delete-"));
+      const kept = await createConversation(dir, "kept");
+      await Bun.sleep(5);
+      const doomed = await createConversation(dir, "doomed");
+      const t = await app(dir);
+      try {
+        expect(t.app.conversationId()).toBe(doomed.id);
+        const startsOf = (id: string): number => t.started.filter(c => c === id).length;
+        expect(await until(() => startsOf(doomed.id) === 1)).toBe(true);
+
+        await deleteFromBubbles(t, doomed);
+        expect(await t.shows("deleting doomed…", 5000)).toContain("deleting doomed…");
+        expect(t.text()).toMatch(/─ kept/);
+        expect(t.text()).not.toMatch(/─ doomed/);
+        expect(await until(() => t.app.conversationId() === kept.id)).toBe(true);
+        expect(existsSync(paths.meta(doomed.id))).toBe(true);
+
+        await t.app.refresh();
+        expect(t.text()).toContain("deleting doomed…");
+        await t.press({ name: "escape" });
+        const screen = t.screen();
+        expect(screen?.kind === "chat" ? screen.header?.tabs.map(tab => tab.label) : []).toEqual(["kept"]);
+        await t.type("still here");
+        await t.press({ name: "enter" });
+        expect(await until(async () => (await pending(kept.id, "orchestrator")).some(i => i.message.text === "still here"))).toBe(true);
+        await t.app.refresh();
+        expect(startsOf(doomed.id)).toBe(1);
+        expect(existsSync(paths.meta(doomed.id))).toBe(true);
+
+        cleanup.resolve(null);
+        expect(await t.shows("deleted doomed", 5000)).toContain("deleted doomed (closer remove: its window stayed open)");
+        expect(existsSync(paths.conversation(doomed.id))).toBe(false);
+        t.app["switchTo"](doomed, "close");
+        await t.press({ name: "l", ctrl: true }, { name: "h", ctrl: true });
+        await t.app.refresh();
+        expect(t.app.conversationId()).toBe(kept.id);
+        expect(existsSync(paths.conversation(doomed.id))).toBe(false);
+        expect(startsOf(doomed.id)).toBe(1);
+      } finally {
+        cleanup.resolve(null);
+        await saveConfig({ plugins: [] });
+        registerBuiltins(builtins);
+        t.app.stop();
+      }
+    }, 30_000);
+
+    test("a chat that another process is deleting is not opened from its stale Bubbles row or its tab and its daemon is not started; once it is gone, a late switch does not bring its folder back", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-elsewhere-"));
+      const leaving = await createConversation(dir, "leaving");
+      await Bun.sleep(5);
+      const kept = await createConversation(dir, "kept");
+      const t = await app(dir);
+      expect(t.app.conversationId()).toBe(kept.id);
+      await selectInBubbles(t, leaving);
+      expect(await markDeleting(leaving.id)).toEqual({ ok: true, data: null });
+
+      await t.press({ name: "enter" });
+      expect(await t.shows("leaving is being deleted", 5000)).toContain("leaving is being deleted");
+      await t.press({ name: "escape" }, { name: "l", ctrl: true });
+      await t.app.refresh();
+      expect(t.app.conversationId()).toBe(kept.id);
+      expect(t.started).not.toContain(leaving.id);
+
+      expect(await removeConversation(leaving.id, () => {})).toEqual({ ok: true, data: null });
+      t.app["switchTo"](leaving, "close");
+      await t.press({ name: "l", ctrl: true });
+      await t.app.refresh();
+      expect(t.app.conversationId()).toBe(kept.id);
+      expect(t.started).not.toContain(leaving.id);
+      expect(existsSync(paths.conversation(leaving.id))).toBe(false);
+      t.app.stop();
+    }, 30_000);
+
+    test("a delete that cannot finish says what is left and how to finish it; the chat stays off the list instead of coming back half deleted", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-stuck-"));
+      const stuck = await createConversation(dir, "stuck");
+      await Bun.sleep(5);
+      const kept = await createConversation(dir, "kept");
+      const locked = join(paths.logs(stuck.id), "locked");
+      mkdirSync(locked, { recursive: true });
+      writeFileSync(join(locked, "agent.log"), "still open");
+      chmodSync(locked, 0o500);
+      const t = await app(dir);
+      expect(t.app.conversationId()).toBe(kept.id);
+
+      let said = "";
+      try {
+        await deleteFromBubbles(t, stuck);
+        said = await t.shows("delete stuck failed", 10_000);
+      } finally { chmodSync(locked, 0o700); }
+      expect(said).toContain(`delete stuck failed: chat folder left; finish with: orca delete --conversation ${stuck.id}`);
+      expect(t.text()).toMatch(/─ kept/);
+      expect(t.text()).not.toMatch(/─ stuck/);
+      expect(t.app.conversationId()).toBe(kept.id);
+      expect(t.started).not.toContain(stuck.id);
+
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (): boolean => true;
+      try { expect(await main(["delete", "--conversation", stuck.id])).toBe(0); } finally { process.stdout.write = write; }
+      expect(existsSync(paths.conversation(stuck.id))).toBe(false);
+      t.app.stop();
+    }, 30_000);
+
+    test("a long chat opens showing only its last messages; scrolling up loads the earlier ones in chunks under the same keys, and all of them and their folds stay reachable", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-long-"));
+      const chat = await createConversation(dir, null);
+      writeHistory(chat.id, Array.from({ length: 200 }, (_, i) => i === 3 ? reported("worker-a", "early report") : said(`message ${i}`)));
+      const t = await app(dir);
+      const items = (): screens.ScreenItem[] => shownItems(t.screen());
+      const tail = items();
+      expect(itemLines(tail).slice(0, 2)).toEqual(["↑ 140 earlier items · scroll up to load them", "message 140"]);
+      expect(itemLines(tail).at(-1)).toBe("message 199");
+      expect(tail.length).toBe(61);
+
+      await t.act({ kind: "earlier", all: false });
+      expect(itemLines(items()).slice(0, 2)).toEqual(["↑ 80 earlier items · scroll up to load them", "message 80"]);
+      expect(items().slice(-60).map((item, i) => item === tail[i + 1])).toEqual(tail.slice(1).map(() => true));
+
+      await t.act({ kind: "earlier", all: true });
+      expect(itemLines(items()).slice(0, 4)).toEqual(["message 0", "message 1", "message 2", "✉ from agent worker-a"]);
+      expect(items().map(item => item.key)).toEqual(Array.from({ length: 200 }, (_, i) => `p-${i}`));
+      await t.act({ kind: "toggle", key: "p-3" });
+      const report = items()[3];
+      expect(report?.kind === "fold" ? [report.open, report.rows.map(row => Bun.stripANSI(row).trim())] : null).toEqual([true, ["early report"]]);
+      await t.act({ kind: "earlier", all: false });
+      expect(items().length).toBe(200);
+      t.app.stop();
+    });
+
+    test("what is rendered is kept: a new entry, a fold toggle and switching away and back re-render only what changed; a new width re-renders it all", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-kept-"));
+      const [one, two] = [await createConversation(dir, null), await createConversation(dir, null)];
+      writeHistory(one.id, [reported("worker-a", "a report"), ...Array.from({ length: 20 }, (_, i) => said(`one ${i}`))]);
+      writeHistory(two.id, [said("two 0")]);
+      const t = await app(dir);
+      if (t.app.conversationId() !== one.id) await t.press({ name: "l", ctrl: true });
+      await t.app.refresh();
+      const items = (): screens.ScreenItem[] => shownItems(t.screen());
+      const same = (now: screens.ScreenItem[], before: screens.ScreenItem[]): boolean[] => before.map((item, i) => now[i] === item);
+      const transcript = t.app["transcript"];
+      const first = items();
+      expect(itemLines(first).at(-1)).toBe("one 19");
+
+      await transcript.append(said("one more"));
+      await t.app.poll();
+      const grown = items();
+      expect(itemLines(grown).at(-1)).toBe("one more");
+      expect(grown.length).toBe(first.length + 1);
+      expect(same(grown, first)).toEqual(first.map(() => true));
+
+      await t.act({ kind: "toggle", key: "p-0" });
+      const opened = items();
+      expect(opened[0]?.kind === "fold" ? opened[0].open : null).toBe(true);
+      expect(same(opened, grown)).toEqual(grown.map((_, i) => i > 0));
+
+      await t.press({ name: "l", ctrl: true });
+      expect(t.app.conversationId()).toBe(two.id);
+      expect(itemLines(items())).toEqual(["two 0"]);
+      await t.press({ name: "h", ctrl: true });
+      await t.app.refresh();
+      expect(t.app.conversationId()).toBe(one.id);
+      expect(t.app["transcript"]).toBe(transcript);
+      expect(same(items(), opened)).toEqual(opened.map(() => true));
+
+      t.terminal.cols = 60;
+      await t.app.poll();
+      expect(itemLines(items())).toEqual(itemLines(opened));
+      expect(same(items(), opened)).toEqual(opened.map(() => false));
+      t.app.stop();
+    });
+
+    test("a chat is painted before its daemon has started; a failed start still flashes, but not for a chat the user has already left", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-paint-"));
+      const [one, two] = [await createConversation(dir, null), await createConversation(dir, null)];
+      writeHistory(one.id, [said(`${one.id} says hi`)]);
+      writeHistory(two.id, [said(`${two.id} says hi`)]);
+      const starts = new Map<string, PromiseWithResolvers<Result<number>>[]>();
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }),
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {},
+        ensureDaemon: conversation => {
+          const start = Promise.withResolvers<Result<number>>();
+          starts.set(conversation, [...(starts.get(conversation) ?? []), start]);
+          return start.promise;
+        } });
+      const asked = async (conversation: string, times: number): Promise<number> => {
+        for (let waited = 0; waited < 2000 && (starts.get(conversation)?.length ?? 0) < times; waited += 10) await Bun.sleep(10);
+        return starts.get(conversation)?.length ?? 0;
+      };
+      await a.start();
+      const first = a.conversationId(), second = first === one.id ? two.id : one.id;
+      const tabs = (): string[] => { const screen = t.screen(); return screen?.kind === "chat" && screen.header !== null ? screen.header.tabs.filter(tab => tab.active).map(tab => tab.label) : []; };
+      expect(await asked(first, 1)).toBe(1);
+      expect(itemLines(shownItems(t.screen()))).toEqual([`${first} says hi`]);
+      expect(tabs()).toEqual([first]);
+
+      await t.press({ name: "l", ctrl: true });
+      expect(itemLines(shownItems(t.screen()))).toEqual([`${second} says hi`]);
+      expect(tabs()).toEqual([second]);
+      expect(await asked(second, 1)).toBe(1);
+      await t.type("draft");
+      expect(t.text()).toContain("› draft");
+
+      await t.press({ name: "h", ctrl: true });
+      expect(await asked(first, 2)).toBe(2);
+      for (const start of starts.get(second) ?? []) start.resolve({ ok: false, error: "the second is broken" });
+      await Bun.sleep(40);
+      expect(t.text()).not.toContain("the second is broken");
+      expect(itemLines(shownItems(t.screen()))).toEqual([`${first} says hi`]);
+      for (const start of starts.get(first) ?? []) start.resolve({ ok: false, error: "the first is broken" });
+      expect(await t.shows("daemon: the first is broken")).toContain("daemon: the first is broken");
+      a.stop();
+    });
+
+    test("a message waiting for a daemon whose start is slow asks for that start once, not again every slow poll; after the start fails the next slow poll asks again", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-wake-"));
+      const c = await createConversation(dir, null);
+      const starts: PromiseWithResolvers<Result<number>>[] = [];
+      const clock = { now: 0 };
+      const asked = { next: Promise.withResolvers<null>() };
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => clock.now, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }),
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {},
+        ensureDaemon: () => {
+          const start = Promise.withResolvers<Result<number>>();
+          starts.push(start);
+          asked.next.resolve(null);
+          return start.promise;
+        } });
+      const slowPolls = async (periods: number): Promise<void> => {
+        for (let period = 0; period < periods; period++) {
+          clock.now += 2001;
+          asked.next = Promise.withResolvers<null>();
+          await Promise.race([a.poll(), asked.next.promise]);
+        }
+      };
+      await a.start();
+      await asked.next.promise;
+      starts[0]?.resolve({ ok: true, data: 0 });
+      const called = async (times: number): Promise<void> => { while (starts.length < times) await Bun.sleep(5); };
+      await say(c.id, "anyone there", [], "steer");
+      await slowPolls(4);
+      await called(2);
+      expect(starts.length - 1).toBe(1);
+      starts[1]?.resolve({ ok: false, error: "the runner is broken" });
+      await slowPolls(3);
+      await called(3);
+      expect(starts.length - 1).toBe(2);
+      expect(t.text()).not.toContain("the runner is broken");
+      for (const start of starts) start.resolve({ ok: true, data: 0 });
+      a.stop();
+    });
+
+    test("a poll that is still running is not overlapped by the next one, which runs once it ends", async () => {
+      const before = builtinPlugins();
+      const gates: PromiseWithResolvers<null>[] = [];
+      const counting = { running: 0, most: 0, held: true };
+      const release = (): void => { counting.held = false; for (const gate of gates) gate.resolve(null); };
+      registerBuiltins([{ ...EXAMPLE, ui: async () => ({ default: defineUi({ tabs: [], commands: [], toolLines: {}, folds: {}, counts: [{ id: "slow", label: n => `${n} slow`,
+        count: async () => {
+          if (!counting.held) return 0;
+          const gate = Promise.withResolvers<null>();
+          counting.running++;
+          counting.most = Math.max(counting.most, counting.running);
+          gates.push(gate);
+          await gate.promise;
+          counting.running--;
+          return 0;
+        } }] }) }) }]);
+      await saveConfig({ plugins: ["example"] });
+      const clock = { now: 0 };
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-overlap-")), now: () => clock.now, ensureDaemon: async () => ({ ok: true, data: 0 }),
+        clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }),
+        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      const counted = async (calls: number, ms: number): Promise<number> => {
+        for (let waited = 0; waited < ms && gates.length < calls; waited += 10) await Bun.sleep(10);
+        return gates.length;
+      };
+      try {
+        const starting = a.start();
+        expect(await counted(1, 5000)).toBe(1);
+        clock.now += 2001;
+        const next = a.poll();
+        const overlapping = await counted(2, 500);
+        gates[0]?.resolve(null);
+        const afterwards = await counted(2, 5000);
+        release();
+        await next;
+        await starting;
+        expect({ overlapping, afterwards, most: counting.most }).toEqual({ overlapping: 1, afterwards: 2, most: 1 });
+      } finally {
+        release();
+        a.stop();
+        registerBuiltins(before);
+        await saveConfig({ plugins: [] });
+      }
+    });
+
+    test("a plugin count that does not come back holds neither the start nor the next poll and is not asked again meanwhile; the footer shows it once it answers", async () => {
+      const before = builtinPlugins();
+      const gate = Promise.withResolvers<null>();
+      const asked = { times: 0 };
+      registerBuiltins([{ ...EXAMPLE, ui: async () => ({ default: defineUi({ tabs: [], commands: [], toolLines: {}, folds: {}, counts: [{ id: "slow", label: n => `${n} slow`,
+        count: async () => { asked.times++; await gate.promise; return 2; } }] }) }) }]);
+      await saveConfig({ plugins: ["example"] });
+      const clock = { now: 0 };
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-silent-")), now: () => clock.now, ensureDaemon: async () => ({ ok: true, data: 0 }),
+        clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }),
+        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      const within = (work: Promise<void>, ms: number): Promise<string> => Promise.race([work.then(() => "done"), Bun.sleep(ms).then(() => "held")]);
+      try {
+        expect(await within(a.start(), 8000)).toBe("done");
+        await t.dismiss();
+        for (let waited = 0; waited < 5000 && asked.times === 0; waited += 10) await Bun.sleep(10);
+        clock.now += 2001;
+        expect(await within(a.poll(), 4000)).toBe("done");
+        clock.now += 2001;
+        expect(await within(a.poll(), 4000)).toBe("done");
+        expect(asked.times).toBe(1);
+        expect(t.text()).not.toContain("2 slow");
+        gate.resolve(null);
+        expect(await t.shows("2 slow", 8000)).toContain("2 slow");
+      } finally {
+        gate.resolve(null);
+        a.stop();
+        registerBuiltins(before);
+        await saveConfig({ plugins: [] });
+      }
+    });
+
+    test("plugin pages and commands load after the paint: keys work meanwhile, a command waits for its plugin, and what loaded for a chat the user left is dropped", async () => {
+      const before = builtinPlugins();
+      const gates: PromiseWithResolvers<void>[] = [];
+      const loadUi = EXAMPLE.ui;
+      registerBuiltins([{ ...EXAMPLE, ui: async () => {
+        const gate = Promise.withResolvers<void>();
+        gates.push(gate);
+        await gate.promise;
+        if (loadUi === null) throw new Error("the example plugin has a ui");
+        return loadUi();
+      } }]);
+      await saveConfig({ plugins: ["example"] });
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-plugged-"));
+      const [one, two] = [await createConversation(dir, null), await createConversation(dir, null)];
+      writeHistory(one.id, [said(`${one.id} says hi`)]);
+      writeHistory(two.id, [said(`${two.id} says hi`)]);
+      const t = fakeTerminal();
+      const started: string[] = [];
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async conversation => { started.push(conversation); return { ok: true, data: 0 }; },
+        clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }),
+        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      const loading = async (count: number): Promise<number> => {
+        for (let waited = 0; waited < 2000 && gates.length < count; waited += 10) await Bun.sleep(10);
+        return gates.length;
+      };
+      const footer = (): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.join("\n")) : ""; };
+      const bound = (): string[] => a["uis"].map(ui => ui.ctx.conversation);
+      try {
+        const starting = a.start();
+        expect(await loading(1)).toBe(1);
+        const first = a.conversationId(), second = first === one.id ? two.id : one.id;
+        expect(itemLines(shownItems(t.screen()))).toEqual([`${first} says hi`]);
+        expect(footer()).toContain(" plugins · Ctrl+P");
+        expect(footer()).not.toContain("0 plugins");
+        gates[0]?.resolve();
+        await starting;
+        expect(footer()).toContain("1 plugin · Ctrl+P");
+        expect(bound()).toEqual([first]);
+        expect(started).toEqual([first]);
+
+        await t.press({ name: "l", ctrl: true });
+        expect(await loading(2)).toBe(2);
+        expect(itemLines(shownItems(t.screen()))).toEqual([`${second} says hi`]);
+        expect(bound()).toEqual([]);
+        const waiting = t.command("/pin buy milk");
+        await Bun.sleep(40);
+        expect(t.text()).not.toContain("unknown command");
+        expect(t.text()).not.toContain("pinned");
+        await t.press({ name: "h", ctrl: true });
+        await a.refresh();
+        expect(gates.length).toBe(2);
+        expect(bound()).toEqual([first]);
+        gates[1]?.resolve();
+        await waiting;
+        expect(await t.shows("was not run: the chat changed")).not.toContain("unknown command");
+        await Bun.sleep(40);
+        expect(bound()).toEqual([first]);
+        expect(started.toSorted()).toEqual([first, first, second].toSorted());
+
+        await t.press({ name: "l", ctrl: true });
+        await a.refresh();
+        expect(gates.length).toBe(2);
+        await t.command("/pin buy milk");
+        expect(await t.shows("pinned")).not.toContain("unknown command");
+        expect(bound()).toEqual([second]);
+        await a.refresh();
+        expect(await t.shows("1 pin")).toContain("1 pin");
+      } finally {
+        for (const gate of gates) gate.resolve();
+        a.stop();
+        await saveConfig({ plugins: [] });
+        registerBuiltins(before);
+      }
+    });
   });
 });
 
@@ -549,10 +1485,46 @@ describe("the picker", () => {
       expect(rows).toEqual(["  o6", "  o7", "  o8", "❯ o9", "10 of 12"]);
     });
 
+    test("search filters by every word of the query, case-insensitively, against the plain text of each option", () => {
+      const options = ["anthropic/claude-sonnet-5.5", "\x1b[1mopenai/gpt-5\x1b[0m", "google/gemini-3"];
+      const cases: [string, number[]][] = [["", [0, 1, 2]], ["  ", [0, 1, 2]], ["claude 5", [0]], ["SONNET", [0]], ["5", [0, 1]], ["gpt-5", [1]], ["[1m", []], ["o g", [1, 2]], ["nope", []]];
+      for (const [query, expected] of cases) expect(pickMatches(options, query)).toEqual(expected);
+    });
+
+    test("filtering keeps the highlighted option while it matches, else the first match; Enter sends the original index and does nothing with no matches; clearing shows every option", () => {
+      const start = pickStart("model", ["alpha", "beta", "gamma", "delta"], { current: 2, digits: false });
+      const typed = pickFilter(start, "ta");
+      expect(typed.index).toBe(1);
+      expect(plain(pickRows(typed, 40, 10))).toEqual(["❯   beta", "    delta"]);
+      const down = searchKey(typed, { name: "down" });
+      const moved = down.kind === "move" ? down.state : typed;
+      expect(moved.index).toBe(3);
+      expect(searchKey(moved, { name: "down" })).toEqual({ kind: "move", state: moved });
+      expect(searchKey(moved, { name: "enter" })).toEqual({ kind: "done", index: 3 });
+      expect(searchKey(moved, { name: "escape" })).toEqual({ kind: "done", index: null });
+      expect(searchKey(moved, { name: "char", text: "j" })).toEqual({ kind: "ignored" });
+      expect(pickFilter(moved, "delt").index).toBe(3);
+      const none = pickFilter(moved, "zzz");
+      expect(plain(pickRows(none, 40, 10))).toEqual(["  no matches"]);
+      expect(searchKey(none, { name: "enter" })).toEqual({ kind: "move", state: none });
+      expect(searchHint(none)).toBe("model   0 of 4 matches   ↑↓ enter   esc cancels");
+      const cleared = pickFilter(moved, "");
+      expect(cleared.index).toBe(3);
+      expect(plain(pickRows(cleared, 40, 10)).length).toBe(4);
+      expect(searchHint(cleared)).toBe("model   ↑↓ enter   esc cancels");
+    });
+
+    test("a filtered list longer than the room scrolls through the matches and counts them", () => {
+      const state = pickFilter(pickStart("t", Array.from({ length: 30 }, (_, i) => `o${i}`), undefined), "o1");
+      const end = searchKey(state, { name: "pagedown" });
+      const rows = plain(pickRows(end.kind === "move" ? end.state : state, 40, 5));
+      expect(rows).toEqual(["  o14", "  o15", "  o16", "❯ o17", "9 of 11"]);
+    });
+
     test("the work page shows the picker in its detail pane in place of the details", () => {
       const pick = pickStart("answer q-1: which db?", ["postgres", "sqlite"], { current: 1, digits: true });
       const rows = plain(renderWork({ tabs: [{ id: "questions", title: "Questions", count: 1 }], active: 0, rows: [{ id: "q-1", name: "which db?", status: "open", info: "", tone: "normal" }],
-        index: 0, pick, details: [{ title: "Question", lines: ["hidden while picking"] }], detailTop: 0, status: pickHint(pick), error: null }, 70, 16));
+        index: 0, top: 0, pick, details: [{ title: "Question", lines: ["hidden while picking"] }], detailTop: 0, status: pickHint(pick), error: null }, 70, 16));
       const at = rows.findIndex(r => r === "answer q-1: which db?");
       expect(at).toBeGreaterThan(0);
       expect(rows.slice(at + 1, at + 3)).toEqual(["  1   postgres", "❯ 2 ● sqlite"]);
@@ -562,10 +1534,159 @@ describe("the picker", () => {
 
     test("a long title wraps over up to three rows above the options, which stay visible", () => {
       const pick = pickStart(`${"word ".repeat(40)}end?`, ["yes", "no"], undefined);
-      const rows = plain(renderWork({ tabs: [], active: 0, rows: [], index: 0, pick, details: [], detailTop: 0, status: "", error: null }, 40, 16));
+      const rows = plain(renderWork({ tabs: [], active: 0, rows: [], index: 0, top: 0, pick, details: [], detailTop: 0, status: "", error: null }, 40, 16));
       const at = rows.findIndex(r => r.startsWith("❯ yes"));
       expect(rows.slice(at - 3, at).every(r => r.startsWith("word"))).toBe(true);
       expect(rows[at + 1]).toBe("  no");
     });
+  });
+});
+
+describe("the agents list", () => {
+  const run = (agent: string, patch: Partial<RunRecord>): RunRecord => ({ ...newRun({ conversation: "c", agent, role: "worker", bundle: "worker", branch: agent, runner: "plain" }), state: "exited", ...patch });
+  const clock = (now: string, minutes: number): Clock => ({ now: Date.parse(now), offset: () => minutes });
+  const names = (rows: Row[]): string[] => rows.map(row => row.name);
+  const listed = (runs: RunRecord[], logs: Record<string, number> = {}): AgentRun[] => runs.map(record => ({ run: record, running: record.agent.startsWith("live"), logAt: logs[record.agent] ?? null }));
+  const row = (name: string): Row => ({ id: name, name, status: "exited", info: "", tone: "dim" });
+  const table = (rows: Row[], index: number, top: number, cols = 80, height = 24): string[] => renderWork({ tabs: [{ id: "agents", title: "Agents", count: null }], active: 0, rows, index, top, pick: null,
+    details: [{ title: "Log", lines: Array.from({ length: 40 }, (_, i) => `line ${i}`) }], detailTop: 0, status: "status", error: null }, cols, height).map(line => Bun.stripANSI(line).slice(0, 16).trim());
+  const info = (rows: Row[], id: string): string => rows.find(row => row.id === id)?.info ?? "";
+
+  test("running agents come first under Active whatever their start date, then the rest by last use, newest first", () => {
+    const rows = agentRows(listed([
+      run("ended-early", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "2026-12-09T09:30:00.000Z" }),
+      run("live-old", { state: "running", startedAt: "2026-12-01T08:00:00.000Z" }),
+      run("ended-late", { startedAt: "2026-12-09T08:00:00.000Z", endedAt: "2026-12-09T11:45:00.000Z", lastTool: "bash", model: "claude-x", effort: "high" }),
+      run("never-ended", { state: "failed", startedAt: "2026-12-09T10:00:00.000Z", pidSince: "2026-12-09T10:05:00.000Z" }),
+      run("live-new", { state: "reported", startedAt: "2026-12-09T12:00:00.000Z" }),
+      run("gone", { state: "running", startedAt: "2026-12-09T07:00:00.000Z" }),
+    ]), clock("2026-12-09T12:30:00.000Z", 0));
+    expect(names(rows)).toEqual(["Active", "live-new", "live-old", "Today", "ended-late", "never-ended", "ended-early", "gone"]);
+    expect(rows.filter(row => !isHeading(row)).map(row => `${row.status} ${row.tone}`)).toEqual(["reported good", "running good", "exited dim", "failed bad", "exited dim", "exited dim"]);
+    expect(info(rows, "live-new")).toBe("12:00 · worker · -");
+    expect(info(rows, "live-old")).toBe("Tue 1 Dec 08:00 · worker · -");
+    expect(info(rows, "ended-late")).toBe("11:45 · worker · claude-x high · bash");
+    expect(info(rows, "never-ended")).toBe("10:05 · worker · -");
+  });
+
+  test("the groups follow the local date of the last use: Today, Yesterday, then the date, across midnight and in the local time zone", () => {
+    const runs = [
+      run("a", { startedAt: "2026-12-09T00:00:00.000Z", endedAt: "2026-12-09T00:10:00.000Z" }),
+      run("b", { startedAt: "2026-12-08T23:00:00.000Z", endedAt: "2026-12-08T23:50:00.000Z" }),
+      run("c", { startedAt: "2026-12-07T23:00:00.000Z", endedAt: "2026-12-07T23:50:00.000Z" }),
+      run("d", { startedAt: "2026-12-07T00:00:00.000Z", endedAt: "2026-12-07T00:10:00.000Z" }),
+      run("e", { startedAt: "2025-12-31T11:00:00.000Z", endedAt: "2025-12-31T12:00:00.000Z" }),
+    ];
+    const at = "2026-12-09T00:30:00.000Z";
+    const utc = agentRows(listed(runs), clock(at, 0)), newYork = agentRows(listed(runs), clock(at, -300)), kolkata = agentRows(listed(runs), clock(at, 330));
+    expect(names(utc)).toEqual(["Today", "a", "Yesterday", "b", "Mon 7 Dec", "c", "d", "Wed 31 Dec 2025", "e"]);
+    expect(names(newYork)).toEqual(["Today", "a", "b", "Yesterday", "c", "Sun 6 Dec", "d", "Wed 31 Dec 2025", "e"]);
+    expect(names(kolkata)).toEqual(["Today", "a", "b", "Yesterday", "c", "Mon 7 Dec", "d", "Wed 31 Dec 2025", "e"]);
+    expect([utc, newYork, kolkata].map(rows => info(rows, "a"))).toEqual(["00:10 · worker · -", "19:10 · worker · -", "05:40 · worker · -"]);
+  });
+
+  test("a date heading is never selected: keys and the wheel pass over it, the selection settles on an agent and the count leaves headings out", () => {
+    const rows = agentRows(listed([run("live-one", { state: "running", startedAt: "2026-12-09T12:00:00.000Z" }), run("first", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "2026-12-09T11:00:00.000Z" }),
+      run("second", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "2026-12-09T10:00:00.000Z" })]), clock("2026-12-09T12:30:00.000Z", 0));
+    expect(rows.map(row => isHeading(row) ? `[${row.name}]` : row.name)).toEqual(["[Active]", "live-one", "[Today]", "first", "second"]);
+    expect([stepRow(rows, 1, 1), stepRow(rows, 3, -1), stepRow(rows, 1, -1), stepRow(rows, 4, 1)]).toEqual([3, 1, 1, 4]);
+    expect([settleRow(rows, 0), settleRow(rows, 2), settleRow(rows, 9), settleRow(rows.slice(0, 1), 0), settleRow([], 0)]).toEqual([1, 3, 4, 0, 0]);
+    const shown = renderWork({ tabs: [{ id: "agents", title: "Agents", count: null }], active: 0, rows, index: 3, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, 80, 30).map(row => Bun.stripANSI(row));
+    expect(shown[0]).toContain("2 of 3");
+    expect(shown.slice(3, 8).map(row => row.slice(0, 12).trim())).toEqual(["Active", "live-one", "Today", "› first", "second"]);
+  });
+
+  test("the wheel over the table moves the selection, over the details it scrolls them, and both stop at their ends", () => {
+    const rows = agentRows(listed([run("live-one", { state: "running", startedAt: "2026-12-09T12:00:00.000Z" }), run("first", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "2026-12-09T11:00:00.000Z" }),
+      run("second", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "2026-12-09T10:00:00.000Z" })]), clock("2026-12-09T12:30:00.000Z", 0));
+    const view = { rows, index: 1, top: 0, details: [{ title: "Log", lines: Array.from({ length: 40 }, (_, i) => `line ${i}`) }], detailTop: 0, error: null };
+    expect([4, 0, null].map(row => wheelWork(view, 1, row, 30))).toEqual([{ index: 3, detailTop: 0 }, { index: 3, detailTop: 0 }, { index: 3, detailTop: 0 }]);
+    expect(wheelWork(view, -1, 7, 30)).toEqual({ index: 1, detailTop: 0 });
+    expect(wheelWork({ ...view, index: 4 }, 1, 7, 30)).toEqual({ index: 4, detailTop: 0 });
+    expect(wheelWork(view, 1, 8, 30)).toEqual({ index: 1, detailTop: 1 });
+    expect(wheelWork(view, -1, 20, 30)).toEqual({ index: 1, detailTop: 0 });
+    expect(wheelWork({ ...view, detailTop: 21 }, 1, 20, 30)).toEqual({ index: 1, detailTop: 21 });
+    expect(wheelWork({ ...view, detailTop: 60 }, -1, 20, 30)).toEqual({ index: 1, detailTop: 21 });
+  });
+
+  test("an agent marked running whose process is gone counts as last used when its log was last written; without a log, when it started", () => {
+    const rows = agentRows(listed([
+      run("died", { state: "running", startedAt: "2026-12-06T08:00:00.000Z" }),
+      run("ended", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "2026-12-09T10:00:00.000Z" }),
+      run("no-log", { state: "running", startedAt: "2026-12-08T09:00:00.000Z" }),
+      run("live-one", { state: "running", startedAt: "2026-12-07T13:30:00.000Z" }),
+    ], { died: Date.parse("2026-12-09T11:00:00.000Z"), "live-one": Date.parse("2026-12-09T12:00:00.000Z") }), clock("2026-12-09T12:30:00.000Z", 0));
+    expect(names(rows)).toEqual(["Active", "live-one", "Today", "died", "ended", "Yesterday", "no-log"]);
+    expect(["live-one", "died", "no-log"].map(id => info(rows, id))).toEqual(["Mon 7 Dec 13:30 · worker · -", "11:00 · worker · -", "09:00 · worker · -"]);
+  });
+
+  test("a date that cannot be read never makes a 1970 heading: the row goes under its start date, or last under Earlier when that cannot be read either", () => {
+    const rows = agentRows(listed([
+      run("bad-all", { startedAt: "", endedAt: "garbage" }),
+      run("ok", { startedAt: "2026-12-08T09:00:00.000Z", endedAt: "2026-12-08T10:00:00.000Z" }),
+      run("bad-end", { startedAt: "2026-12-09T09:00:00.000Z", endedAt: "not a date" }),
+      run("live-bad", { state: "running", startedAt: "soon" }),
+    ]), clock("2026-12-09T12:30:00.000Z", 0));
+    expect(names(rows)).toEqual(["Active", "live-bad", "Today", "bad-end", "Yesterday", "ok", "Earlier", "bad-all"]);
+    expect(["live-bad", "bad-end", "bad-all"].map(id => info(rows, id))).toEqual(["worker · -", "09:00 · worker · -", "worker · -"]);
+    expect(rows.map(shown => `${shown.name} ${shown.info}`).join("\n")).not.toContain("1970");
+  });
+
+  test("at 80 columns the time still shows, with its day for an active agent started earlier, whatever the model note", () => {
+    const model = { model: "claude-opus-5-5", effort: "high", lastTool: "bash" };
+    const rows = agentRows(listed([
+      run("live-a", { state: "running", startedAt: "2026-12-09T15:30:00.000Z", ...model }),
+      run("live-b", { state: "running", startedAt: "2026-12-08T14:30:00.000Z", ...model }),
+      run("live-c", { state: "running", startedAt: "2026-12-07T13:30:00.000Z", ...model }),
+      run("done", { startedAt: "2026-12-09T11:00:00.000Z", endedAt: "2026-12-09T12:00:00.000Z", ...model }),
+    ]), clock("2026-12-09T16:00:00.000Z", 0));
+    const shown = renderWork({ tabs: [], active: 0, rows, index: 1, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, 80, 24).map(line => Bun.stripANSI(line));
+    expect(shown.slice(3, 9).map(line => line.slice(56, 73).trim())).toEqual(["", "15:30 · worker ·", "Yesterday 14:30 ·", "Mon 7 Dec 13:30 ·", "", "12:00 · worker ·"]);
+    expect(shown.slice(3, 9).every(line => line.length <= 80)).toBe(true);
+  });
+
+  test("a long list takes up to half the screen and leaves the details nine lines, a short one takes only its rows; the window leaves two rows of context below and above the selection and moves only when it must", () => {
+    const plainRows = Array.from({ length: 30 }, (_, i) => row(`p${i}`));
+    const few = table(plainRows.slice(0, 4), 0, 0);
+    expect(few.length).toBe(24);
+    expect(few.slice(3, 8)).toEqual(["› p0", "p1", "p2", "p3", "── p0 ──────────"]);
+    expect(few.at(-1)).toBe("status");
+    const first = table(plainRows, 0, 0);
+    expect(first.slice(3, 14)).toEqual(["› p0", ...Array.from({ length: 9 }, (_, i) => `p${i + 1}`), "── p0 ──────────"]);
+    expect(first.slice(14)).toEqual(["Log", ...Array.from({ length: 8 }, (_, i) => `line ${i}`), "status"]);
+    const wide = table(plainRows, 0, 0, 100, 30);
+    expect(wide.slice(3, 19)).toEqual(["› p0", ...Array.from({ length: 14 }, (_, i) => `p${i + 1}`), "── p0 ──────────"]);
+    expect(wide.slice(19)).toEqual(["Log", ...Array.from({ length: 9 }, (_, i) => `line ${i}`), "status"]);
+    const split = (height: number): number[] => {
+      const shown = table(plainRows, 0, 0, 80, height), rule = shown.findIndex(line => line.startsWith("── "));
+      return [rule - 3, shown.length - rule - 2];
+    };
+    expect([16, 24, 30, 50].map(split)).toEqual([[5, 6], [10, 9], [15, 10], [25, 20]]);
+
+    const walk = (from: number, path: number[]): number[] => path.reduce<number[]>((tops, index) => [...tops, workTop({ rows: plainRows, index, top: tops.at(-1) ?? from }, 24)], []);
+    expect(walk(0, [1, 5, 7, 8, 9, 15])).toEqual([0, 0, 0, 1, 2, 8]);
+    expect(table(plainRows, 15, 8).slice(3, 13)).toEqual(["p8", "p9", "p10", "p11", "p12", "p13", "p14", "› p15", "p16", "p17"]);
+    expect(walk(8, [14, 11, 10, 9, 1, 0])).toEqual([8, 8, 8, 7, 0, 0]);
+    expect(walk(8, [27, 28, 29])).toEqual([20, 20, 20]);
+    expect(table(plainRows, 29, 20).slice(11, 13)).toEqual(["p28", "› p29"]);
+    expect(workTop({ rows: plainRows.slice(0, 4), index: 3, top: 9 }, 24)).toBe(0);
+  });
+
+  test("the heading of the group at the top of the window stays as the first table line once its own row has scrolled out, until the next heading reaches it", () => {
+    const group = (name: string, short: string, count: number): Row[] => [groupHeading(name), ...Array.from({ length: count }, (_, i) => row(`${short}${i + 1}`))];
+    const rows = [...group("Active", "a", 3), ...group("Today", "t", 6), ...group("Yesterday", "y", 6), ...group("Mon 7 Dec", "m", 6)];
+    expect(table(rows, 1, 0).slice(3, 13)).toEqual(["Active", "› a1", "a2", "a3", "Today", "t1", "t2", "t3", "t4", "t5"]);
+    expect(workTop({ rows, index: 8, top: 0 }, 24)).toBe(1);
+    expect(table(rows, 8, 1).slice(3, 13)).toEqual(["Active", "a2", "a3", "Today", "t1", "t2", "t3", "› t4", "t5", "t6"]);
+    expect(workTop({ rows, index: 17, top: 1 }, 24)).toBe(10);
+    expect(table(rows, 17, 10).slice(3, 13)).toEqual(["t6", "Yesterday", "y1", "y2", "y3", "y4", "y5", "› y6", "Mon 7 Dec", "m1"]);
+    expect(workTop({ rows, index: 21, top: 10 }, 24)).toBe(14);
+    expect(table(rows, 21, 14).slice(3, 13)).toEqual(["Yesterday", "y4", "y5", "y6", "Mon 7 Dec", "m1", "m2", "› m3", "m4", "m5"]);
+    expect(workTop({ rows, index: 13, top: 14 }, 24)).toBe(11);
+    expect(table(rows, 13, 11).slice(3, 6)).toEqual(["Yesterday", "y1", "› y2"]);
+    expect(workTop({ rows, index: 24, top: 14 }, 24)).toBe(15);
+    expect(table(rows, 24, 15).slice(3, 13)).toEqual(["Yesterday", "y5", "y6", "Mon 7 Dec", "m1", "m2", "m3", "m4", "m5", "› m6"]);
+    expect(workTop({ rows, index: 21, top: 0 }, 30)).toBe(9);
+    expect(table(rows, 21, 9, 100, 30).slice(3, 20)).toEqual(["Today", "t6", "Yesterday", "y1", "y2", "y3", "y4", "y5", "y6", "Mon 7 Dec", "m1", "m2", "› m3", "m4", "m5", "── m3 ──────────", "Log"]);
   });
 });
