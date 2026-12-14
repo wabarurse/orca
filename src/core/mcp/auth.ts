@@ -50,14 +50,14 @@ export function withoutSecret(s: Target, text: string): string {
   return [...spellings].reduce((masked, spelling) => masked.replaceAll(spelling, "***"), text);
 }
 
-const TokenRefusal = z.looseObject({ error: z.string(), error_description: z.string().optional(), access_token: z.undefined() });
+const TokenRefusal = z.looseObject({ error: z.string(), error_description: z.string().optional() });
 export function authFetch(s: Target, base: FetchLike): FetchLike {
   if (s.oauth === null) return base;
   return async (input, init) => {
     const response = await base(input, init);
     if (!response.ok || !(init?.body instanceof URLSearchParams) || !init.body.has("grant_type")) return response;
     const refusal = TokenRefusal.safeParse(await response.clone().json().catch(() => null));
-    if (!refusal.success) return response;
+    if (!refusal.success || "access_token" in refusal.data) return response;
     const why = refusal.data.error_description;
     throw new OAuthError(`the server answered ${refusal.data.error}${why === undefined || why === "" ? "" : `: ${why}`}`);
   };
