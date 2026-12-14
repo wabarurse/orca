@@ -2,7 +2,6 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { auth, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { OAuthClientInformationFullSchema, OAuthClientInformationSchema, OAuthTokensSchema, type OAuthClientInformationMixed } from "@modelcontextprotocol/sdk/shared/auth.js";
-import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { z } from "zod";
 import { errorCode, errorMessage, fail, ok, parseJson, paths, type Result } from "../../config";
@@ -59,7 +58,7 @@ export function authFetch(s: Target, base: FetchLike): FetchLike {
     const refusal = TokenRefusal.safeParse(await response.clone().json().catch(() => null));
     if (!refusal.success || "access_token" in refusal.data) return response;
     const why = refusal.data.error_description;
-    throw new OAuthError(`the server answered ${refusal.data.error}${why === undefined || why === "" ? "" : `: ${why}`}`);
+    throw new Error(`the server answered ${refusal.data.error}${why === undefined || why === "" ? "" : `: ${why}`}`);
   };
 }
 

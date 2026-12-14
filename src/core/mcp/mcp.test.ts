@@ -251,7 +251,7 @@ test("mcp.json: an oauth client for a url server, its secret from the environmen
 test("sign-in with a pre-registered client never registers, sends the secret in the token request only and keeps it out of the saved file", async () => {
   const registrations: string[] = [], tokenForms: { grant: string | null; id: string | null; secret: string | null; basic: string | null }[] = [];
   const secret = "app secret/value+1", spellings = [secret, encodeURIComponent(secret), new URLSearchParams({ x: secret }).toString().slice(2)];
-  let mode: "ok" | "refused" | "echo" = "ok";
+  let mode: "ok" | "refused" | "refresh-refused" | "echo" = "ok";
   const fake = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const origin = new URL(req.url).origin, path = new URL(req.url).pathname;
     if (path.includes("oauth-protected-resource")) return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin], scopes_supported: ["a:read", "b:read"] });
@@ -262,6 +262,7 @@ test("sign-in with a pre-registered client never registers, sends the secret in 
       tokenForms.push({ grant: form.get("grant_type"), id: form.get("client_id"), secret: form.get("client_secret"), basic: req.headers.get("authorization") });
       if (mode === "echo") return Response.json({ error: "invalid_request", error_description: `rejected ${spellings.join(" | ")}` }, { status: 400 });
       if (mode === "refused") return Response.json({ ok: false, error: "invalid_client" });
+      if (mode === "refresh-refused" && form.get("grant_type") === "refresh_token") return Response.json({ ok: false, error: "invalid_refresh_token" });
       return Response.json({ access_token: "fresh-token", token_type: "Bearer", refresh_token: "fresh-refresh" });
     }
     if (path === "/mcp") return new Response(null, { status: 401, headers: { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` } });
@@ -316,13 +317,21 @@ test("sign-in with a pre-registered client never registers, sends the secret in 
     expect(seen[1]?.searchParams.get("scope")).toBe("a:read b:read");
 
     mode = "refused";
-    await expect(auth(oauthProvider(plain), { serverUrl: s.url ?? "", fetchFn: authFetch(plain, (input, init) => fetch(input, init)) })).rejects.toThrow("the server answered invalid_client");
+    await expect(auth(oauthProvider(plain), { serverUrl: s.url ?? "", fetchFn: authFetch(plain, (input, init) => fetch(input, init)) })).rejects.toThrow("needs a sign-in; run: orca mcp login slack");
     await logoutServer(s);
     const refusedLogin = await loginServer(plain, browse([]));
     expect(refusedLogin).toEqual({ ok: false, error: "slack sign-in failed: the server answered invalid_client" });
 
     mode = "ok"; await logoutServer(s);
     expect(await loginServer(plain, browse([]))).toEqual({ ok: true, data: null });
+    mode = "refresh-refused";
+    expect(await failure(withServer("slack", home, undefined, async () => true))).toContain("needs a sign-in; run: orca mcp login slack");
+    const healed: URL[] = [], grants = tokenForms.length;
+    expect(await signedIn(s)).toBe(true);
+    expect(await loginServer(plain, browse(healed))).toEqual({ ok: true, data: null });
+    expect(healed.length).toBe(1);
+    expect(tokenForms.slice(grants).map(form => form.grant)).toEqual(["refresh_token", "authorization_code"]);
+    expect(await signedIn(s)).toBe(true);
     mode = "echo";
     const midSession = await failure(withServer("slack", home, undefined, async () => true));
     expect(midSession).toContain("rejected ***");
