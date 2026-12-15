@@ -68,34 +68,36 @@ function useConfigOnly(env: Env): Record<string, string> {
   return { GIT_CONFIG_COUNT: String(count + 1), [`GIT_CONFIG_KEY_${count}`]: "user.useConfigOnly", [`GIT_CONFIG_VALUE_${count}`]: "true" };
 }
 
+type Cache = { pending: Promise<Result<string>> | null; failedAt: number; timeoutMs: number };
+
+function account(cache: Cache, env: Env): Promise<Result<string>> {
+  if (cache.pending !== null && (cache.failedAt === 0 || Date.now() - cache.failedAt < RETRY_MS)) return cache.pending;
+  cache.failedAt = 0;
+  const next = fetchEmail(process.cwd(), env, cache.timeoutMs).then(found => {
+    if (!found.ok) cache.failedAt = Date.now();
+    return found;
+  });
+  cache.pending = next;
+  return next;
+}
+
+async function fallback(cache: Cache, env: Env): Promise<Record<string, string>> {
+  if (has(env.EMAIL)) return {};
+  const found = await account(cache, env);
+  return found.ok ? { EMAIL: found.data } : {};
+}
+
+async function shell(cache: Cache, cwd: string, env: Env): Promise<Record<string, string>> {
+  const email = await fallback(cache, env);
+  if (Object.keys(email).length > 0 || has(env.EMAIL)) return email;
+  if (has(env.GIT_AUTHOR_EMAIL) && has(env.GIT_COMMITTER_EMAIL)) return {};
+  const probe = await configured("user.email", cwd, env);
+  return probe.ok && probe.data !== null ? {} : useConfigOnly(env);
+}
+
 export function createGitIdentity(ghTimeoutMs: number = GH_TIMEOUT_MS): GitIdentity {
-  let pending: Promise<Result<string>> | null = null;
-  let failedAt = 0;
-  const account = (env: Env): Promise<Result<string>> => {
-    if (pending !== null && (failedAt === 0 || Date.now() - failedAt < RETRY_MS)) return pending;
-    failedAt = 0;
-    const next = fetchEmail(process.cwd(), env, ghTimeoutMs).then(found => {
-      if (!found.ok) failedAt = Date.now();
-      return found;
-    });
-    pending = next;
-    return next;
-  };
-  const fallback = async (env: Env): Promise<Record<string, string>> => {
-    if (has(env.EMAIL)) return {};
-    const found = await account(env);
-    return found.ok ? { EMAIL: found.data } : {};
-  };
-  return {
-    launch: fallback,
-    shell: async (cwd, env) => {
-      const email = await fallback(env);
-      if (Object.keys(email).length > 0 || has(env.EMAIL)) return email;
-      if (has(env.GIT_AUTHOR_EMAIL) && has(env.GIT_COMMITTER_EMAIL)) return {};
-      const probe = await configured("user.email", cwd, env);
-      return probe.ok && probe.data !== null ? {} : useConfigOnly(env);
-    },
-  };
+  const cache: Cache = { pending: null, failedAt: 0, timeoutMs: ghTimeoutMs };
+  return { launch: env => fallback(cache, env), shell: (cwd, env) => shell(cache, cwd, env) };
 }
 
 export const gitIdentity: GitIdentity = createGitIdentity();

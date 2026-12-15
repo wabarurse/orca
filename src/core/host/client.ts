@@ -7,6 +7,7 @@ import { BUILD_ID, errorMessage, fail, ok, parseJson, paths, type Result } from 
 import { lockHeld, lockOwner, ownerAlive, pidAlive, tryStorageLock } from "../lock";
 import { builtinPlugins, forgetPluginModules } from "../plugins/loader";
 import { selfCommand } from "../runner/runtime";
+import { gitIdentity } from "../tools/bash/git-identity";
 import { HostMessage, type UiAsk } from "./protocol";
 import { bindHost, HelloRecord, STARTED, type PluginHost, type Serving } from "./server";
 import { hostLock, socketFile, socketPathFile, startingLock } from "./where";
@@ -235,12 +236,13 @@ async function stopInProcess(conversation: string): Promise<void> {
   await started.data.release();
 }
 
-function spawnHost(conversation: string): Result<{ exited: () => boolean; refused: () => boolean }> {
+function spawnHost(conversation: string, identity: Record<string, string>): Result<{ exited: () => boolean; refused: () => boolean }> {
   try {
     mkdirSync(paths.logs(conversation), { recursive: true, mode: 0o700 });
     const fd = openSync(join(paths.logs(conversation), "host.log"), "a");
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !["ORCA_AGENT", "ORCA_DATA", "ORCA_ARTIFACTS"].includes(key)) env[key] = value;
+    Object.assign(env, identity);
     const proc = Bun.spawn([...selfCommand(), "host", "--conversation", conversation], { cwd: paths.root, env, stdin: "ignore", stdout: fd, stderr: fd, detached: true });
     proc.unref();
     closeSync(fd);
@@ -270,11 +272,12 @@ export async function ensureHost(conversation: string): Promise<Result<string>> 
 
 async function startHost(conversation: string): Promise<Result<string>> {
   const log = join(paths.logs(conversation), "host.log");
+  const identity = await gitIdentity.launch(process.env);
   const deadline = Date.now() + HOST_LIMITS.startMs;
   for (let attempt = 0; attempt < 3; attempt++) {
     const late = await hostReady(conversation);
     if (late !== null) return ok(late);
-    const spawned = spawnHost(conversation);
+    const spawned = spawnHost(conversation, identity);
     if (!spawned.ok) return fail(`plugin host unavailable: ${spawned.error}`);
     for (;;) {
       const path = await hostReady(conversation);

@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeProvider } from "../../../test/fake-provider";
 import { tempHome } from "../../../test/home";
 import { saveConfig } from "../../../config";
+import { ensureHost } from "../../host/client";
 import { createConversation } from "../../conversations";
 import { registerBuiltins } from "../../plugins/loader";
 import { noLinks } from "../../plugins/testing";
@@ -15,7 +16,7 @@ import type { ToolContext } from "../registry";
 import { bash } from "./bash";
 
 const NOREPLY = "4242+octo@users.noreply.github.com";
-const KEYS = ["PATH", "HOME", "EMAIL", "GH_HOST", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"];
+const KEYS = ["PATH", "HOME", "EMAIL", "GH_HOST", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL", "ORCA_SELF", "ORCA_HOST"];
 
 describe("the agents' environment gets git's EMAIL fallback", () => {
   const home = tempHome("identity-wiring");
@@ -70,5 +71,21 @@ describe("the agents' environment gets git's EMAIL fallback", () => {
     } finally {
       registerBuiltins([]);
     }
+  });
+
+  test("a plugin host started by any client gets EMAIL in its env", async () => {
+    const dump = join(root, "host-env.txt");
+    const script = join(root, "fake-orca");
+    writeFileSync(script, `#!/bin/sh\nenv > "${dump}"\n`);
+    chmodSync(script, 0o755);
+    process.env.ORCA_SELF = JSON.stringify([script]);
+    process.env.ORCA_HOST = "process";
+    const chat = await createConversation(home.path(), "host-wiring");
+    await ensureHost(chat.id);
+    const deadline = Date.now() + 5000;
+    while (!existsSync(dump) && Date.now() < deadline) await Bun.sleep(50);
+    const lines = readFileSync(dump, "utf8").split("\n");
+    expect(lines).toContain(`EMAIL=${NOREPLY}`);
+    expect(lines.filter(line => line.startsWith("GIT_AUTHOR") || line.startsWith("GIT_COMMITTER"))).toEqual([]);
   });
 });
