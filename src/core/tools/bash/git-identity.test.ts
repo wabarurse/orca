@@ -115,8 +115,16 @@ describe("git identity for agents", () => {
 
   test("existing GIT_CONFIG_COUNT entries are kept", async () => {
     await fakeGh("exit 1");
-    const added = await createGitIdentity()(repo, { ...base, GIT_CONFIG_COUNT: "2" });
+    const env = { ...base, GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_0: "core.abbrev", GIT_CONFIG_VALUE_0: "7", GIT_CONFIG_KEY_1: "core.quotepath", GIT_CONFIG_VALUE_1: "false" };
+    const added = await createGitIdentity()(repo, env);
     expect(added).toEqual({ GIT_CONFIG_COUNT: "3", GIT_CONFIG_KEY_2: "user.useConfigOnly", GIT_CONFIG_VALUE_2: "true" });
+  });
+
+  test("a git config probe that fails is not taken as an identity", async () => {
+    await fakeGh(`echo '${USER}'`);
+    const added = await createGitIdentity()(repo, { ...base, GIT_CONFIG_COUNT: "1" });
+    expect(added).toEqual({ GIT_CONFIG_COUNT: "2", GIT_CONFIG_KEY_1: "user.useConfigOnly", GIT_CONFIG_VALUE_1: "true" });
+    expect(await calls()).toBe(0);
   });
 
   test("a slow gh is cut off and does not hold the command", async () => {

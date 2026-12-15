@@ -66,12 +66,17 @@ export function createGitIdentity(ghTimeoutMs: number = GH_TIMEOUT_MS): GitIdent
   return async (cwd, env) => {
     if (has(env.EMAIL) || (has(env.GIT_AUTHOR_EMAIL) && has(env.GIT_COMMITTER_EMAIL))) return {};
     const email = await configured("user.email", cwd, env);
-    if (!email.ok || email.data !== null) return {};
+    if (!email.ok) return useConfigOnly(env);
+    if (email.data !== null) return {};
     const github = await account(cwd, env);
     if (github === null) return useConfigOnly(env);
     const name = await configured("user.name", cwd, env);
-    const named = name.ok && name.data !== null ? {} : { GIT_AUTHOR_NAME: github.name, GIT_COMMITTER_NAME: github.name };
-    return { ...named, GIT_AUTHOR_EMAIL: github.email, GIT_COMMITTER_EMAIL: github.email };
+    const added: Record<string, string> = { GIT_AUTHOR_EMAIL: github.email, GIT_COMMITTER_EMAIL: github.email };
+    if (!name.ok || name.data === null) {
+      added.GIT_AUTHOR_NAME = github.name;
+      added.GIT_COMMITTER_NAME = github.name;
+    }
+    return added;
   };
 }
 
