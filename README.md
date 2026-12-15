@@ -34,7 +34,7 @@ Orca is a multi-agent harness focused on managing scope. You talk to an orchestr
 |---------|-------------|
 | 🫧 **Shared memory (bubbles)** | Chats share decisions, how things work, open questions, a notebook and your preferences |
 | 🧭 **A light orchestrator** | Delegates the work and compacts its own history in the background, so long sessions don't run out of room |
-| 🌿 **Isolated workers** | Each worker gets its own git branch and worktree and opens a PR; nothing merges on its own. Commits are yours: git's own identity, else your `gh` account |
+| 🌿 **Isolated workers** | Each worker gets its own git branch and worktree and opens a PR; nothing merges on its own. Commits are yours: git's own identity always wins; your `gh` account's private address is only the fallback |
 | 🧩 **Plugins on the spot** | Orca writes plugins for what you're doing: tools, tabs, background watchers, runners |
 
 ---

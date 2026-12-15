@@ -1,24 +1,42 @@
 import { z } from "zod";
-import { fail, ok, type Result } from "../../../config";
+import { fail, ok, parseJson, type Result } from "../../../config";
 
 const GH_TIMEOUT_MS = 5000;
 const GIT_TIMEOUT_MS = 5000;
+const DRAIN_MS = 200;
 const RETRY_MS = 5 * 60 * 1000;
+const GITHUB_HOST = "github.com";
 
-const GhUser = z.object({ login: z.string().min(1), id: z.number().int().positive(), name: z.string().nullable() });
+const GhUser = z.object({ login: z.string().min(1), id: z.number().int().positive() });
 
 type Env = Record<string, string | undefined>;
-type Account = { name: string; email: string };
+type Run = { code: number; text: string };
 
-export type GitIdentity = (cwd: string, env: Env) => Promise<Record<string, string>>;
+export type GitIdentity = {
+  launch: (env: Env) => Promise<Record<string, string>>;
+  shell: (cwd: string, env: Env) => Promise<Record<string, string>>;
+};
 
 const has = (value: string | undefined): boolean => value !== undefined && value.trim().length > 0;
 
-async function output(argv: string[], cwd: string, env: Env, timeoutMs: number): Promise<Result<{ code: number; text: string }>> {
+async function output(argv: string[], cwd: string, env: Env, timeoutMs: number): Promise<Result<Run>> {
   try {
-    const proc = Bun.spawn(argv, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: timeoutMs });
-    const [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-    return ok({ code, text });
+    const proc = Bun.spawn(argv, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: timeoutMs, killSignal: "SIGKILL" });
+    const reader = proc.stdout.getReader();
+    const chunks: string[] = [];
+    const decoder = new TextDecoder();
+    const reading = (async (): Promise<void> => {
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) return;
+        chunks.push(decoder.decode(part.value, { stream: true }));
+      }
+    })();
+    const code = await proc.exited;
+    await Promise.race([reading, Bun.sleep(DRAIN_MS)]);
+    await reader.cancel().catch(() => undefined);
+    await reading.catch(() => undefined);
+    return ok({ code, text: chunks.join("") });
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
   }
@@ -31,17 +49,17 @@ async function configured(key: string, cwd: string, env: Env): Promise<Result<st
   return run.data.code === 1 ? ok(null) : fail(`git config exited ${run.data.code}`);
 }
 
-async function fetchAccount(cwd: string, env: Env, timeoutMs: number): Promise<Account | null> {
+async function fetchEmail(cwd: string, env: Env, timeoutMs: number): Promise<Result<string>> {
+  const host = env.GH_HOST;
+  if (has(host) && host !== GITHUB_HOST) return fail(`gh is signed in to ${host}, not ${GITHUB_HOST}`);
   const run = await output(["gh", "api", "user"], cwd, env, timeoutMs);
-  if (!run.ok || run.data.code !== 0) return null;
-  try {
-    const user = GhUser.safeParse(JSON.parse(run.data.text));
-    if (!user.success) return null;
-    const name = user.data.name !== null && user.data.name.trim().length > 0 ? user.data.name.trim() : user.data.login;
-    return { name, email: `${user.data.id}+${user.data.login}@users.noreply.github.com` };
-  } catch {
-    return null;
-  }
+  if (!run.ok) return run;
+  if (run.data.code !== 0) return fail(`gh exited ${run.data.code}`);
+  const json = parseJson(run.data.text);
+  if (!json.ok) return json;
+  const user = GhUser.safeParse(json.data);
+  if (!user.success) return fail("gh answered without a login and id");
+  return ok(`${user.data.id}+${user.data.login}@users.noreply.github.com`);
 }
 
 function useConfigOnly(env: Env): Record<string, string> {
@@ -51,32 +69,32 @@ function useConfigOnly(env: Env): Record<string, string> {
 }
 
 export function createGitIdentity(ghTimeoutMs: number = GH_TIMEOUT_MS): GitIdentity {
-  let pending: Promise<Account | null> | null = null;
+  let pending: Promise<Result<string>> | null = null;
   let failedAt = 0;
-  const account = (cwd: string, env: Env): Promise<Account | null> => {
+  const account = (env: Env): Promise<Result<string>> => {
     if (pending !== null && (failedAt === 0 || Date.now() - failedAt < RETRY_MS)) return pending;
     failedAt = 0;
-    const next = fetchAccount(cwd, env, ghTimeoutMs).then(found => {
-      if (found === null) failedAt = Date.now();
+    const next = fetchEmail(process.cwd(), env, ghTimeoutMs).then(found => {
+      if (!found.ok) failedAt = Date.now();
       return found;
     });
     pending = next;
     return next;
   };
-  return async (cwd, env) => {
-    if (has(env.EMAIL) || (has(env.GIT_AUTHOR_EMAIL) && has(env.GIT_COMMITTER_EMAIL))) return {};
-    const email = await configured("user.email", cwd, env);
-    if (!email.ok) return useConfigOnly(env);
-    if (email.data !== null) return {};
-    const github = await account(cwd, env);
-    if (github === null) return useConfigOnly(env);
-    const name = await configured("user.name", cwd, env);
-    const added: Record<string, string> = { GIT_AUTHOR_EMAIL: github.email, GIT_COMMITTER_EMAIL: github.email };
-    if (!name.ok || name.data === null) {
-      added.GIT_AUTHOR_NAME = github.name;
-      added.GIT_COMMITTER_NAME = github.name;
-    }
-    return added;
+  const fallback = async (env: Env): Promise<Record<string, string>> => {
+    if (has(env.EMAIL)) return {};
+    const found = await account(env);
+    return found.ok ? { EMAIL: found.data } : {};
+  };
+  return {
+    launch: fallback,
+    shell: async (cwd, env) => {
+      const email = await fallback(env);
+      if (Object.keys(email).length > 0 || has(env.EMAIL)) return email;
+      if (has(env.GIT_AUTHOR_EMAIL) && has(env.GIT_COMMITTER_EMAIL)) return {};
+      const probe = await configured("user.email", cwd, env);
+      return probe.ok && probe.data !== null ? {} : useConfigOnly(env);
+    },
   };
 }
 
