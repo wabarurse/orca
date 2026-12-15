@@ -4,6 +4,7 @@ import { loadConfig, paths } from "../../../config";
 import { DATA_SENTENCE } from "../../bubbles";
 import { ToolRefusal, type Tool } from "../registry";
 import { refusal } from "./guard";
+import { gitIdentity } from "./git-identity";
 import { hint } from "./hints";
 import { readOnly } from "./readonly";
 
@@ -26,6 +27,11 @@ export function agentEnv(conversation: string, agent: string, data: string): Rec
   return { ...env, ORCA_DATA: data, ORCA_CONVERSATION: conversation, ORCA_AGENT: agent, ORCA_ARTIFACTS: join(paths.conversation(conversation), "artifacts", agent) };
 }
 
+export async function agentEnvIn(conversation: string, agent: string, data: string, cwd: string): Promise<Record<string, string>> {
+  const env = agentEnv(conversation, agent, data);
+  return { ...env, ...await gitIdentity(cwd, env) };
+}
+
 export const bash: Tool = {
   parallel: input => typeof input.command === "string" && readOnly(input.command),
   spec: {
@@ -43,7 +49,7 @@ export const bash: Tool = {
     if (refused !== null) throw new ToolRefusal(refused.id, refused.text);
     const timeoutMs = typeof input.timeout_ms === "number" && input.timeout_ms > 0 ? Math.min(MAX_TIMEOUT_MS, Math.floor(input.timeout_ms)) : MAX_TIMEOUT_MS;
     const config = await loadConfig();
-    const env = agentEnv(ctx.conversation, ctx.agent, ctx.data);
+    const env = await agentEnvIn(ctx.conversation, ctx.agent, ctx.data, ctx.cwd);
     await mkdir(env.ORCA_ARTIFACTS ?? ctx.cwd, { recursive: true });
     const proc = Bun.spawn(["bash", "-c", `exec 2>&1\n${command}`], { cwd: ctx.cwd, env, stdout: "pipe", stdin: "ignore", detached: true });
     let limited = false;

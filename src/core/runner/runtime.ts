@@ -9,7 +9,7 @@ import { checkAgentModel, chooseAgentModel, describeAgentModel } from "../agent-
 import { enabledOf, hostRegistry, remoteRunner } from "../host/remote";
 import type { Runner } from "../plugins/types";
 import { settled, type AgentInfo, type AgentListing, type Runtime, type Spawned, type SpawnRequest } from "../tools/registry";
-import { agentEnv } from "../tools/bash";
+import { agentEnvIn } from "../tools/bash";
 import { ensureDataDirs } from "../bubbles";
 import { trustState } from "../trust";
 import { plainRunner } from "./plain";
@@ -71,7 +71,7 @@ export async function launch(record: RunRecord, cwd: string, extra: string[], co
   const data = await ensureDataDirs(record.conversation);
   const argv = [...selfCommand(), command, "--conversation", record.conversation, "--agent", record.agent, "--run", record.run, ...extra];
   await mkdir(paths.logs(record.conversation), { recursive: true, mode: 0o700 });
-  const { handle, pid } = await runner.start({ conversation: record.conversation, agent: record.agent, argv, cwd, env: agentEnv(record.conversation, record.agent, data.ok ? data.data : paths.data(record.conversation)), log: record.log });
+  const { handle, pid } = await runner.start({ conversation: record.conversation, agent: record.agent, argv, cwd, env: await agentEnvIn(record.conversation, record.agent, data.ok ? data.data : paths.data(record.conversation), cwd), log: record.log });
   return ok((await updateOwnRun(record, current => current.pid !== null ? { handle } : { handle, ...pidPatch(pid) })) ?? record);
 }
 
