@@ -160,6 +160,8 @@ What the core is:
   list a new file there.
 - CLI misuse (a wrong flag or argument) exits 2 with `orca: <reason>` and then the usage, both on stderr
   (`pluginArguments` in `src/cli/plugin.ts` for every `orca plugin` subcommand, `misuse` in `src/cli/main.ts`).
+  `orca msg` and `orca -p` take their text as the one argument that is neither a flag nor a flag's value, in any
+  order; none, several, an unknown `--` flag or a flag without its value is misuse (`src/cli/text-argument.ts`).
   `orca plugin` commands with a scope take `--bubble [id]`, `--global` or `--conversation <id>` (that chat's bubble;
   a change is refused when the chat has none or is being deleted).
 - The composer is one `TextInput` (`src/tui/components/text-input.ts`; pure model `editor.ts`, `undo.ts`).
