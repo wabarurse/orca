@@ -122,11 +122,15 @@ describe("file tools", () => {
     });
 
     test("one call returns up to 24,000 bytes of lines before it pages", async () => {
-      writeFileSync(join(cwd, "wide.txt"), Array.from({ length: 400 }, (_, n) => `${String(n + 1).padStart(3, "0")} ${"x".repeat(56)}`).join("\n"));
+      writeFileSync(join(cwd, "wide.txt"), Array.from({ length: 380 }, (_, n) => `${String(n + 1).padStart(3, "0")} ${"x".repeat(46)}`).join("\n"));
       const page = await readFile({ path: "wide.txt", lines: 400 });
       expect(Buffer.byteLength(page.content)).toBeGreaterThan(20000);
       expect(Buffer.byteLength(page.content)).toBeLessThanOrEqual(24000);
       expect(page.next_line).toBeNull();
+      writeFileSync(join(cwd, "wider.txt"), Array.from({ length: 400 }, (_, n) => `${String(n + 1).padStart(3, "0")} ${"x".repeat(96)}`).join("\n"));
+      const cut = await readFile({ path: "wider.txt", lines: 400 });
+      expect(Buffer.byteLength(cut.content)).toBeLessThanOrEqual(24000);
+      expect(cut.next_line).not.toBeNull();
     });
   });
 
