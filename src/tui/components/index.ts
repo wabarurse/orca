@@ -10,7 +10,7 @@ export { repositoryTitle, type Terminal } from "./term";
 export { imageProtocol } from "./images";
 export { autoChannel, CHANNELS, inRex, isChannelSetting, notification, notifyChannel, passthrough, plainLine, programStatus, progress, reportsProgress, type Channel, type ChannelSetting, type Env, type ProgramStatus, type StatusKind } from "./notify";
 export { tabWindow } from "./tabs";
-export { renderMarkdown } from "./markdown";
+export { codeBlocks, renderMarkdown } from "./markdown";
 export * as editor from "./editor";
 export { TextInput, type InputClipboard, type InputRows, type MousePhase, type TextInputProps } from "./text-input";
 export { whaleRows } from "./whale";

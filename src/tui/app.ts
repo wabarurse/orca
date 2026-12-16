@@ -25,14 +25,14 @@ import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
-import { dim, editor, fit, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { codeBlocks, dim, editor, fit, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
 import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
 import { loadUis, type BoundUi, type ToolViews } from "./plugins";
-import { blocks, composerRows, earlierItem, ItemCache, noBlockView, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
+import { blocks, composerRows, earlierItem, ItemCache, noBlockView, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab } from "./work";
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
@@ -78,6 +78,7 @@ type Opened = {
   start: number | null;
   items: screens.ScreenItem[];
   lastText: string;
+  lastCode: string | null;
   recalled: boolean;
   status: DaemonStatus | null;
   plugins: { uis: BoundUi[]; active: string[] } | null;
@@ -249,7 +250,7 @@ export class App {
 
   private chatFor(id: string): Opened {
     const chat = this.chats.get(id) ?? { transcript: openTranscript(paths.transcript(id, "orchestrator")), cache: new ItemCache(), stale: true, head: null, cleared: null, blocks: [], start: null, items: [],
-      lastText: "", recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, views: null, blockView: noBlockView(), pluginSet: null, pluginsKey: "" };
+      lastText: "", lastCode: null, recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, views: null, blockView: noBlockView(), pluginSet: null, pluginsKey: "" };
     this.chats.delete(id);
     this.chats.set(id, chat);
     for (const oldest of this.chats.keys()) {
@@ -385,6 +386,7 @@ export class App {
       if (cleared !== chat.cleared) { chat.start = null; chat.cache.prune(next); }
       const last = list.findLast(piece => piece.kind === "text");
       chat.lastText = last?.kind === "text" ? last.text : "";
+      chat.lastCode = lastCodeBlock(list);
       chat.blocks = next;
       chat.head = head;
       chat.cleared = cleared;
@@ -642,6 +644,7 @@ export class App {
     if (key.name === "n") { await this.newConversation(); return true; }
     if (key.name === "h" || key.name === "l") { await this.cycle(key.name === "h" ? -1 : 1); return true; }
     if (key.name === "v") { await this.pasteImage(); return true; }
+    if (key.name === "o") { await this.copyCode(); return true; }
     const chat = this.opened;
     const chord = (): number => this.tabs().findIndex(t => t.chord === key.name);
     if (chord() === -1 && chat.plugins === null) await this.loading;
@@ -763,6 +766,16 @@ export class App {
     await this.poll();
   }
 
+  private async copyCode(): Promise<void> {
+    const code = this.opened.lastCode;
+    if (code === null) { this.flash("no code block in this chat to copy"); return; }
+    const osc = this.deps.terminal.copyOsc52?.(code) === true;
+    const system = await this.deps.copy(code);
+    const lines = code.split("\n").length;
+    if (osc || system.ok) this.flash(`copied the last code block (${lines} line${lines === 1 ? "" : "s"})`);
+    else this.flash(`copy failed: ${system.error}`, true);
+  }
+
   private async pasteImage(): Promise<void> {
     try {
       const read = await this.deps.clipboard();
@@ -877,8 +890,9 @@ export class App {
     const args = rest.join(" ");
     if (name === "quit" || name === "close") { await this.quit(); return; }
     if (name === "kill") { await this.kill(); return; }
-    if (name === "help") { this.flash(`Enter send · Shift+Enter new line · Tab queue after the work · Esc take back · Ctrl+C or /stop stop the turn · Ctrl+C twice or /kill stop every agent and quit · /close quit, the daemon and agents keep running · /close-tab close the tab · Ctrl+A agents · Ctrl+B bubbles · Ctrl+P plugins · Ctrl+V image · Ctrl+N new · Ctrl+H/Ctrl+L switch chats · ↑/↓ earlier input · ⌥←/→ words · ⌘←/→ line · ⌘A select all · ⌘Z/⌘⇧Z undo/redo (Ctrl+Z/Ctrl+Y) · ⌘C/⌘X/⌘V copy/cut/paste · ${COMMANDS.map(c => `/${c.name}`).join(" ")}${this.commands().map(c => ` /${c.name}`).join("")}`); return; }
+    if (name === "help") { this.flash(`Enter send · Shift+Enter new line · Tab queue after the work · Esc take back · Ctrl+C or /stop stop the turn · Ctrl+C twice or /kill stop every agent and quit · /close quit, the daemon and agents keep running · /close-tab close the tab · Ctrl+A agents · Ctrl+B bubbles · Ctrl+P plugins · Ctrl+V image · Ctrl+O or /copy copy the last code block · Ctrl+N new · Ctrl+H/Ctrl+L switch chats · ↑/↓ earlier input · ⌥←/→ words · ⌘←/→ line · ⌘A select all · ⌘Z/⌘⇧Z undo/redo (Ctrl+Z/Ctrl+Y) · ⌘C/⌘X/⌘V copy/cut/paste · ${COMMANDS.map(c => `/${c.name}`).join(" ")}${this.commands().map(c => ` /${c.name}`).join("")}`); return; }
     if (name === "close-tab") { await this.closeTab(); return; }
+    if (name === "copy") { await this.copyCode(); return; }
     if (name === "plugins") { await this.openPage(this.tabs().findIndex(t => t.id === "plugins")); return; }
     const core = coreCommand(name);
     if (core !== null && core.run !== null) { await this.runCore(core, core.run, rest.filter(a => a.length > 0)); return; }
@@ -1282,6 +1296,15 @@ export function settingsLabel(conversation: Conversation | null): string {
 export function pluginNotices(entries: Entry[], plugins: string[]): Notice[] {
   const from = new Set(plugins);
   return entries.flatMap(entry => entry.type === "message" ? entry.inbox.filter(m => from.has(m.from)).map(m => ({ id: m.id, from: m.from, text: m.text })) : []);
+}
+
+export function lastCodeBlock(list: Piece[]): string | null {
+  for (let i = list.length - 1; i >= 0; i--) {
+    const piece = list[i];
+    const found = piece?.kind === "text" ? codeBlocks(piece.text).at(-1) : undefined;
+    if (found !== undefined) return found;
+  }
+  return null;
 }
 
 export function contextLine(used: number | null, model: string): string {

@@ -10,6 +10,7 @@ import { contextLine } from "./app";
 import type { Key, screens } from "./components";
 import { linkAt, linkSpanAt, underlineSpan } from "./components/links";
 import { autoChannel, isChannelSetting, notification, notifyChannel, passthrough, plainLine, programStatus, progress, reportsProgress } from "./components/notify";
+import { renderMarkdown } from "./components/markdown";
 import { swimming, WAVE_MS } from "./components/shimmer";
 import { wordWrap } from "./components/text";
 import { Display } from "./otui/display";
@@ -118,6 +119,40 @@ describe("drawing the chat", () => {
     await setup.mockMouse.drag(from, words, from + 4, words);
     await setup.renderOnce();
     expect(actions.filter(a => a.kind === "copy")).toEqual([{ kind: "copy", text: "plain" }]);
+    await setup.dispose();
+  });
+
+  test("a code block has no gutter glyphs, a long line wraps on screen, and selecting across the wrap copies it as one line", async () => {
+    const long = "rm -rf /Applications/Tourbillon.app && cp -R ~/Documents/github/tourbillon/build/Tourbillon.app /Applications/";
+    const rows = renderMarkdown(`run:\n\n\`\`\`sh\n${long}\necho done\n\`\`\``, 40);
+    expect(rows.map(r => Bun.stripANSI(r))).toEqual(["run:", "", "sh", long, "echo done"]);
+    expect(rows.join("")).not.toContain("│");
+    const setup = await createTestRenderer({ width: 40, height: 12 });
+    const actions: screens.ScreenAction[] = [];
+    const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
+    display.show(chat(rows));
+    await setup.renderOnce();
+    const frame = setup.captureCharFrame().split("\n");
+    const top = frame.findIndex(line => line.startsWith("rm -rf"));
+    expect(frame.slice(top, top + 4).map(l => l.trimEnd())).toEqual([long.slice(0, 40), long.slice(40, 80), long.slice(80), "echo done"]);
+    expect(frame.join("\n")).not.toContain("│");
+    await setup.mockMouse.drag(0, top, 9, top + 3);
+    await setup.renderOnce();
+    expect(actions.filter(a => a.kind === "copy")).toEqual([{ kind: "copy", text: `${long}\necho done` }]);
+    await setup.dispose();
+  });
+
+  test("a link on the wrapped part of a long row is still found under the mouse", async () => {
+    const url = "https://example.com/a/very/long/path/that/wraps";
+    const setup = await createTestRenderer({ width: 30, height: 8 });
+    const actions: screens.ScreenAction[] = [];
+    const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
+    display.show(chat([`see ${url}`, "next"]));
+    await setup.renderOnce();
+    const frame = setup.captureCharFrame().split("\n");
+    const y = frame.findIndex(line => line.startsWith("see "));
+    await setup.mockMouse.click(5, y + 1);
+    expect(actions).toContainEqual({ kind: "link", url });
     await setup.dispose();
   });
 

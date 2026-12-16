@@ -67,6 +67,15 @@ export function finText(cols: number, time: number, active: boolean): StyledText
   return styled(chunks);
 }
 
+export function sourceAt(text: TextRenderable, at: { x: number; y: number }): { row: number; col: number } {
+  const line = at.y - text.y, info = text.lineInfo;
+  const row = info.lineSources[line];
+  if (row === undefined) return { row: line, col: at.x - text.x };
+  let col = at.x - text.x;
+  for (let i = line - 1; i >= 0 && info.lineSources[i] === row; i--) col += info.lineWidthCols[i] ?? 0;
+  return { row, col };
+}
+
 type Built = { item: screens.ScreenItem; node: BoxRenderable };
 
 const sameRows = (a: string[], b: string[]): boolean => a === b || (a.length === b.length && a.every((row, i) => row === b[i]));
@@ -123,7 +132,7 @@ export class ChatView {
       this.hold();
       if (event.scroll?.direction === "up") this.nearTop();
     };
-    this.tail = new TextRenderable(ctx, { content: "", wrapMode: "none", selectable: true });
+    this.tail = new TextRenderable(ctx, { content: "", wrapMode: "char", selectable: true });
     this.welcome = new BoxRenderable(ctx, { flexGrow: 1, justifyContent: "center", alignItems: "center", visible: false });
     this.welcomeArt = new TextRenderable(ctx, { content: "", wrapMode: "none", fg: COLOURS.muted });
     this.welcome.add(this.welcomeArt);
@@ -274,7 +283,7 @@ export class ChatView {
   }
 
   private rows(rows: string[]): TextRenderable {
-    const text = new TextRenderable(this.ctx, { content: styledRows(rows), wrapMode: "none", selectable: true });
+    const text = new TextRenderable(this.ctx, { content: styledRows(rows), wrapMode: "char", selectable: true });
     let hovered: { row: number; span: LinkSpan } | null = null;
     const hover = (next: { row: number; span: LinkSpan } | null): void => {
       if (next?.row === hovered?.row && next?.span.start === hovered?.span.start && next?.span.url === hovered?.span.url) return;
@@ -282,16 +291,18 @@ export class ChatView {
       text.content = styledRows(next === null ? rows : rows.map((row, i) => i === next.row ? underlineSpan(row, next.span) : row));
     };
     text.onMouseMove = (event: MouseEvent) => {
-      const index = event.y - text.y, row = rows[index];
-      const span = row === undefined ? undefined : linkSpanAt(row, event.x - text.x);
-      hover(span === undefined ? null : { row: index, span });
+      const at = sourceAt(text, event);
+      const row = rows[at.row];
+      const span = row === undefined ? undefined : linkSpanAt(row, at.col);
+      hover(span === undefined ? null : { row: at.row, span });
     };
     text.onMouseOut = () => { hover(null); };
     text.onMouseDown = (event: MouseEvent) => { this.pressed = { x: event.x, y: event.y }; };
     text.onMouseUp = (event: MouseEvent) => { this.click(event, () => {
-      const row = rows[event.y - text.y];
+      const at = sourceAt(text, event);
+      const row = rows[at.row];
       if (row === undefined) return;
-      const url = linkAt(row, event.x - text.x);
+      const url = linkAt(row, at.col);
       if (url !== undefined) this.events.action({ kind: "link", url });
     }); };
     return text;

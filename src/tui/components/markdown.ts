@@ -1,4 +1,5 @@
-import { cells, LINK_CLOSE, linkOpen, RESET, wordWrap } from "./text";
+import { noColour } from "./style";
+import { LINK_CLOSE, linkOpen, RESET, wordWrap } from "./text";
 
 const SGR = { bold: "\x1b[1m", dim: "\x1b[2m", italic: "\x1b[3m", underline: "\x1b[4m", strike: "\x1b[9m", code: "\x1b[1m" };
 const dim = (s: string) => `${SGR.dim}${s}${RESET}`;
@@ -247,7 +248,7 @@ export function renderBlock(block: string, cols: number, trace?: RowTrace): stri
   const w = Math.max(1, cols);
   const lines = clean(block).split("\n");
   if (block === "") return traced([""], trace);
-  if (FENCE.test(lines[0] ?? "")) return codeBlock(lines, w, trace);
+  if (FENCE.test(lines[0] ?? "")) return codeBlock(lines, trace);
   if (lines.length > 1) return traced(table(lines, w), trace, "block");
   return renderLine(lines[0] ?? "", w, trace);
 }
@@ -286,31 +287,28 @@ function listItem(indent: number, mark: string, text: string, w: number, trace?:
   return hanging(Math.min(indent, Math.floor(w / 2)), marker, text, w, trace);
 }
 
-const GUTTER = dim("│") + " ";
+const CODE = "\x1b[38;5;152m";
 
-function codeBlock(lines: string[], w: number, trace?: RowTrace): string[] {
+function codeBlock(lines: string[], trace?: RowTrace): string[] {
+  const { lang, body } = fenced(lines);
+  const label = lang !== "" ? traced([dim(lang)], trace, "block") : [];
+  const paint = (l: string) => (l === "" || noColour() ? l : `${CODE}${l}${RESET}`);
+  return [...label, ...traced(body, trace, "literal").map(paint)];
+}
+
+function fenced(lines: string[]): { lang: string; body: string[] } {
   const fence = FENCE.exec(lines[0] ?? "");
   const indent = fence?.[1] ?? "", lang = fence?.[3] ?? "";
   const closed = lines.length > 1 && /^\s*(`{3,}|~{3,})\s*$/.test(lines.at(-1) ?? "");
-  const body = lines.slice(1, closed ? -1 : undefined).map((l) => stripIndent(l, indent.length));
-  const label = lang !== "" ? traced([GUTTER + dim(lang)], trace, "block") : [];
-  return [...label, ...body.flatMap((l) => traced(cut(l, w - 2), trace, "literal").map((r) => GUTTER + r))];
+  return { lang, body: lines.slice(1, closed ? -1 : undefined).map((l) => stripIndent(l, indent.length)) };
+}
+
+export function codeBlocks(text: string): string[] {
+  const blocks = takeBlocks(sourceLines(text), true).blocks;
+  return blocks.filter((b) => FENCE.test(b.split("\n")[0] ?? "")).map((b) => fenced(b.split("\n")).body.join("\n"));
 }
 
 const stripIndent = (l: string, n: number) => l.replace(new RegExp(`^ {0,${n}}`), "");
-
-function cut(text: string, w: number): string[] {
-  const rows: string[] = [];
-  let row = "";
-  let used = 0;
-  for (const c of cells(text)) {
-    if (used > 0 && used + c.width > Math.max(1, w)) { rows.push(row); row = ""; used = 0; }
-    row += c.text;
-    used += c.width;
-  }
-  rows.push(row);
-  return rows;
-}
 
 type Align = "left" | "center" | "right";
 
