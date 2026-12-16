@@ -643,8 +643,8 @@ export class App {
     if ((key.name === "a" && this.composer.text.length > 0) || EDITING_CHORDS.has(key.name)) return false;
     if (key.name === "n") { await this.newConversation(); return true; }
     if (key.name === "h" || key.name === "l") { await this.cycle(key.name === "h" ? -1 : 1); return true; }
-    if (key.name === "v") { await this.pasteImage(); return true; }
-    if (key.name === "o") { await this.copyCode(); return true; }
+    const own = new Map<string, () => Promise<void>>([["v", () => this.pasteImage()], ["o", () => this.copyCode()]]).get(key.name);
+    if (own !== undefined) { await own(); return true; }
     const chat = this.opened;
     const chord = (): number => this.tabs().findIndex(t => t.chord === key.name);
     if (chord() === -1 && chat.plugins === null) await this.loading;
@@ -885,15 +885,21 @@ export class App {
     return { text: `deleted ${meta.name}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`, error: false };
   }
 
+  private ownCommands(): Map<string, () => Promise<void>> {
+    const quit = () => this.quit();
+    return new Map<string, () => Promise<void>>([["quit", quit], ["close", quit], ["kill", () => this.kill()], ["help", async () => { this.help(); }],
+      ["close-tab", () => this.closeTab()], ["copy", () => this.copyCode()], ["plugins", () => this.openPage(this.tabs().findIndex(t => t.id === "plugins"))]]);
+  }
+
+  private help(): void {
+    this.flash(`Enter send · Shift+Enter new line · Tab queue after the work · Esc take back · Ctrl+C or /stop stop the turn · Ctrl+C twice or /kill stop every agent and quit · /close quit, the daemon and agents keep running · /close-tab close the tab · Ctrl+A agents · Ctrl+B bubbles · Ctrl+P plugins · Ctrl+V image · Ctrl+O or /copy copy the last code block · Ctrl+N new · Ctrl+H/Ctrl+L switch chats · ↑/↓ earlier input · ⌥←/→ words · ⌘←/→ line · ⌘A select all · ⌘Z/⌘⇧Z undo/redo (Ctrl+Z/Ctrl+Y) · ⌘C/⌘X/⌘V copy/cut/paste · ${COMMANDS.map(c => `/${c.name}`).join(" ")}${this.commands().map(c => ` /${c.name}`).join("")}`);
+  }
+
   private async command(text: string): Promise<void> {
     const [name = "", ...rest] = text.slice(1).split(/\s+/);
     const args = rest.join(" ");
-    if (name === "quit" || name === "close") { await this.quit(); return; }
-    if (name === "kill") { await this.kill(); return; }
-    if (name === "help") { this.flash(`Enter send · Shift+Enter new line · Tab queue after the work · Esc take back · Ctrl+C or /stop stop the turn · Ctrl+C twice or /kill stop every agent and quit · /close quit, the daemon and agents keep running · /close-tab close the tab · Ctrl+A agents · Ctrl+B bubbles · Ctrl+P plugins · Ctrl+V image · Ctrl+O or /copy copy the last code block · Ctrl+N new · Ctrl+H/Ctrl+L switch chats · ↑/↓ earlier input · ⌥←/→ words · ⌘←/→ line · ⌘A select all · ⌘Z/⌘⇧Z undo/redo (Ctrl+Z/Ctrl+Y) · ⌘C/⌘X/⌘V copy/cut/paste · ${COMMANDS.map(c => `/${c.name}`).join(" ")}${this.commands().map(c => ` /${c.name}`).join("")}`); return; }
-    if (name === "close-tab") { await this.closeTab(); return; }
-    if (name === "copy") { await this.copyCode(); return; }
-    if (name === "plugins") { await this.openPage(this.tabs().findIndex(t => t.id === "plugins")); return; }
+    const local = this.ownCommands().get(name);
+    if (local !== undefined) { await local(); return; }
     const core = coreCommand(name);
     if (core !== null && core.run !== null) { await this.runCore(core, core.run, rest.filter(a => a.length > 0)); return; }
     const find = () => this.uis.flatMap(bound => bound.ui.commands.map(command => ({ bound, command }))).find(c => c.command.name === name);
