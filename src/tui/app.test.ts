@@ -925,6 +925,33 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       a.stop();
     });
 
+    test("Ctrl+O and /copy copy the chat's last code block exactly, through the clipboard and OSC 52, and say so", async () => {
+      const copied: string[] = [], osc: string[] = [];
+      const t = fakeTerminal();
+      t.terminal.copyOsc52 = text => { osc.push(text); return true; };
+      const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-code-")), now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }),
+        clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; },
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      await a.start();
+      await Bun.sleep(50);
+      await t.press({ name: "escape" });
+      await t.press({ name: "o", ctrl: true });
+      expect(await t.shows("no code block")).toContain("no code block in this chat to copy");
+      const long = "rm -rf /Applications/Tourbillon.app && cp -R ~/Documents/github/tourbillon/build/Tourbillon.app /Applications/ && open /Applications/Tourbillon.app";
+      await a["transcript"].append({ type: "message", inbox: [], message: { role: "assistant", content: "first:\n\n```sh\necho old\n```" } });
+      await a["transcript"].append({ type: "message", inbox: [], message: { role: "assistant", content: `run:\n\n\`\`\`sh\n${long}\n\tindented\n\`\`\`\n\nthen check.` } });
+      a["lastSlow"] = Number.NEGATIVE_INFINITY;
+      await a.poll();
+      await t.press({ name: "o", ctrl: true });
+      expect(copied).toEqual([`${long}\n\tindented`]);
+      expect(osc).toEqual([`${long}\n\tindented`]);
+      expect(await t.shows("copied the last code block")).toContain("copied the last code block (2 lines)");
+      await t.type("/copy");
+      await t.press({ name: "enter" });
+      expect(copied.length).toBe(2);
+      a.stop();
+    });
+
     test("a new chat offers New bubble (created at once, named after the folder, shown in the top bar), this folder's bubbles, and No bubble (which memory cannot undo)", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-newbubble-"));
       const t = fakeTerminal();

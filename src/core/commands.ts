@@ -370,6 +370,7 @@ export const COMMANDS: CoreCommand[] = [
   { name: "plugins", args: "", description: "open the Plugins page (CLI: orca plugin list)", scoped: false, ask: null, run: null },
   { name: "close", args: "", description: "close the TUI; the daemon and agents keep running", scoped: false, ask: null, run: null },
   { name: "close-tab", args: "", description: "close the chat's tab; the chat stays", scoped: false, ask: null, run: null },
+  { name: "copy", args: "", description: "copy the chat's last code block, exactly as written (Ctrl+O)", scoped: false, ask: null, run: null },
   { name: "help", args: "", description: "show the keys and commands (CLI: orca help)", scoped: false, ask: null, run: null },
   { name: "quit", args: "", description: "quit the TUI; the daemon and agents keep running (same as /close)", scoped: false, ask: null, run: null },
 ];
