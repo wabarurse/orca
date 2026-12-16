@@ -25,6 +25,9 @@ import { MCP_USAGE } from "./mcp";
 import { PLUGIN_USAGE, runPlugin } from "./plugin";
 import { pull } from "./scripts/pull";
 import { pluginTemplate } from "./template";
+import { HEADLESS_FLAGS, MSG_FLAGS, textArgument } from "./text-argument";
+import { lockPath } from "../core/daemon/channel";
+import { tryStorageLock } from "../core/lock";
 
 async function bubbleOf(conversation: string): Promise<Bubble> {
   const bubble = await ensureBubble(conversation);
@@ -531,6 +534,51 @@ describe("orca delete", () => {
     expect(await run(["delete", "--conversation", interrupted.id])).toEqual({ code: 0, out: `deleted ${interrupted.id}\n`, err: "" });
     expect([paths.conversation(interrupted.id), paths.worktrees(interrupted.id)].filter(path => existsSync(path))).toEqual([]);
     expect(await run(["delete", "--conversation", interrupted.id])).toEqual({ code: 1, out: "", err: `orca: no conversation ${interrupted.id}\n` });
+  });
+});
+
+describe("orca msg and orca -p take their text in any order", () => {
+  const home = tempHome("cli-msg-text");
+  const usage = 'usage: orca msg "text" [--conversation id]\n';
+
+  async function run(argv: string[]): Promise<{ code: number; out: string; err: string }> {
+    const out: string[] = [], err: string[] = [];
+    const stdout = process.stdout.write.bind(process.stdout), stderr = process.stderr.write.bind(process.stderr);
+    process.stdout.write = (chunk: string | Uint8Array): boolean => { out.push(String(chunk)); return true; };
+    process.stderr.write = (chunk: string | Uint8Array): boolean => { err.push(String(chunk)); return true; };
+    try { return { code: await main(argv), out: out.join(""), err: err.join("") }; } finally { process.stdout.write = stdout; process.stderr.write = stderr; }
+  }
+
+  test("the text is delivered whether it comes before or after --conversation", async () => {
+    const chat = await createConversation(join(home.path(), "msg"), "msg");
+    const release = await tryStorageLock(lockPath(chat.id), chat.id);
+    if (release === null) throw new Error("daemon lock taken");
+    try {
+      expect(await run(["msg", "--conversation", chat.id, "flag first"])).toEqual({ code: 0, out: `sent to ${chat.id}\n`, err: "" });
+      expect(await run(["msg", "text first", "--conversation", chat.id])).toEqual({ code: 0, out: `sent to ${chat.id}\n`, err: "" });
+    } finally { await release(); }
+    expect((await pending(chat.id, "orchestrator")).map(p => p.message.text)).toEqual(["flag first", "text first"]);
+  });
+
+  test("no text, several texts, a text starting with -- or a flag without its value is refused and nothing is sent", async () => {
+    const chat = await createConversation(join(home.path(), "refused"), "refused");
+    expect(await run(["msg", "--conversation", chat.id])).toEqual({ code: 2, out: "", err: `orca: msg needs the text to send\n${usage}` });
+    expect(await run(["msg", "--conversation", chat.id, "one", "two"])).toEqual({ code: 2, out: "", err: `orca: msg takes one text argument, got 2: "one" "two"; quote the text\n${usage}` });
+    expect(await run(["msg", "--hello", "--conversation", chat.id])).toEqual({ code: 2, out: "", err: `orca: msg unknown flag --hello (the text cannot start with "--")\n${usage}` });
+    expect(await run(["msg", "hi", "--conversation"])).toEqual({ code: 2, out: "", err: `orca: msg --conversation needs a value\n${usage}` });
+    expect(await run(["msg", "", "--conversation", chat.id])).toEqual({ code: 2, out: "", err: `orca: msg needs the text to send\n${usage}` });
+    expect(await pending(chat.id, "orchestrator")).toEqual([]);
+    expect((await run(["-p", "--json"])).err).toStartWith("orca: -p needs a task\nusage: orca -p");
+    expect((await run(["-p", "--json", "one", "two"])).err).toStartWith('orca: -p takes one task argument, got 2: "one" "two"; quote the task\nusage: orca -p');
+    expect((await run(["--print", "--model"])).err).toStartWith("orca: --print --model needs a value\nusage: orca -p");
+    expect((await run(["-p", "--verbose", "task"])).code).toBe(2);
+  });
+
+  test("the task of -p is the one argument that is not a flag or a flag's value, in any order", () => {
+    for (const args of [["task", "--json", "--model", "m"], ["--model", "m", "--json", "task"], ["--cwd", "/tmp", "task", "--yes", "--conversation", "c", "--bundle", "b"]]) {
+      expect(textArgument(args, HEADLESS_FLAGS, "task", "a task")).toEqual(ok("task"));
+    }
+    expect(textArgument(["--conversation", "c", "- a list item"], MSG_FLAGS, "text", "the text to send")).toEqual(ok("- a list item"));
   });
 });
 

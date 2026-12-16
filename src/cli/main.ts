@@ -15,6 +15,7 @@ import { runMcp } from "./mcp";
 import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, HEADLESS_USAGE, USAGE } from "./guide";
 import { runPlugin } from "./plugin";
 import { runSpans } from "./spans";
+import { HEADLESS_FLAGS, MSG_FLAGS, textArgument } from "./text-argument";
 import { runPrompt } from "./prompt";
 import { listBubbles, mergeBubbles, renderMerge, setBubbleDirectory } from "../core/bubbles";
 import { runBubbleSync, runSync, syncsBubble } from "./sync";
@@ -61,9 +62,9 @@ function misuse(reason: string, usage: string): number {
 export async function main(argv: string[]): Promise<number> {
   const [command, ...args] = argv;
   if (command === "-p" || command === "--print") {
-    const prompt = args[0];
-    if (prompt === undefined || prompt.length === 0) return misuse(`${command} needs a task`, HEADLESS_USAGE);
-    return runHeadless({ prompt, json: args.includes("--json"), model: option(args, "--model"), cwd: option(args, "--cwd") ?? process.cwd(),
+    const prompt = textArgument(args, HEADLESS_FLAGS, "task", "a task");
+    if (!prompt.ok) return misuse(`${command} ${prompt.error}`, HEADLESS_USAGE);
+    return runHeadless({ prompt: prompt.data, json: args.includes("--json"), model: option(args, "--model"), cwd: option(args, "--cwd") ?? process.cwd(),
       conversation: option(args, "--conversation"), bundle: option(args, "--bundle") ?? "orchestrator", yes: args.includes("--yes"), out, resolve: null });
   }
   if (command === "agent") {
@@ -79,12 +80,12 @@ export async function main(argv: string[]): Promise<number> {
     return runDaemon({ conversation: option(args, "--conversation") ?? "", run: option(args, "--run") ?? "", exitWhenIdle: args.includes("--exit-when-idle"), model: option(args, "--model"), log: out });
   }
   if (command === "msg") {
-    const text = args[0] ?? "";
-    if (text.length === 0) return misuse("msg needs the text to send", 'orca msg "text" [--conversation id]');
+    const text = textArgument(args, MSG_FLAGS, "text", "the text to send");
+    if (!text.ok) return misuse(`msg ${text.error}`, 'orca msg "text" [--conversation id]');
     const picked = await conversationArg(args);
     if (!picked.ok) return refuse(picked.error);
     const conversation = picked.data;
-    const sent = await say(conversation, text, [], "steer").then(() => ok(null), (error: unknown) => fail(errorMessage(error)));
+    const sent = await say(conversation, text.data, [], "steer").then(() => ok(null), (error: unknown) => fail(errorMessage(error)));
     if (!sent.ok) return refuse(sent.error);
     const started = await ensureDaemon(conversation, null);
     if (!started.ok) return refuse(started.error);
