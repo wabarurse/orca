@@ -151,11 +151,5 @@ describe("file tools", () => {
       const tail = shown.slice(shown.indexOf("...[truncated"));
       expect(Buffer.byteLength(tail)).toBeGreaterThan(Buffer.byteLength(shown.slice(0, shown.indexOf("...[truncated"))) * 2);
     });
-
-    test("a worker's heredoc write gets the write hint and an orchestrator's does not", async () => {
-      const command = "cat > made.txt <<'EOF'\nhi\nEOF";
-      expect(await run(command, "worker")).toContain("hint: write(path, content)");
-      expect(await run(command, "orchestrator")).not.toContain("hint:");
-    });
   });
 });

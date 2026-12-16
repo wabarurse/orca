@@ -189,8 +189,7 @@ describe("read-only bash", () => {
 });
 
 describe("bash hints", () => {
-  const EDIT = "hint: edit(path, edits) changes several places of a file in one call and needs no prior read.";
-
+  const EDIT = "hint: edit(path, old_text, new_text) changes a file in one call and needs no prior read.";
 
   test("in-place rewrites of an existing file get the edit hint", () => {
     for (const command of [
@@ -216,20 +215,16 @@ describe("bash hints", () => {
 
   test("reads, new files, redirections and patches get no hint", () => {
     for (const command of [
+      "sed -n '1,200p' src/x.ts",
       "sed 's/a/b/' x > y",
       "sed -n -e '/-i/p' x",
       "cat x | sed -e 's/ -i / /'",
       "grep -rn \"sed -i\" src docs",
       "echo 'run sed -i to change it'",
       "git commit -m \"replace sed -i and perl -pi with edit\"",
-      "cat > /tmp/notes.md <<EOF\nsed -i 's/a/b/' x\nperl -pi -e 1 x\nEOF",
-      "cat > /tmp/new.py <<'EOF'\ns = open('x').read()\nopen('x', 'w').write(s.replace('a', 'b'))\nEOF",
-      "cat >> notes.md <<EOF\nmore\nEOF",
-      "git commit -F - <<'EOF'\nmessage\nEOF",
-      "cat src/x.ts | head -5",
-      "cat /Users/me/notes.md",
-      "head -3 ~/notes.md",
-      "python3 -c 'import json; print(json.load(open(\"a.json\")))'",
+      "cat > notes.md <<EOF\nsed -i 's/a/b/' x\nperl -pi -e 1 x\nEOF",
+      "cat > new.py <<'EOF'\ns = open('x').read()\nopen('x', 'w').write(s.replace('a', 'b'))\nEOF",
+      "cat > src/new.ts <<EOF\nexport const a = 1;\nEOF",
       "bun test > out.txt 2>&1",
       "git apply fix.patch",
       "git diff | git apply --check",
@@ -251,10 +246,10 @@ describe("bash hints", () => {
   test("a hint kind is shown at most three times per process", () => {
     const hint = limitedHints();
     expect(HINT_LIMIT).toBe(3);
-    expect(hint("echo hi", "worker")).toBeUndefined();
-    for (let i = 0; i < 3; i++) expect(hint("sed -i 's/a/b/' x", "worker")).toBe(EDIT);
-    expect(hint("perl -pi -e 's/a/b/' x", "worker")).toBeUndefined();
-    expect(hint("sed -i 's/a/b/' x", "worker")).toBeUndefined();
+    expect(hint("echo hi")).toBeUndefined();
+    for (let i = 0; i < 3; i++) expect(hint("sed -i 's/a/b/' x")).toBe(EDIT);
+    expect(hint("perl -pi -e 's/a/b/' x")).toBeUndefined();
+    expect(hint("sed -i 's/a/b/' x")).toBeUndefined();
     expect(hintFor("sed -i 's/a/b/' x")).toBe(EDIT);
   });
 
@@ -264,39 +259,6 @@ describe("bash hints", () => {
       expect(wait(command)).toBe(true);
     for (const command of ["sleep 5; curl -s localhost:3000", "docker start redis; sleep 8; docker ps", "grep 'sleep 60' notes.md", "echo \"sleep 300\"", "cat > wait.sh <<'EOF2'\nsleep 600\nEOF2"])
       expect(wait(command)).toBe(false);
-  });
-});
-
-describe("bash hints for write, jq and read", () => {
-  const WRITE = "hint: write(path, content) creates a file and its missing folders in one call, in the working directory or $ORCA_ARTIFACTS.";
-  const JQ = "hint: jq parses JSON from a pipe without a script, e.g. curl -s url | jq '.items[].name'.";
-  const READ = "hint: read(path, start_line, lines) shows a file with line numbers; files takes up to four ranges in one call.";
-
-  test("a heredoc that creates a file in the working directory or $ORCA_ARTIFACTS gets the write hint", () => {
-    for (const command of [
-      "cat > src/new.ts <<EOF\nexport const a = 1;\nEOF",
-      "cat >notes.md <<'EOF'\nsed -i 's/a/b/' x\nEOF",
-      "mkdir -p docs && cat > docs/a.md <<EOF\nhi\nEOF",
-      "cat > \"$ORCA_ARTIFACTS/notes.md\" <<'EOF'\nhi\nEOF",
-      "cat > /Users/me/.orca/worktrees/c-1/x/new.py <<'EOF'\nprint(1)\nEOF",
-      "cat <<'EOF' > src/new.ts\nexport const a = 1;\nEOF",
-    ]) expect([command, hintFor(command)]).toEqual([command, WRITE]);
-  });
-
-  test("Python that only parses JSON from a pipe gets the jq hint, a file read gets the read hint", () => {
-    for (const command of [
-      "curl -s url | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"a\"])'",
-      "gh pr list --json number | python3 - <<'EOF'\nimport json, sys\nfor p in json.load(sys.stdin): print(p['number'])\nEOF",
-    ]) expect([command, hintFor(command)]).toEqual([command, JQ]);
-    for (const command of ["cat src/x.ts", "head -40 src/x.ts", "tail -n 20 build.log", "sed -n '1,200p' src/x.ts", "cd pkg && cat README.md"]) expect([command, hintFor(command)]).toEqual([command, READ]);
-  });
-
-  test("the orchestrator has no edit or write, so it gets only the hints that name tools it has", () => {
-    expect(hintFor("sed -i 's/a/b/' x", "orchestrator")).toBeUndefined();
-    expect(hintFor("cat > notes.md <<EOF\nhi\nEOF", "orchestrator")).toBeUndefined();
-    expect(hintFor("curl -s url | python3 -c 'import json,sys; print(json.load(sys.stdin))'", "orchestrator")).toBe(JQ);
-    expect(hintFor("cat src/x.ts", "orchestrator")).toBe(READ);
-    expect(hintFor("sleep 240; gh pr checks 12", "orchestrator")).toContain("process wait");
   });
 });
 

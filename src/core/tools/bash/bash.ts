@@ -79,7 +79,7 @@ export const bash: Tool = {
     ctx.signal.throwIfAborted();
     const output = Buffer.concat(chunks).toString("utf8");
     const notes: string[] = [];
-    const nudge = hint(command, ctx.role);
+    const nudge = hint(command);
     if (nudge !== undefined) notes.push(nudge);
     if (limited) notes.push("[output limit reached; command terminated; saved output is incomplete]");
     if (deadline.passed) notes.push(`[timed out after ${timeoutMs / 1000}s; saved output is incomplete]`);
