@@ -164,6 +164,11 @@ What the core is:
   order; none, several, an unknown `--` flag or a flag without its value is misuse (`src/cli/text-argument.ts`).
   `orca plugin` commands with a scope take `--bubble [id]`, `--global` or `--conversation <id>` (that chat's bubble;
   a change is refused when the chat has none or is being deleted).
+- A TUI shows one conversation (an orc) per terminal tab; there is no in-app tab bar. Ctrl+K opens the orcs palette
+  (`src/tui/orcs.ts`: this folder's orcs recent first, a query searches every folder's names, folders and last
+  messages); Ctrl+O there opens `orca open <id>` in a new tmux or Rex window (`src/tui/new-tab.ts`) or copies that
+  command. An orc waits on you when it has pending confirms or its transcript changed after `seen.json`, which the TUI
+  showing it rewrites (`markSeen`, `src/core/viewer.ts`).
 - The composer is one `TextInput` (`src/tui/components/text-input.ts`; pure model `editor.ts`, `undo.ts`).
   `ORCA_KEYLOG=/tmp/orca-keys.log bun run dev` logs what each key delivers. Terminal notifications (OSC 9/99/777,
   7501 tab status, 9;4 progress) are written only by the visible TUI through OpenTUI's `NativeSession.write`.

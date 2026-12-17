@@ -352,7 +352,7 @@ export const COMMANDS: CoreCommand[] = [
     })(ctx) },
   { name: "reload", args: "", description: "reload the chat's plugins: its plugin host restarts at once with the installed plugin code, watchers and tabs; turns, inbox, memory and agents keep running", scoped: true, ask: null,
     run: async (_args, ctx) => withConversation(async (conversation, c) => reloadDaemon(conversation.id, c.ensureDaemon))(ctx) },
-  { name: "kill", args: "", description: "stop the chat's turn and every agent it runs (the TUI's second Ctrl+C: it does it for every open chat, then quits)", scoped: true, ask: null,
+  { name: "kill", args: "", description: "stop the chat's turn and every agent it runs (the TUI's second Ctrl+C, which then quits)", scoped: true, ask: null,
     run: async (_args, ctx) => withConversation(async (conversation, c) => {
       if (await turning(conversation.id)) await cancel(conversation.id).catch(() => undefined);
       const stopped = await c.stopAgents(conversation.id).catch((): string[] => []);

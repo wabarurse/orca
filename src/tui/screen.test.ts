@@ -90,7 +90,7 @@ describe("the conversation view", () => {
 });
 
 describe("drawing the chat", () => {
-  const chat = (rows: string[]): screens.ChatScreen => ({ kind: "chat", header: null, items: [{ kind: "rows", key: "r", gap: false, rows }], tail: [], welcome: [], footer: ["› "], cursor: null });
+  const chat = (rows: string[]): screens.ChatScreen => ({ kind: "chat", header: null, items: [{ kind: "rows", key: "r", gap: false, rows }], tail: [], welcome: [], footer: ["› "], cursor: null, overlay: null });
 
   test("hovering a link underlines it, clicking it asks to open it, and a finished drag selection asks to copy", async () => {
     const setup = await createTestRenderer({ width: 60, height: 10 });
@@ -307,7 +307,7 @@ describe("a page", () => {
     const keys: Key[] = [];
     const display = new Display(setup.renderer, () => {}, key => { keys.push(key); }, () => 0);
     const chat: screens.ChatScreen = { kind: "chat", header: null, items: Array.from({ length: 40 }, (_, i): screens.ScreenItem => ({ kind: "rows", key: `p-${i}`, gap: false, rows: [`line ${i}`] })),
-      tail: [], welcome: [], footer: ["› "], cursor: null };
+      tail: [], welcome: [], footer: ["› "], cursor: null, overlay: null };
     display.show(chat);
     await setup.renderOnce();
     expect(setup.captureCharFrame()).toContain("line 39");
@@ -344,7 +344,7 @@ describe("a plugin block in the chat", () => {
     const view = { displays: new Map([["example/pinned", card]]), cache: new Map<string, string[]>() };
     const list = items(pieces(entries, new Set()), { cols: 50, open: new Set(), folds: new Map<string, Fold>() }, view);
     expect(list.map(i => i.kind)).toEqual(["user", "rows", "block", "rows"]);
-    display.show({ kind: "chat", header: null, items: list, tail: [], welcome: [], footer: ["› "], cursor: null });
+    display.show({ kind: "chat", header: null, items: list, tail: [], welcome: [], footer: ["› "], cursor: null, overlay: null });
     await setup.renderOnce();
     const frame = setup.captureCharFrame().split("\n").map(line => line.trimEnd());
     const top = frame.findIndex(line => line.includes("from plugin example"));

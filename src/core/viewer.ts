@@ -24,3 +24,19 @@ export async function readViewer(conversation: string): Promise<Viewer | null> {
   const parsed = json.ok ? ViewerFile.safeParse(json.data) : null;
   return parsed !== null && parsed.success && pidAlive(parsed.data.pid) ? parsed.data : null;
 }
+
+const SeenFile = z.object({ at: z.number() });
+const seenFile = (conversation: string): string => join(paths.conversation(conversation), "seen.json");
+
+export async function markSeen(conversation: string, at: number): Promise<void> {
+  if (!await Bun.file(paths.meta(conversation)).exists() || await Bun.file(paths.deleting(conversation)).exists()) return;
+  await writeAtomic(seenFile(conversation), JSON.stringify({ at }));
+}
+
+export async function readSeen(conversation: string): Promise<number | null> {
+  const f = Bun.file(seenFile(conversation));
+  if (!await f.exists()) return null;
+  const json = parseJson(await f.text().catch(() => ""));
+  const parsed = json.ok ? SeenFile.safeParse(json.data) : null;
+  return parsed !== null && parsed.success ? parsed.data.at : null;
+}

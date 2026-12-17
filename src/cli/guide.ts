@@ -12,7 +12,10 @@ export const BUBBLE_RENAME_USAGE = "orca bubble rename <name|id> <new name>";
 
 export const HEADLESS_USAGE = "orca -p \"task\" [--json] [--model m] [--cwd folder] [--conversation id] [--bundle name] [--yes]";
 
+export const OPEN_USAGE = "orca open <conversation id>";
+
 export const USAGE = `orca [start] [folder]            open the TUI for a folder's conversation
+  ${OPEN_USAGE}      open the TUI on that conversation (the TUI's Ctrl+K, then Ctrl+O)
   ${HEADLESS_USAGE}
   orca msg "text" [--conversation id]  send input to a conversation's orchestrator
   orca list                            conversations

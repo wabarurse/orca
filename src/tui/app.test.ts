@@ -20,17 +20,21 @@ import type { Row } from "../core/plugins/types";
 import { newRun, updateRun, writeRun, type RunRecord } from "../core/runner/runs";
 import { openTranscript } from "../core/transcript";
 import { setTrust } from "../core/trust";
+import { markSeen, readSeen } from "../core/viewer";
 import { tempHome } from "../test/home";
 import { fakeOllama } from "../test/ollama";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
 import type { NewEntry } from "../core/types";
 import { agentRows, type AgentRun, type Clock } from "./agents";
-import { App } from "./app";
+import { App, type AppDeps } from "./app";
 import { groupHeading, isHeading } from "./archive";
 import { toolLabel } from "../core/toolview";
 import { keyLogRedacted, type Key, type screens, selectionMarks, type Terminal } from "./components";
 import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
+import { paletteSelected } from "./orcs";
+
+const NO_TAB: Pick<AppDeps, "conversation" | "newTab"> = { conversation: null, newTab: async () => ({ ok: false, error: "no tab here" }) };
 
 describe("the app", () => {
   const home = tempHome("tui");
@@ -77,7 +81,7 @@ for await (const line of console) {
       const s = state.screen;
       if (s === null) return "";
       const plain = (rows: string[]): string => Bun.stripANSI(rows.join("\n"));
-      return s.kind === "page" ? plain(s.rows) : plain([...s.items.flatMap(i => i.kind === "fold" ? [i.title, ...i.rows] : i.rows), ...s.tail, ...s.footer]);
+      return s.kind === "page" ? plain(s.rows) : plain([...s.items.flatMap(i => i.kind === "fold" ? [i.title, ...i.rows] : i.rows), ...s.tail, ...s.footer, ...(s.overlay?.rows ?? [])]);
     };
     const shows = async (wanted: string, ms = 1000): Promise<string> => {
       for (let waited = 0; waited < ms && !text().includes(wanted); waited += 20) await Bun.sleep(20);
@@ -90,16 +94,25 @@ for await (const line of console) {
     return { terminal, press, type, text, shows, act, dismiss, header, command, screen: (): screens.Screen | null => state.screen };
   }
 
-  async function app(dir: string, now = 0) {
+  async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab) {
     const t = fakeTerminal();
     const started: string[] = [];
     const stopped: string[] = [];
     const exits: number[] = [];
-    const a = new App({ terminal: t.terminal, directory: dir, now: () => now, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
-      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); } });
+    const copied: string[] = [];
+    const a = new App({ terminal: t.terminal, directory: dir, now: () => now, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; }, pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
+      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab });
     await a.start();
     await t.dismiss();
-    return { ...t, app: a, started, stopped, exits };
+    return { ...t, app: a, started, stopped, exits, copied };
+  }
+
+  async function openOrc(t: { press: (...keys: Key[]) => Promise<void>; type: (text: string) => Promise<void> }, a: App, id: string): Promise<void> {
+    await t.press({ name: "k", ctrl: true });
+    await t.type(id);
+    const selected = (): string | null => { const palette = a["palette"]; return palette === null ? null : paletteSelected(palette)?.id ?? null; };
+    for (let waited = 0; waited < 3000 && selected() !== id; waited += 20) await Bun.sleep(20);
+    await t.press({ name: "enter" });
   }
 
   const said = (text: string): NewEntry => ({ type: "message", inbox: [], message: { role: "assistant", content: text } });
@@ -179,7 +192,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await saveConfig({ plugins: ["example"] });
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-folder-"));
       const t = fakeTerminal();
-      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       await a.start();
       await t.dismiss();
       expect(t.text()).not.toContain("Trust ");
@@ -225,7 +238,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-block-"));
       const t = fakeTerminal();
       const started: string[] = [];
-      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       await a.start();
       await t.dismiss();
       await t.type("/pin buy milk");
@@ -823,7 +836,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const scrolled: string[] = [];
       const sleeper = Bun.spawn(["sleep", "60"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
       const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-agents-")), now: () => now, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }),
-        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       await a.start();
       await t.dismiss();
       const id = a.conversationId();
@@ -910,7 +923,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-copy-")), now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }),
         clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; },
-        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async url => { opened.push(url); return { ok: true, data: null }; }, open: async () => {}, stopAgents: async () => [], exit: () => {} });
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async url => { opened.push(url); return { ok: true, data: null }; }, open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       await a.start();
       await Bun.sleep(50);
       await t.press({ name: "escape" });
@@ -931,7 +944,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       t.terminal.copyOsc52 = text => { osc.push(text); return true; };
       const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-code-")), now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }),
         clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; },
-        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       await a.start();
       await Bun.sleep(50);
       await t.press({ name: "escape" });
@@ -956,7 +969,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-newbubble-"));
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }),
-        copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+        copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       await a.start();
       expect(await t.shows("bubble for this chat")).toContain("No bubble (no shared memory)");
       await t.press({ name: "enter" });
@@ -985,22 +998,166 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       a.stop();
     });
 
-    test("each open chat keeps its own draft: switching tabs saves the one and restores the other, a new tab starts empty", async () => {
+    test("each orc keeps its own draft: switching with Ctrl+K saves the one and restores the other, a new one starts empty", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-drafts-"));
-      await createConversation(dir, null);
-      await createConversation(dir, null);
+      const one = await createConversation(dir, null);
+      const two = await createConversation(dir, null);
       const t = await app(dir);
+      const first = t.app.conversationId(), second = first === one.id ? two.id : one.id;
       const composer = (): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.join("\n")) : ""; };
       await t.type("first draft");
-      await t.press({ name: "left" }, { name: "l", ctrl: true });
+      await t.press({ name: "left" });
+      await openOrc(t, t.app, second);
+      expect(t.app.conversationId()).toBe(second);
       expect(composer()).not.toContain("first draft");
       await t.type("second");
-      await t.press({ name: "h", ctrl: true });
+      await openOrc(t, t.app, first);
       expect(composer()).toContain("› first draft");
       await t.type("!");
       expect(composer()).toContain("› first draf!t");
-      await t.press({ name: "l", ctrl: true });
+      await openOrc(t, t.app, second);
       expect(composer()).toContain("› second");
+      t.app.stop();
+    });
+
+    test("Ctrl+K lists this folder's orcs recent first, typing searches every folder, Enter opens the selected one here and Esc closes the list", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-palette-"));
+      const elsewhere = mkdtempSync(join(tmpdir(), "orca-tui-palette-other-"));
+      const older = await createConversation(dir, "older");
+      await Bun.sleep(5);
+      const newer = await createConversation(dir, "newer");
+      const other = await createConversation(elsewhere, "faraway");
+      writeHistory(older.id, [said("about the migration")]);
+      writeHistory(other.id, [said("the migration is done")]);
+      utimesSync(paths.transcript(older.id, "orchestrator"), new Date(Date.now() + 60_000), new Date(Date.now() + 60_000));
+      const t = await app(dir);
+      expect(t.app.conversationId()).toBe(newer.id);
+      const overlay = (): string[] => { const screen = t.screen(); return screen?.kind === "chat" ? (screen.overlay?.rows ?? []).map(row => Bun.stripANSI(row)) : []; };
+      const listed = (): string[] => overlay().flatMap(row => /^│[▌ ] [○●◆] (\S+)/.exec(row)?.slice(1) ?? []);
+      expect(overlay()).toEqual([]);
+
+      await t.press({ name: "k", ctrl: true });
+      expect(await until(() => listed().length === 2)).toBe(true);
+      expect(overlay()[0]).toContain("orcs · ");
+      expect(listed()).toEqual(["older", "newer"]);
+      expect(overlay().find(row => row.includes(" newer "))).toContain("this tab");
+      expect(t.text()).not.toContain("faraway");
+
+      await t.type("migration");
+      expect(await until(() => listed().length === 2 && listed()[1] === "faraway")).toBe(true);
+      expect(overlay().some(row => row.includes("── other folders"))).toBe(true);
+      await t.press({ name: "down" }, { name: "enter" });
+      expect(await until(() => t.app.conversationId() === other.id)).toBe(true);
+      expect(overlay()).toEqual([]);
+
+      await t.press({ name: "k", ctrl: true }, { name: "escape" });
+      expect(overlay()).toEqual([]);
+      expect(t.app.conversationId()).toBe(other.id);
+      t.app.stop();
+    });
+
+    test("in the palette Ctrl+R renames the selected orc, Ctrl+D deletes it after a y, and Ctrl+N starts a new one in the folder", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-palette-keys-"));
+      const kept = await createConversation(dir, "kept");
+      await Bun.sleep(5);
+      const open = await createConversation(dir, "open");
+      const t = await app(dir);
+      expect(t.app.conversationId()).toBe(open.id);
+      await openOrc(t, t.app, kept.id);
+      expect(t.app.conversationId()).toBe(kept.id);
+
+      await t.press({ name: "k", ctrl: true });
+      await t.type(open.id);
+      const selected = (): string | null => { const palette = t.app["palette"]; return palette === null ? null : paletteSelected(palette)?.id ?? null; };
+      expect(await until(() => selected() === open.id)).toBe(true);
+      await t.press({ name: "r", ctrl: true });
+      expect(await t.shows("rename the orc: open")).toContain("rename the orc: open");
+      await t.press({ name: "paste", text: "-renamed" }, { name: "enter" });
+      expect(await until(async () => (await readConversation(open.id))?.name === "open-renamed")).toBe(true);
+
+      await t.press({ name: "d", ctrl: true });
+      expect(await t.shows("delete chat open-renamed?")).toContain("delete chat open-renamed?");
+      await t.press({ name: "char", text: "y" });
+      expect(await t.shows("deleted open-renamed", 5000)).toContain("deleted open-renamed");
+      expect(existsSync(paths.conversation(open.id))).toBe(false);
+      expect(t.app.conversationId()).toBe(kept.id);
+
+      await t.press({ name: "escape" }, { name: "k", ctrl: true }, { name: "n", ctrl: true });
+      expect(await t.shows("bubble for the new chat")).toContain("bubble for the new chat");
+      await t.press({ name: "escape" });
+      t.app.stop();
+    });
+
+    test("Ctrl+O in the palette opens the selected orc in a new terminal tab; where none can be opened it copies the orca open command; outside the palette Ctrl+O still copies code", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-palette-tab-"));
+      const target = await createConversation(dir, "target");
+      await Bun.sleep(5);
+      await createConversation(dir, "here");
+      const tabs: { argv: string[]; directory: string }[] = [];
+      let opens = true;
+      const t = await app(dir, 0, async (argv, directory) => { tabs.push({ argv, directory }); return opens ? { ok: true, data: "opened in a new tmux window" } : { ok: false, error: "no tabs here" }; });
+      const here = t.app.conversationId();
+      await t.press({ name: "o", ctrl: true });
+      expect(await t.shows("no code block")).toContain("no code block in this chat to copy");
+      expect(tabs).toEqual([]);
+
+      await t.press({ name: "k", ctrl: true });
+      await t.type(target.id);
+      await Bun.sleep(100);
+      await t.press({ name: "o", ctrl: true });
+      expect(await t.shows("target: opened in a new tmux window")).toContain("target: opened in a new tmux window");
+      expect(tabs.map(tab => [tab.argv.slice(-2), tab.directory])).toEqual([[["open", target.id], dir]]);
+      expect(t.app.conversationId()).toBe(here);
+
+      opens = false;
+      await t.press({ name: "k", ctrl: true });
+      await t.type(target.id);
+      await Bun.sleep(100);
+      await t.press({ name: "o", ctrl: true });
+      expect(await t.shows("copied")).toContain(`no tabs here; copied \`orca open ${target.id}\``);
+      expect(t.copied).toContain(`orca open ${target.id}`);
+      t.app.stop();
+    });
+
+    test("the line above the composer names the other orcs waiting on you, and the footer counts the folder's orcs", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-waiting-"));
+      const waiting = await createConversation(dir, "asks-a-question");
+      const quiet = await createConversation(dir, "quiet");
+      await Bun.sleep(5);
+      const open = await createConversation(dir, "open");
+      writeHistory(waiting.id, [said("which database?")]);
+      writeHistory(quiet.id, [said("done")]);
+      await markSeen(waiting.id, 0);
+      await markSeen(quiet.id, Date.now() + 60_000);
+      const t = await app(dir);
+      expect(t.app.conversationId()).toBe(open.id);
+      await t.app.refresh();
+      const footer = (): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.join("\n")) : ""; };
+      expect(footer()).toContain("◆ asks-a-question is waiting on you · Ctrl+K");
+      expect(footer()).not.toContain("quiet");
+      expect(footer()).toContain("3 orcs · Ctrl+K");
+
+      await openOrc(t, t.app, waiting.id);
+      await t.app.refresh();
+      expect(footer()).not.toContain("waiting on you");
+      expect((await readSeen(waiting.id) ?? 0) > 0).toBe(true);
+      t.app.stop();
+    });
+
+    test("Ctrl+H and Ctrl+L no longer switch chats: there is no tab bar, only the open orc's name in the header", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-no-tabs-"));
+      await createConversation(dir, "older");
+      await Bun.sleep(5);
+      await createConversation(dir, "newer");
+      const t = await app(dir);
+      const opened = t.app.conversationId();
+      await t.press({ name: "l", ctrl: true }, { name: "h", ctrl: true }, { name: "l", ctrl: true });
+      await t.app.refresh();
+      expect(t.app.conversationId()).toBe(opened);
+      const screen = t.screen();
+      expect(screen?.kind === "chat" ? screen.header : null).toMatchObject({ name: "newer", directory: dir });
+      await t.command("/close-tab");
+      expect(await t.shows("unknown command /close-tab")).toContain("unknown command /close-tab");
       t.app.stop();
     });
 
@@ -1056,7 +1213,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.press({ name: "char", text: "y" });
     }
 
-    test("d on the open chat closes its tab and row at once and says deleting; keys keep working during a slow cleanup, the chat is never restarted, and deleted is shown with the plugins' notes when it ends", async () => {
+    test("d on the open chat drops its row at once, opens the folder's next orc and says deleting; keys keep working during a slow cleanup, the chat is never restarted, and deleted is shown with the plugins' notes when it ends", async () => {
       const cleanup = Promise.withResolvers<null>();
       const builtins = builtinPlugins();
       registerBuiltins([removalPlugin("closer", async () => { await cleanup.promise; throw new Error("its window stayed open"); })]);
@@ -1082,7 +1239,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
         expect(t.text()).toContain("deleting doomed…");
         await t.press({ name: "escape" });
         const screen = t.screen();
-        expect(screen?.kind === "chat" ? screen.header?.tabs.map(tab => tab.label) : []).toEqual(["kept"]);
+        expect(screen?.kind === "chat" ? screen.header?.name : null).toBe("kept");
         await t.type("still here");
         await t.press({ name: "enter" });
         expect(await until(async () => (await pending(kept.id, "orchestrator")).some(i => i.message.text === "still here"))).toBe(true);
@@ -1094,7 +1251,6 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
         expect(await t.shows("deleted doomed", 5000)).toContain("deleted doomed (closer remove: its window stayed open)");
         expect(existsSync(paths.conversation(doomed.id))).toBe(false);
         t.app["switchTo"](doomed, "close");
-        await t.press({ name: "l", ctrl: true }, { name: "h", ctrl: true });
         await t.app.refresh();
         expect(t.app.conversationId()).toBe(kept.id);
         expect(existsSync(paths.conversation(doomed.id))).toBe(false);
@@ -1119,14 +1275,16 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
 
       await t.press({ name: "enter" });
       expect(await t.shows("leaving is being deleted", 5000)).toContain("leaving is being deleted");
-      await t.press({ name: "escape" }, { name: "l", ctrl: true });
+      await t.press({ name: "escape" }, { name: "k", ctrl: true });
+      await t.app.refresh();
+      expect(t.text()).not.toMatch(/[○●◆] leaving/);
+      await t.press({ name: "enter" });
       await t.app.refresh();
       expect(t.app.conversationId()).toBe(kept.id);
       expect(t.started).not.toContain(leaving.id);
 
       expect(await removeConversation(leaving.id, () => {})).toEqual({ ok: true, data: null });
       t.app["switchTo"](leaving, "close");
-      await t.press({ name: "l", ctrl: true });
       await t.app.refresh();
       expect(t.app.conversationId()).toBe(kept.id);
       expect(t.started).not.toContain(leaving.id);
@@ -1196,7 +1354,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       writeHistory(one.id, [reported("worker-a", "a report"), ...Array.from({ length: 20 }, (_, i) => said(`one ${i}`))]);
       writeHistory(two.id, [said("two 0")]);
       const t = await app(dir);
-      if (t.app.conversationId() !== one.id) await t.press({ name: "l", ctrl: true });
+      if (t.app.conversationId() !== one.id) await openOrc(t, t.app, one.id);
       await t.app.refresh();
       const items = (): screens.ScreenItem[] => shownItems(t.screen());
       const same = (now: screens.ScreenItem[], before: screens.ScreenItem[]): boolean[] => before.map((item, i) => now[i] === item);
@@ -1216,10 +1374,10 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(opened[0]?.kind === "fold" ? opened[0].open : null).toBe(true);
       expect(same(opened, grown)).toEqual(grown.map((_, i) => i > 0));
 
-      await t.press({ name: "l", ctrl: true });
+      await openOrc(t, t.app, two.id);
       expect(t.app.conversationId()).toBe(two.id);
       expect(itemLines(items())).toEqual(["two 0"]);
-      await t.press({ name: "h", ctrl: true });
+      await openOrc(t, t.app, one.id);
       await t.app.refresh();
       expect(t.app.conversationId()).toBe(one.id);
       expect(t.app["transcript"]).toBe(transcript);
@@ -1240,7 +1398,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const starts = new Map<string, PromiseWithResolvers<Result<number>>[]>();
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }),
-        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {},
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB,
         ensureDaemon: conversation => {
           const start = Promise.withResolvers<Result<number>>();
           starts.set(conversation, [...(starts.get(conversation) ?? []), start]);
@@ -1252,19 +1410,19 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       };
       await a.start();
       const first = a.conversationId(), second = first === one.id ? two.id : one.id;
-      const tabs = (): string[] => { const screen = t.screen(); return screen?.kind === "chat" && screen.header !== null ? screen.header.tabs.filter(tab => tab.active).map(tab => tab.label) : []; };
+      const shown = (): string | null => { const screen = t.screen(); return screen?.kind === "chat" && screen.header !== null ? screen.header.name : null; };
       expect(await asked(first, 1)).toBe(1);
       expect(itemLines(shownItems(t.screen()))).toEqual([`${first} says hi`]);
-      expect(tabs()).toEqual([first]);
+      expect(shown()).toBe(first);
 
-      await t.press({ name: "l", ctrl: true });
+      await openOrc(t, a, second);
       expect(itemLines(shownItems(t.screen()))).toEqual([`${second} says hi`]);
-      expect(tabs()).toEqual([second]);
+      expect(shown()).toBe(second);
       expect(await asked(second, 1)).toBe(1);
       await t.type("draft");
       expect(t.text()).toContain("› draft");
 
-      await t.press({ name: "h", ctrl: true });
+      await openOrc(t, a, first);
       expect(await asked(first, 2)).toBe(2);
       for (const start of starts.get(second) ?? []) start.resolve({ ok: false, error: "the second is broken" });
       await Bun.sleep(40);
@@ -1283,7 +1441,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const asked = { next: Promise.withResolvers<null>() };
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: dir, now: () => clock.now, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }),
-        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {},
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB,
         ensureDaemon: () => {
           const start = Promise.withResolvers<Result<number>>();
           starts.push(start);
@@ -1335,7 +1493,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-overlap-")), now: () => clock.now, ensureDaemon: async () => ({ ok: true, data: 0 }),
         clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }),
-        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       const counted = async (calls: number, ms: number): Promise<number> => {
         for (let waited = 0; waited < ms && gates.length < calls; waited += 10) await Bun.sleep(10);
         return gates.length;
@@ -1371,7 +1529,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-silent-")), now: () => clock.now, ensureDaemon: async () => ({ ok: true, data: 0 }),
         clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }),
-        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       const within = (work: Promise<void>, ms: number): Promise<string> => Promise.race([work.then(() => "done"), Bun.sleep(ms).then(() => "held")]);
       try {
         expect(await within(a.start(), 8000)).toBe("done");
@@ -1413,7 +1571,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const started: string[] = [];
       const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async conversation => { started.push(conversation); return { ok: true, data: 0 }; },
         clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }),
-        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {} });
+        openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       const loading = async (count: number): Promise<number> => {
         for (let waited = 0; waited < 2000 && gates.length < count; waited += 10) await Bun.sleep(10);
         return gates.length;
@@ -1433,7 +1591,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
         expect(bound()).toEqual([first]);
         expect(started).toEqual([first]);
 
-        await t.press({ name: "l", ctrl: true });
+        await openOrc(t, a, second);
         expect(await loading(2)).toBe(2);
         expect(itemLines(shownItems(t.screen()))).toEqual([`${second} says hi`]);
         expect(bound()).toEqual([]);
@@ -1441,7 +1599,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
         await Bun.sleep(40);
         expect(t.text()).not.toContain("unknown command");
         expect(t.text()).not.toContain("pinned");
-        await t.press({ name: "h", ctrl: true });
+        await openOrc(t, a, first);
         await a.refresh();
         expect(gates.length).toBe(2);
         expect(bound()).toEqual([first]);
@@ -1452,7 +1610,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
         expect(bound()).toEqual([first]);
         expect(started.toSorted()).toEqual([first, first, second].toSorted());
 
-        await t.press({ name: "l", ctrl: true });
+        await openOrc(t, a, second);
         await a.refresh();
         expect(gates.length).toBe(2);
         await t.command("/pin buy milk");

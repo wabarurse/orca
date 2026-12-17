@@ -1,7 +1,6 @@
 import { BoxRenderable, RGBA, ScrollBoxRenderable, StyledText, TextAttributes, TextRenderable, type MouseEvent, type RenderContext, type TextChunk } from "@opentui/core";
 import { CollapsiblePanelRenderable, CollapsibleRootRenderable, CollapsibleTriggerRenderable } from "@tuiparts/core/collapsible";
-import { linkAt, linkSpanAt, screens, underlineSpan, type LinkSpan } from "../components";
-import { tabWindow } from "../components";
+import { linkAt, linkSpanAt, type screens, underlineSpan, type LinkSpan } from "../components";
 import { applySgr, styledRows } from "./ansi";
 
 export const COLOURS = {
@@ -14,10 +13,7 @@ export const COLOURS = {
   surface: "#303030",
   red: "#ffafaf",
   ink: "#1c1c1c",
-  fin: "#eeeeee",
 };
-
-const { FIN_COLS, FIN_MIN_COLS } = screens;
 
 const chunk = (text: string, fg: string, attributes = TextAttributes.NONE, bg: string | null = null): TextChunk => ({
   __isChunk: true,
@@ -37,34 +33,6 @@ export function fillColour(fill: string | null): RGBA | null {
   const params = match === null ? undefined : match[1];
   if (params === undefined) return null;
   return applySgr({ fg: null, bg: null, attributes: TextAttributes.NONE, link: null }, params).bg;
-}
-
-export function finRows(cols: number, time: number, active: boolean): string[] {
-  const tick = active ? Math.floor(time / 180) : 0;
-  const grid = Array.from({ length: 5 }, () => Array.from({ length: cols }, () => " "));
-  const travel = cols - 10;
-  const phase = (tick * 0.55) % (travel * 2);
-  const x = 2 + Math.floor(phase < travel ? phase : travel * 2 - phase);
-  const set = (row: number, col: number, ch: string): void => {
-    const line = grid[row];
-    if (line !== undefined && col >= 0 && col < cols) line[col] = ch;
-  };
-  for (let col = 0; col < cols; col++) set(3, col, "~__~~_".charAt((col + Math.floor(tick / 2)) % 6));
-  ["   #,", "   ###", "  #####"].forEach((shape, row) => {
-    for (let col = 0; col < shape.length; col++) if (shape.charAt(col) !== " ") set(row, x + col, shape.charAt(col));
-  });
-  for (let col = x + 1; col < x + 7; col++) set(3, col, "#");
-  for (let distance = 2; distance < 9; distance += 3) if (x >= distance) set(4, x - distance, ".");
-  return grid.map(row => row.join(""));
-}
-
-export function finText(cols: number, time: number, active: boolean): StyledText {
-  const chunks: TextChunk[] = [];
-  finRows(cols, time, active).forEach((row, i) => {
-    if (i > 0) chunks.push(chunk("\n", COLOURS.mid));
-    for (const run of row.match(/#+,?|[^#]+/g) ?? []) chunks.push(chunk(run, run.startsWith("#") ? COLOURS.fin : COLOURS.mid));
-  });
-  return styled(chunks);
 }
 
 export function sourceAt(text: TextRenderable, at: { x: number; y: number }): { row: number; col: number } {
@@ -96,8 +64,9 @@ export const SCROLL_HOLD_MS = 5000;
 export class ChatView {
   readonly root: BoxRenderable;
   private readonly header: BoxRenderable;
-  private readonly info: BoxRenderable;
-  private readonly fin: TextRenderable;
+  private readonly info: TextRenderable;
+  private readonly side: TextRenderable;
+  private readonly overlay: TextRenderable;
   private readonly body: ScrollBoxRenderable;
   private readonly tail: TextRenderable;
   private readonly welcome: BoxRenderable;
@@ -115,10 +84,11 @@ export class ChatView {
   constructor(private readonly ctx: RenderContext, private readonly events: ChatEvents) {
     this.root = new BoxRenderable(ctx, { flexDirection: "column", width: "100%", height: "100%" });
     this.header = new BoxRenderable(ctx, { border: ["left", "right", "bottom"], borderStyle: "single", borderColor: COLOURS.light, paddingX: 1, flexDirection: "row", flexShrink: 0 });
-    this.info = new BoxRenderable(ctx, { flexDirection: "column", flexGrow: 1, flexShrink: 1 });
-    this.fin = new TextRenderable(ctx, { content: "", width: FIN_COLS, flexShrink: 0, wrapMode: "none" });
+    this.info = new TextRenderable(ctx, { content: "", flexGrow: 1, flexShrink: 1, wrapMode: "none" });
+    this.side = new TextRenderable(ctx, { content: "", flexShrink: 0, wrapMode: "none" });
     this.header.add(this.info);
-    this.header.add(this.fin);
+    this.header.add(this.side);
+    this.overlay = new TextRenderable(ctx, { content: "", position: "absolute", left: 0, top: 0, zIndex: 10, wrapMode: "none", selectable: false, visible: false, bg: RGBA.defaultBackground() });
     this.body = new ScrollBoxRenderable(ctx, {
       flexGrow: 1,
       stickyScroll: true,
@@ -150,10 +120,12 @@ export class ChatView {
     this.root.add(this.body);
     this.root.add(this.welcome);
     this.root.add(this.footer);
+    this.root.add(this.overlay);
   }
 
   show(screen: screens.ChatScreen, cols: number): void {
     this.showHeader(screen.header, cols);
+    this.showOverlay(screen.overlay);
     this.showItems(screen.items, screen.tail);
     const empty = screen.items.length === 0 && screen.tail.length === 0 && screen.welcome.length > 0;
     this.welcome.visible = empty;
@@ -200,31 +172,22 @@ export class ChatView {
   private showHeader(header: screens.ScreenHeader | null, cols: number): void {
     this.header.visible = header !== null;
     if (header === null) return;
-    const wide = cols >= FIN_MIN_COLS && header.fin !== null;
-    this.fin.visible = wide;
-    if (wide && header.fin !== null) this.fin.content = finText(FIN_COLS, header.fin.time, header.fin.active);
-    const sig = JSON.stringify([header.tabs, header.bubble, header.account, header.details, wide, cols]);
+    const sig = JSON.stringify([header, cols]);
     if (sig === this.headerSig) return;
     this.headerSig = sig;
-    for (const child of this.info.getChildren()) child.destroyRecursively();
-    const labels = header.tabs.map(tab => tab.active ? ` ${tab.label} ` : tab.busy ? `${tab.label} •` : tab.label);
-    const active = Math.max(0, header.tabs.findIndex(tab => tab.active));
-    const [start, end] = tabWindow(labels, active, Math.max(1, cols - 4 - (wide ? FIN_COLS : 0)));
-    const tabs: TextChunk[] = start > 0 ? [chunk("…   ", COLOURS.faint)] : [];
-    for (let i = start; i <= end; i++) {
-      if (i > start) tabs.push(chunk("   ", COLOURS.faint));
-      tabs.push(i === active ? chunk(labels[i] ?? "", COLOURS.ink, TextAttributes.BOLD, COLOURS.light) : chunk(labels[i] ?? "", COLOURS.faint));
-    }
-    if (end < labels.length - 1) tabs.push(chunk("   …", COLOURS.faint));
-    this.info.add(new TextRenderable(this.ctx, { content: styled(tabs), wrapMode: "none" }));
-    if (header.bubble !== null) this.info.add(new TextRenderable(this.ctx, { content: styled([chunk(header.bubble, COLOURS.mid)]), wrapMode: "none" }));
-    if (header.account !== null) this.info.add(new TextRenderable(this.ctx, { content: styled([chunk(header.account, COLOURS.mid)]), wrapMode: "none" }));
-    for (const row of header.details) {
-      const at = row.indexOf(" · ");
-      const head = at === -1 ? row : row.slice(0, at);
-      const rest = at === -1 ? "" : row.slice(at);
-      this.info.add(new TextRenderable(this.ctx, { content: styled([chunk(head, COLOURS.light), chunk(rest, COLOURS.faint)]), wrapMode: "none" }));
-    }
+    const where = [header.directory, ...(header.bubble === null ? [] : [header.bubble])].join(" · ");
+    this.info.content = styled([chunk(header.name, COLOURS.light, TextAttributes.BOLD), chunk(`  ${where}`, COLOURS.faint)]);
+    this.side.content = styled([chunk(header.account === null ? "" : `  ${header.account}`, COLOURS.mid)]);
+  }
+
+  private showOverlay(overlay: screens.ScreenOverlay | null): void {
+    this.overlay.visible = overlay !== null;
+    if (overlay === null) return;
+    this.overlay.content = styledRows(overlay.rows);
+    this.overlay.left = overlay.left;
+    this.overlay.top = overlay.top;
+    this.overlay.width = overlay.width;
+    this.overlay.height = overlay.rows.length;
   }
 
   private showItems(items: screens.ScreenItem[], tail: string[]): void {
