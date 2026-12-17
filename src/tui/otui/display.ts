@@ -33,7 +33,9 @@ export class Display {
       this.chat.show(screen, this.renderer.width);
       const cursor = screen.cursor;
       const top = this.renderer.height - this.chat.footerRows();
-      if (cursor === null) this.renderer.setCursorPosition(1, 1, false);
+      const overlay = screen.overlay;
+      if (overlay !== null && overlay.cursor !== null) this.renderer.setCursorPosition(overlay.left + overlay.cursor.col + 1, overlay.top + overlay.cursor.row + 1, true);
+      else if (cursor === null) this.renderer.setCursorPosition(1, 1, false);
       else this.renderer.setCursorPosition(cursor.col + 1, top + cursor.row + 1, true);
     }
     this.renderer.requestRender();

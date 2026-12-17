@@ -6,17 +6,14 @@ export type ScreenItem =
   | { kind: "fold"; key: string; gap: boolean; title: string; failed: string; open: boolean; rows: string[]; opens: OpenTab | null }
   | { kind: "block"; key: string; gap: boolean; title: string; rows: string[] };
 
-export type ScreenTab = { label: string; active: boolean; busy: boolean };
-
-export const FIN_COLS = 32, FIN_MIN_COLS = 72, FIN_ROWS = 5;
-
 export type ScreenHeader = {
-  tabs: ScreenTab[];
+  name: string;
+  directory: string;
   bubble: string | null;
   account: string | null;
-  details: string[];
-  fin: { time: number; active: boolean } | null;
 };
+
+export type ScreenOverlay = { rows: string[]; top: number; left: number; width: number; cursor: { row: number; col: number } | null };
 
 export type ChatScreen = {
   kind: "chat";
@@ -26,6 +23,7 @@ export type ChatScreen = {
   welcome: string[];
   footer: string[];
   cursor: { row: number; col: number } | null;
+  overlay: ScreenOverlay | null;
 };
 
 export type PageScreen = { kind: "page"; rows: string[]; cursor: number; col: number };

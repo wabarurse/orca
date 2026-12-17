@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { existsSync, realpathSync } from "node:fs";
 import { BUILD_ID, errorMessage, fail, ok, paths, type Result } from "../config";
-import { conversationFor, listConversations, readConversation } from "../core/conversations";
+import { conversationFor, deleting, listConversations, readConversation } from "../core/conversations";
 import { removeConversation, renameNamedBubble } from "../core/lifecycle";
 import { runDaemon } from "../core/daemon/daemon";
 import { runHost } from "../core/host/server";
@@ -12,7 +12,7 @@ import { agentProcess } from "../core/process/agent";
 import { command as coreCommand } from "../core/commands";
 import { runCommand } from "./commands";
 import { runMcp } from "./mcp";
-import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, HEADLESS_USAGE, USAGE } from "./guide";
+import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, HEADLESS_USAGE, OPEN_USAGE, USAGE } from "./guide";
 import { runPlugin } from "./plugin";
 import { runSpans } from "./spans";
 import { HEADLESS_FLAGS, MSG_FLAGS, textArgument } from "./text-argument";
@@ -170,19 +170,31 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "help" || command === "--help" || command === "-h") { out(`usage:\n  ${USAGE}\n`); return 0; }
   const core = command === undefined ? null : coreCommand(command);
   if (core !== null) return runCommand(core, args, out, err);
-  if (command !== undefined && args.length > 0 && /^[a-z][a-z0-9-]{0,39}$/.test(command) && !existsSync(command)) {
+  if (command !== undefined && command !== "open" && args.length > 0 && /^[a-z][a-z0-9-]{0,39}$/.test(command) && !existsSync(command)) {
     const picked = await conversationArg(args);
     if (picked.ok) {
       const ran = await runCliPluginCommand(picked.data, command, args.filter((arg, i) => arg !== "--conversation" && args[i - 1] !== "--conversation" && arg !== "--yes"), args.includes("--yes"), out, ask);
       if (ran !== null) return ran;
     }
   }
-  if (command === undefined || command === "start" || !command.startsWith("-")) {
-    const { startTui } = await import("../tui/app");
-    return startTui(command === "start" ? args[0] ?? process.cwd() : command ?? process.cwd());
-  }
+  if (command === undefined || command === "start" || !command.startsWith("-")) return startTerminal(command, args);
   out(`unknown command ${command}\nusage:\n  ${USAGE}\n`);
   return 2;
+}
+
+async function startTerminal(command: string | undefined, args: string[]): Promise<number> {
+  if (command === "open") return openConversation(args);
+  const { startTui } = await import("../tui/app");
+  return startTui(command === "start" ? args[0] ?? process.cwd() : command ?? process.cwd(), null);
+}
+
+async function openConversation(args: string[]): Promise<number> {
+  const [id, ...rest] = args;
+  if (id === undefined || rest.length > 0) return misuse("open takes one conversation id", OPEN_USAGE);
+  const conversation = await readConversation(id);
+  if (conversation === null || await deleting(id)) return refuse(`no conversation ${id}`);
+  const { startTui } = await import("../tui/app");
+  return startTui(conversation.directory, conversation.id);
 }
 
 function legacyHandoff(): boolean {

@@ -70,3 +70,5 @@ For Google subscriptions, install [Google’s Antigravity CLI](https://antigravi
 ### Run
 
 Run `orca` in a project folder and ask it anything, including how to use orca itself. It has a skill with every orca command, so it can help you from there.
+
+Each terminal tab shows one chat (an orc); a folder can have several. Ctrl+K lists this folder's orcs, most recent first, and typing searches every folder's names, folders and last messages. Enter opens the selected orc in this tab, Ctrl+O in a new terminal tab (tmux or Rex; elsewhere it copies `orca open <id>` for you to paste), Ctrl+N starts a new one, Ctrl+R renames and Ctrl+D deletes. A line above the input names the other orcs waiting on you.
