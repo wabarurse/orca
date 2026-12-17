@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { TextInput } from "./components";
+import { selectionMarks, TextInput } from "./components";
 import { newTabCommand, openInNewTab } from "./new-tab";
-import { ago, OTHER_FOLDERS, orcState, paletteAction, paletteEntries, paletteFilter, paletteMove, paletteRefresh, paletteSelected, paletteView, shortFolder, stateText, waitingLine, type Orc, type Palette } from "./orcs";
+import { ago, OTHER_FOLDERS, orcState, paletteAction, paletteEntries, paletteFilter, paletteMove, paletteOverlay, paletteRefresh, paletteSelected, paletteView, shortFolder, stateText, waitingLine, type Orc, type Palette } from "./orcs";
 
 const NOW = Date.UTC(2026, 11, 17, 12);
 const MINUTE = 60_000, DAY = 24 * 60 * MINUTE;
@@ -81,9 +81,46 @@ describe("the orcs palette", () => {
     expect(rows[3]).toMatch(/▌ ● orca\s+2 agents running\s+this tab\s+now│$/);
     expect(rows[4]).toMatch(/◆ orca-plugins\s+waiting on you\s+4m│$/);
     expect(rows[5]).toMatch(/◆ delete-chat-feedback\s+2 questions for you\s+22m│$/);
-    expect(rows[6]).toMatch(/○ rex-runner\s+idle 5h\s+5h│$/);
+    expect(rows[6]).toMatch(/○ rex-runner\s+idle\s+5h│$/);
     expect(rows.at(-2)).toContain("enter open here  ^O new tab  ^N new  ^R rename  ^D delete  esc");
     expect(view.cursor).toEqual({ row: 1, col: 4 });
+  });
+
+  test("an idle orc's age shows once, in the age column, not again in its state", () => {
+    const row = Bun.stripANSI(paletteView(palette(""), 100, 30, NOW, null).rows[6] ?? "");
+    expect(row.match(/5h/g)?.length).toBe(1);
+  });
+
+  test("the selected row is highlighted to its last cell, the age included, with nothing dimmed inside it", () => {
+    const row = paletteView(palette(""), 100, 30, NOW, null).rows[3] ?? "";
+    const marks = selectionMarks();
+    const inside = row.slice(row.indexOf(marks.on), row.lastIndexOf(marks.off));
+    expect(Bun.stripANSI(inside)).toMatch(/▌ ● orca .* now$/);
+    expect(inside).not.toContain("\x1b[2m");
+    expect(inside.split("\x1b[0m").slice(1).every(part => part.startsWith(marks.on))).toBe(true);
+  });
+
+  test("the name column takes the room the other columns leave; only what does not fit is cut", () => {
+    const long = "migrate the settings page from legacy forms";
+    const orcs = [orc("c-00000009", long, HERE, 90), orc("c-00000008", "short", HERE, 5, { current: true })];
+    const rows = paletteView({ ...palette(""), orcs }, 100, 30, NOW, null).rows.map(row => Bun.stripANSI(row));
+    expect(rows.find(row => row.includes("migrate"))).toMatch(new RegExp(`○ ${long}\\s+idle\\s+1h│$`));
+    const longer = `${long} and every other page we still have in the old admin`;
+    const cut = paletteView({ ...palette(""), orcs: [orc("c-00000009", longer, HERE, 90)] }, 100, 30, NOW, null).rows.map(row => Bun.stripANSI(row));
+    const shown = cut.find(row => row.includes("migrate")) ?? "";
+    expect(shown).toContain("…  idle");
+    expect(Bun.stringWidth(shown)).toBe(80);
+    expect(shown.indexOf("…")).toBeGreaterThan(60);
+  });
+
+  test("the overlay covers every cell of its rows, across the whole width, with the box centered", () => {
+    const overlay = paletteOverlay(palette(""), 100, 30, NOW, null, true);
+    expect(overlay.left).toBe(0);
+    expect(overlay.width).toBe(100);
+    expect(overlay.rows.every(row => Bun.stringWidth(row) === 100)).toBe(true);
+    expect(Bun.stripANSI(overlay.rows[1] ?? "").indexOf("┌")).toBe(10);
+    expect(overlay.cursor).toEqual({ row: 2, col: 14 });
+    expect(paletteOverlay(palette(""), 100, 30, NOW, null, false).cursor).toBeNull();
   });
 
   test("a search shows other folders' orcs under a divider with their folder instead of their state, and a note replaces the keys", () => {
@@ -106,11 +143,11 @@ describe("an orc's state", () => {
   });
 
   test("its text and age", () => {
-    expect(stateText(orc("c-1", "a", HERE, 0, { state: "running", agents: 1 }), NOW)).toBe("1 agent running");
-    expect(stateText(orc("c-1", "a", HERE, 0, { state: "running" }), NOW)).toBe("working");
-    expect(stateText(orc("c-1", "a", HERE, 0, { state: "waiting" }), NOW)).toBe("waiting on you");
-    expect(stateText(orc("c-1", "a", HERE, 0, { state: "waiting", questions: 3 }), NOW)).toBe("3 questions for you");
-    expect(stateText(orc("c-1", "a", HERE, 3 * 24 * 60 + 5), NOW)).toBe("idle 3d");
+    expect(stateText(orc("c-1", "a", HERE, 0, { state: "running", agents: 1 }))).toBe("1 agent running");
+    expect(stateText(orc("c-1", "a", HERE, 0, { state: "running" }))).toBe("working");
+    expect(stateText(orc("c-1", "a", HERE, 0, { state: "waiting" }))).toBe("waiting on you");
+    expect(stateText(orc("c-1", "a", HERE, 0, { state: "waiting", questions: 3 }))).toBe("3 questions for you");
+    expect(stateText(orc("c-1", "a", HERE, 3 * 24 * 60 + 5))).toBe("idle");
     expect([ago(10_000), ago(5 * MINUTE), ago(3 * 60 * MINUTE), ago(9 * DAY)]).toEqual(["now", "5m", "3h", "9d"]);
     expect(shortFolder("/Users/me/Documents/orca", "/Users/me")).toBe("~/Documents/orca");
     expect(shortFolder("/Users/meow/x", "/Users/me")).toBe("/Users/meow/x");

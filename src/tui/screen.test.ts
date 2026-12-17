@@ -14,6 +14,8 @@ import { renderMarkdown } from "./components/markdown";
 import { swimming, WAVE_MS } from "./components/shimmer";
 import { wordWrap } from "./components/text";
 import { Display } from "./otui/display";
+import { TextInput } from "./components";
+import { paletteOverlay, type Orc } from "./orcs";
 import { items, type Piece, pieces, tail, USER_ROWS, userItem } from "./view";
 
 describe("the conversation view", () => {
@@ -298,6 +300,29 @@ describe("drawing the chat", () => {
     expect(loading.frame().split("\n")[0]).toContain("line 0");
     await loading.setup.dispose();
     await fixed.setup.dispose();
+  });
+});
+
+describe("the orcs palette over the chat", () => {
+  test("no cell of the chat shows on the palette's rows, beside the box or under it, and the box keeps both borders", async () => {
+    const setup = await createTestRenderer({ width: 100, height: 30 });
+    const display = new Display(setup.renderer, () => {}, () => {}, () => 0);
+    const now = Date.parse("2026-12-17T12:00:00Z");
+    const orc = (id: string, name: string, minutes: number, state: Orc["state"], current: boolean): Orc => ({ id, name, directory: "/w", bubble: null, state, agents: 2, questions: 0, at: now - minutes * 60_000, last: "", current, open: false });
+    const orcs = [orc("c-1", "acme-web", 1, "idle", true), orc("c-2", "checkout redesign", 4, "waiting", false), orc("c-3", "migrate the settings page from legacy forms", 1500, "idle", false)];
+    const overlay = paletteOverlay({ input: new TextInput({ multiline: false }), orcs, directory: "/w", index: 0, query: "" }, 100, 30, now, null, true);
+    display.show({ kind: "chat", header: null, items: Array.from({ length: 30 }, (_, i): screens.ScreenItem => ({ kind: "rows", key: `r${i}`, gap: false, rows: ["x".repeat(98)] })),
+      tail: [], welcome: [], footer: ["› "], cursor: null, overlay });
+    await setup.renderOnce();
+    const frame = setup.captureCharFrame().split("\n");
+    const covered = frame.slice(overlay.top, overlay.top + overlay.rows.length);
+    expect(covered.length).toBe(overlay.rows.length);
+    expect(covered.filter(row => row.includes("x"))).toEqual([]);
+    const box = covered.filter(row => row.trim().length > 0);
+    expect(box.every(row => row.indexOf(row.trim().charAt(0)) === 10 && [...row].at(89) !== " ")).toBe(true);
+    expect(box.find(row => row.includes("migrate"))).toContain("migrate the settings page from legacy forms");
+    expect(frame[overlay.top + overlay.rows.length]).toContain("x");
+    await setup.dispose();
   });
 });
 

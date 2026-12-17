@@ -8,7 +8,7 @@ import type { Conversation } from "../core/conversations";
 import { daemonPid, readStatus } from "../core/daemon/channel";
 import { listRuns, live } from "../core/runner/runs";
 import { readSeen, readViewer } from "../core/viewer";
-import { dim, fit, noColour, pastel, sanitize, selectionMarks, visibleLength, type Key, type TextInput } from "./components";
+import { dim, fit, noColour, pastel, sanitize, selectionMarks, visibleLength, type Key, type screens, type TextInput } from "./components";
 
 export type OrcState = "running" | "waiting" | "idle";
 
@@ -45,11 +45,11 @@ export function ago(ms: number): string {
   return `${Math.floor(ms / DAY)}d`;
 }
 
-export function stateText(orc: Orc, now: number): string {
+export function stateText(orc: Orc): string {
   switch (orc.state) {
     case "waiting": return orc.questions > 1 ? `${orc.questions} questions for you` : "waiting on you";
     case "running": return orc.agents > 0 ? `${plural(orc.agents, "agent")} running` : "working";
-    case "idle": return `idle ${ago(Math.max(0, now - orc.at))}`;
+    case "idle": return "idle";
   }
 }
 
@@ -201,18 +201,34 @@ const pad = (text: string, width: number): string => {
   return shown + " ".repeat(Math.max(0, width - visibleLength(shown)));
 };
 
-const STATE_COLS = 22, MARK_COLS = 8, AGE_COLS = 4;
+const THIS_TAB = "this tab", OPEN_ELSEWHERE = "open";
+const MIN_NAME_COLS = 6;
 
-function orcRow(orc: Orc, selected: boolean, directory: string, inner: number, now: number): string {
+type Columns = { name: number; state: number; mark: number; age: number };
+
+const whereText = (orc: Orc, directory: string): string => orc.directory === directory ? stateText(orc) : shortFolder(orc.directory);
+const markText = (orc: Orc): string => orc.current ? THIS_TAB : orc.open ? OPEN_ELSEWHERE : "";
+const ageText = (orc: Orc, now: number): string => ago(Math.max(0, now - orc.at));
+const widest = (texts: string[]): number => texts.reduce((most, text) => Math.max(most, visibleLength(text)), 0);
+
+export function paletteColumns(orcs: Orc[], directory: string, inner: number, now: number): Columns {
+  const age = widest(orcs.map(orc => ageText(orc, now)));
+  const mark = widest(orcs.map(markText));
+  const fixed = 4 + 2 + (mark > 0 ? 2 + mark : 0) + 1 + age;
+  const state = Math.min(widest(orcs.map(orc => whereText(orc, directory))), Math.max(0, inner - fixed - MIN_NAME_COLS));
+  return { name: Math.max(1, inner - fixed - state), state, mark, age };
+}
+
+function orcRow(orc: Orc, selected: boolean, directory: string, columns: Columns, now: number): string {
   const glyph = GLYPHS[orc.state];
-  const nameCols = Math.max(6, inner - 2 - 2 - 2 - STATE_COLS - 2 - MARK_COLS - 1 - AGE_COLS);
-  const name = pad(sanitize(orc.name), nameCols);
-  const where = orc.directory === directory ? stateText(orc, now) : shortFolder(orc.directory);
-  const state = paint(orc.state === "idle" || orc.directory !== directory ? pastel.grey : glyph.colour, pad(where, STATE_COLS));
-  const mark = orc.current ? light(pad("this tab", MARK_COLS)) : orc.open ? dim(pad("open", MARK_COLS)) : " ".repeat(MARK_COLS);
-  const age = dim(ago(Math.max(0, now - orc.at)).padStart(AGE_COLS));
-  const body = `${selected ? light("▌") : " "} ${paint(glyph.colour, glyph.mark)} ${selected ? boldText(name) : name}  ${state}  ${mark} ${age}`;
-  const row = pad(body, inner);
+  const name = pad(sanitize(orc.name), columns.name);
+  const state = paint(orc.state === "idle" || orc.directory !== directory ? pastel.grey : glyph.colour, pad(whereText(orc, directory), columns.state));
+  const quiet = (text: string): string => selected ? paint(pastel.grey, text) : dim(text);
+  const markShown = pad(markText(orc), columns.mark);
+  const mark = columns.mark === 0 ? "" : `  ${orc.current ? light(markShown) : quiet(markShown)}`;
+  const age = quiet(ageText(orc, now).padStart(columns.age));
+  const body = `${selected ? light("▌") : " "} ${paint(glyph.colour, glyph.mark)} ${selected ? boldText(name) : name}  ${state}${mark} ${age}`;
+  const row = pad(body, columns.name + columns.state + (columns.mark > 0 ? columns.mark + 2 : 0) + columns.age + 7);
   if (!selected) return row;
   const marks = selectionMarks();
   return `${marks.on}${row.replaceAll("\x1b[0m", `\x1b[0m${marks.on}`)}${marks.off}`;
@@ -246,17 +262,34 @@ export function paletteView(palette: Palette, cols: number, rows: number, now: n
   const entries = paletteEntries(palette.orcs, palette.directory, palette.query);
   const selected = paletteSelected(palette);
   const room = Math.max(2, Math.min(15, rows - 10));
+  const columns = paletteColumns(paletteOrcs(entries), palette.directory, inner, now);
   const list = entries.length === 0
     ? [side(dim(palette.query.trim().length > 0 ? `   no orc matches "${palette.query.trim()}" · ^N starts a new one` : "   no orcs here yet · ^N starts one"))]
     : windowed(entries, selected?.id ?? null, room).map(entry => entry.kind === "divider"
       ? side(dim(` ── ${entry.text} ${"─".repeat(Math.max(0, inner - 6 - entry.text.length))}`))
-      : `${rail("│")}${orcRow(entry.orc, entry.orc.id === selected?.id, palette.directory, inner, now)}${rail("│")}`);
+      : `${rail("│")}${orcRow(entry.orc, entry.orc.id === selected?.id, palette.directory, columns, now)}${rail("│")}`);
   const keys = FOOTER_KEYS.map(([key, label]) => `${light(key)}${label.length > 0 ? ` ${dim(label)}` : ""}`).join("  ");
   const footer = side(` ${note !== null && note.length > 0 ? paint(pastel.yellow, sanitize(note)) : keys}`);
   return {
     rows: [top, search, rule("├", "┤"), ...list, rule("├", "┤"), footer, rule("└", "┘")],
     width,
     cursor: { row: 1, col: 1 + 3 + (palette.input.value.length === 0 ? 0 : typed.col) },
+  };
+}
+
+export function paletteOverlay(palette: Palette, cols: number, rows: number, now: number, note: string | null, typing: boolean): screens.ScreenOverlay {
+  const view = paletteView(palette, cols, rows, now, note);
+  const left = Math.max(0, Math.floor((cols - view.width) / 2));
+  const right = Math.max(0, cols - left - view.width);
+  const blank = " ".repeat(Math.max(0, cols));
+  const box = view.rows.map(row => `${" ".repeat(left)}${row}${" ".repeat(right)}`);
+  const top = Math.max(1, Math.min(2, rows - box.length - 2));
+  return {
+    rows: [blank, ...box, blank],
+    top,
+    left: 0,
+    width: Math.max(cols, view.width),
+    cursor: typing && view.cursor !== null ? { row: view.cursor.row + 1, col: view.cursor.col + left } : null,
   };
 }
 

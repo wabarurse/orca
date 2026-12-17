@@ -38,7 +38,7 @@ import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab } from
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { learnModel, type Choice } from "../core/settings";
 import { Alerts, gistOf, type Notice } from "./alerts";
-import { loadOrcs, paletteAction, paletteFilter, paletteMove, paletteRefresh, paletteSelected, paletteView, shortFolder, transcriptTime, waitingLine, type Orc, type Palette, type PaletteAction } from "./orcs";
+import { loadOrcs, paletteAction, paletteFilter, paletteMove, paletteRefresh, paletteOverlay, paletteSelected, shortFolder, transcriptTime, waitingLine, type Orc, type Palette, type PaletteAction } from "./orcs";
 import { openInNewTab } from "./new-tab";
 
 type Modal =
@@ -1374,9 +1374,7 @@ export class App {
     if (this.palette === null) return null;
     const t = this.deps.terminal;
     const note = this.modal !== null ? this.modalLine(this.modal) : this.note.length > 0 ? this.note : null;
-    const view = paletteView(this.palette, t.cols, t.rows, Date.now(), note);
-    const cursor = this.modal === null ? view.cursor : null;
-    return { rows: view.rows, width: view.width, left: Math.max(0, Math.floor((t.cols - view.width) / 2)), top: Math.max(1, Math.min(3, t.rows - view.rows.length)), cursor };
+    return paletteOverlay(this.palette, t.cols, t.rows, Date.now(), note, this.modal === null);
   }
 
   private modalLine(modal: Modal): string {

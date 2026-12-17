@@ -1033,12 +1033,12 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const t = await app(dir);
       expect(t.app.conversationId()).toBe(newer.id);
       const overlay = (): string[] => { const screen = t.screen(); return screen?.kind === "chat" ? (screen.overlay?.rows ?? []).map(row => Bun.stripANSI(row)) : []; };
-      const listed = (): string[] => overlay().flatMap(row => /^│[▌ ] [○●◆] (\S+)/.exec(row)?.slice(1) ?? []);
+      const listed = (): string[] => overlay().flatMap(row => /│[▌ ] [○●◆] (\S+)/.exec(row)?.slice(1) ?? []);
       expect(overlay()).toEqual([]);
 
       await t.press({ name: "k", ctrl: true });
       expect(await until(() => listed().length === 2)).toBe(true);
-      expect(overlay()[0]).toContain("orcs · ");
+      expect(overlay()[1]).toContain("orcs · ");
       expect(listed()).toEqual(["older", "newer"]);
       expect(overlay().find(row => row.includes(" newer "))).toContain("this tab");
       expect(t.text()).not.toContain("faraway");
