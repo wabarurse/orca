@@ -113,6 +113,15 @@ describe("the orcs palette", () => {
     expect(shown.indexOf("…")).toBeGreaterThan(60);
   });
 
+  test("a long folder of another folder's orc is cut from the left and never squeezes the names", () => {
+    const far = "/private/var/folders/x7/abcdefghijklmnopqrstuvwxyz/T/tmp.AbCdEfGh/orca-tui-palette-other-QwErTy";
+    const orcs = [orc("c-00000011", "older", HERE, 3, { last: "migration" }), orc("c-00000012", "faraway", far, 9, { last: "migration" })];
+    const rows = paletteView({ ...palette("migration"), orcs }, 100, 30, NOW, null).rows.map(row => Bun.stripANSI(row));
+    const row = rows.find(shown => shown.includes("faraway")) ?? "";
+    expect(row).toMatch(/○ faraway\s+…[^\s]*palette-other-QwErTy\s+9m│$/);
+    expect(Bun.stringWidth(row)).toBe(80);
+  });
+
   test("the overlay covers every cell of its rows, across the whole width, with the box centered", () => {
     const overlay = paletteOverlay(palette(""), 100, 30, NOW, null, true);
     expect(overlay.left).toBe(0);

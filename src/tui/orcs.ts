@@ -202,7 +202,16 @@ const pad = (text: string, width: number): string => {
 };
 
 const THIS_TAB = "this tab", OPEN_ELSEWHERE = "open";
-const MIN_NAME_COLS = 6;
+const MIN_NAME_COLS = 6, MAX_STATE_COLS = 24;
+
+export function fitTail(text: string, cols: number): string {
+  if (visibleLength(text) <= cols) return text;
+  if (cols <= 1) return "…".slice(0, Math.max(0, cols));
+  const chars = [...text];
+  let tail = "";
+  for (let i = chars.length - 1; i >= 0 && visibleLength(`…${chars[i] ?? ""}${tail}`) <= cols; i--) tail = `${chars[i] ?? ""}${tail}`;
+  return `…${tail}`;
+}
 
 type Columns = { name: number; state: number; mark: number; age: number };
 
@@ -215,14 +224,14 @@ export function paletteColumns(orcs: Orc[], directory: string, inner: number, no
   const age = widest(orcs.map(orc => ageText(orc, now)));
   const mark = widest(orcs.map(markText));
   const fixed = 4 + 2 + (mark > 0 ? 2 + mark : 0) + 1 + age;
-  const state = Math.min(widest(orcs.map(orc => whereText(orc, directory))), Math.max(0, inner - fixed - MIN_NAME_COLS));
+  const state = Math.min(widest(orcs.map(orc => whereText(orc, directory))), MAX_STATE_COLS, Math.max(0, inner - fixed - MIN_NAME_COLS));
   return { name: Math.max(1, inner - fixed - state), state, mark, age };
 }
 
 function orcRow(orc: Orc, selected: boolean, directory: string, columns: Columns, now: number): string {
   const glyph = GLYPHS[orc.state];
   const name = pad(sanitize(orc.name), columns.name);
-  const state = paint(orc.state === "idle" || orc.directory !== directory ? pastel.grey : glyph.colour, pad(whereText(orc, directory), columns.state));
+  const state = paint(orc.state === "idle" || orc.directory !== directory ? pastel.grey : glyph.colour, pad(orc.directory === directory ? stateText(orc) : fitTail(shortFolder(orc.directory), columns.state), columns.state));
   const quiet = (text: string): string => selected ? paint(pastel.grey, text) : dim(text);
   const markShown = pad(markText(orc), columns.mark);
   const mark = columns.mark === 0 ? "" : `  ${orc.current ? light(markShown) : quiet(markShown)}`;
