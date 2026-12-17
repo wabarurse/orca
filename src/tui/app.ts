@@ -808,7 +808,7 @@ export class App {
   }
 
   private async openPalette(): Promise<void> {
-    const input = new TextInput({ multiline: false, placeholder: "search names, folders, last messages", clipboard: this.clipboard(), onNote: (text, error) => { this.flash(text, error); } });
+    const input = new TextInput({ multiline: false, clipboard: this.clipboard(), onNote: (text, error) => { this.flash(text, error); } });
     const orcs = this.orcs.map(orc => ({ ...orc, current: orc.id === this.conversation.id }));
     this.palette = { input, orcs, directory: this.conversation.directory, index: 0, query: "" };
     this.page = null;

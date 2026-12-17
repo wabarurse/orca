@@ -119,14 +119,14 @@ export async function loadOrcs(conversations: Conversation[], current: string, w
 export type PaletteEntry = { kind: "orc"; orc: Orc } | { kind: "divider"; text: string };
 
 const words = (query: string): string[] => query.toLowerCase().split(/\s+/).filter(word => word.length > 0);
-const haystack = (orc: Orc): string => [orc.name, orc.directory, orc.bubble ?? "", orc.id, orc.last].join("\n").toLowerCase();
+const haystack = (orc: Orc, directory: string): string => [orc.name, orc.directory === directory ? "" : orc.directory, orc.bubble ?? "", orc.id, orc.last].join("\n").toLowerCase();
 const recentFirst = (a: Orc, b: Orc): number => b.at !== a.at ? b.at - a.at : a.name.localeCompare(b.name);
 
 export const OTHER_FOLDERS = "other folders";
 
 export function paletteEntries(orcs: Orc[], directory: string, query: string): PaletteEntry[] {
   const wanted = words(query);
-  const found = orcs.filter(orc => wanted.every(word => haystack(orc).includes(word))).sort(recentFirst);
+  const found = orcs.filter(orc => wanted.every(word => haystack(orc, directory).includes(word))).sort(recentFirst);
   const here = found.filter(orc => orc.directory === directory);
   const there = wanted.length > 0 ? found.filter(orc => orc.directory !== directory) : [];
   const listed = (list: Orc[]): PaletteEntry[] => list.map(orc => ({ kind: "orc", orc }));
@@ -225,6 +225,7 @@ function windowed(entries: PaletteEntry[], selected: string | null, room: number
 }
 
 export const PALETTE_COLS = 80;
+export const SEARCH_HINT = "search names, folders, last messages";
 const FOOTER_KEYS: [string, string][] = [["enter", "open here"], ["^O", "new tab"], ["^N", "new"], ["^R", "rename"], ["^D", "delete"], ["esc", ""]];
 
 export type PaletteView = { rows: string[]; width: number; cursor: { row: number; col: number } | null };
@@ -240,7 +241,8 @@ export function paletteView(palette: Palette, cols: number, rows: number, now: n
   const fill = Math.max(0, inner - 1 - visibleLength(titleShown) - tag.length - 1);
   const top = `${rail("┌─")}${boldText(light(titleShown))}${rail("─".repeat(fill))}${dim(tag)}${rail("─┐")}`;
   const typed = palette.input.render(Math.max(1, inner - 4), 1);
-  const search = side(` ${light("›")} ${typed.rows[0] ?? ""}`);
+  const shownQuery = palette.input.value.length === 0 ? dim(SEARCH_HINT) : typed.rows[0] ?? "";
+  const search = side(` ${light("›")} ${shownQuery}`);
   const entries = paletteEntries(palette.orcs, palette.directory, palette.query);
   const selected = paletteSelected(palette);
   const room = Math.max(2, Math.min(15, rows - 10));
@@ -254,7 +256,7 @@ export function paletteView(palette: Palette, cols: number, rows: number, now: n
   return {
     rows: [top, search, rule("├", "┤"), ...list, rule("├", "┤"), footer, rule("└", "┘")],
     width,
-    cursor: typed.cursor ? { row: 1, col: 1 + 3 + typed.col } : null,
+    cursor: { row: 1, col: 1 + 3 + (palette.input.value.length === 0 ? 0 : typed.col) },
   };
 }
 
