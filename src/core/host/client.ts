@@ -15,7 +15,7 @@ export type Frontend = (ask: UiAsk) => Promise<unknown>;
 export type CallOptions = { frontend: Frontend | null; signal: AbortSignal | null; repeat: boolean };
 const NO_OPTIONS: CallOptions = { frontend: null, signal: null, repeat: false };
 
-export const HOST_LIMITS = { startMs: 120_000, retryMs: 3000, quickMs: 45_000, slowMs: 120_000, stopMs: 2000, cancelMs: 3000, pulseMs: 5000, misses: 6 };
+export const HOST_LIMITS = { pollMs: 10, startMs: 120_000, retryMs: 3000, quickMs: 45_000, slowMs: 120_000, stopMs: 2000, cancelMs: 3000, pulseMs: 5000, misses: 6 };
 
 const QUICK = ["hello", "registry", "hook", "status", "tab.rows", "tab.details", "memory", "runners", "reload", "stop"];
 const SLOW = ["drain", "lifecycle", "emit"];
@@ -284,7 +284,7 @@ async function startHost(conversation: string): Promise<Result<string>> {
         await killHost(conversation);
         return fail(`plugin host unavailable: it did not serve within ${seconds(HOST_LIMITS.startMs)} and was stopped; see ${log}`);
       }
-      await Bun.sleep(50);
+      await Bun.sleep(HOST_LIMITS.pollMs);
     }
     if (!spawned.data.refused()) break;
   }
@@ -300,7 +300,7 @@ async function joinHostStart(conversation: string): Promise<Result<string>> {
       const late = await hostReady(conversation);
       return late !== null ? ok(late) : fail(`plugin host unavailable: another start of it ended without a host; see ${join(paths.logs(conversation), "host.log")}`);
     }
-    await Bun.sleep(50);
+    await Bun.sleep(HOST_LIMITS.pollMs);
   }
   return fail("plugin host unavailable: another process is still starting it");
 }

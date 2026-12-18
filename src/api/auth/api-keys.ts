@@ -11,6 +11,7 @@ export const OPENROUTER_AUTHORIZE_URL = "https://openrouter.ai/auth";
 export const OPENROUTER_KEYS_URL = `${OPENROUTER_BASE_URL}/auth/keys`;
 export const OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 export const ANTHROPIC_API_BASE_URL = "https://api.anthropic.com";
+export const CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex";
 
 const keyDir = (provider: ProviderName) => join(paths.runtime, "auth", "api-keys", provider);
 

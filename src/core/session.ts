@@ -111,6 +111,9 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
   if (meta === null) return fail(`no conversation ${input.conversation}`);
   const cwd = input.cwd ?? meta.directory;
   const trusted = await trustState(meta.directory) === "trusted";
+  const resolve = input.resolve ?? (() => resolveModel(input.conversation, input.model, input.effort));
+  const resolveNow = (): Promise<Result<Resolved>> => abortable(resolve(), input.signal).catch((error: unknown): Result<Resolved> => fail(errorMessage(error)));
+  const resolving = meta.antigravity === null ? resolveNow() : null;
   const shaped = await assemble({ conversation: input.conversation, agent: input.agent, bundle: input.bundle, branch: input.branch, cwd, directory: meta.directory, trusted });
   if (!shaped.ok) return shaped;
   const assembled = shaped.data;
@@ -139,8 +142,7 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
     });
     rolling = new RollingCompactor(input.conversation, transcript, { small: config.smallSummaries, triggerTokens: null, tailTokens: null, sections });
   }
-  const resolve = input.resolve ?? (() => resolveModel(input.conversation, input.model, input.effort));
-  const resolved = await abortable(resolve(), input.signal).catch((error: unknown): Result<Resolved> => fail(errorMessage(error)));
+  const resolved = await (resolving ?? resolveNow());
   await announce(input, assembled, transcript, resolved, meta.model ?? config.model);
   const agent = createAgent({
     conversation: input.conversation, agent: input.agent, role: assembled.bundle.role, branch: input.branch, cwd, data, trusted,
