@@ -41,8 +41,23 @@ export async function ensureDataDirs(conversation: string): Promise<Result<strin
   return problems.length === 0 ? ok(root) : fail(problems.join("; "));
 }
 
+let looking = 0;
+
+export async function withReadOnlyData<T>(work: () => Promise<T>): Promise<T> {
+  looking++;
+  try { return await work(); } finally { looking--; }
+}
+
+async function viewData(conversation: string, plugin: string, scope: "conversation" | "bubble" | "global"): Promise<Result<string>> {
+  if (scope === "conversation") return ok(join(paths.data(conversation), plugin));
+  if (scope === "global") return ok(join(paths.globalData, plugin));
+  const bubble = (await readConversation(conversation))?.bubble ?? null;
+  return bubble === null ? fail(`${plugin}: this conversation has no bubble yet`) : ok(join(paths.bubbleData(bubble), plugin));
+}
+
 export async function pluginData(conversation: string, plugin: string, scope: "conversation" | "bubble" | "global"): Promise<Result<string>> {
   if (RESERVED_DATA.includes(plugin)) return fail(`${plugin}: $ORCA_DATA/${plugin} is reserved`);
+  if (looking > 0) return viewData(conversation, plugin, scope);
   const root = await ensureDataDirs(conversation);
   if (!root.ok && scope !== "conversation") return root;
   const base = paths.data(conversation);

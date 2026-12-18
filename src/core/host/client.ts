@@ -359,6 +359,10 @@ export function forgetConnection(conversation: string): void {
   void existing?.then(c => { if (c.ok) c.data.close(); });
 }
 
+export async function hostRunning(conversation: string): Promise<boolean> {
+  return inProcess.has(keyOf(conversation)) || await hostPid(conversation) !== null;
+}
+
 export async function stopHost(conversation: string): Promise<void> {
   if (inProcess.has(keyOf(conversation))) { forgetConnection(conversation); await stopInProcess(conversation); return; }
   const pid = await hostPid(conversation);

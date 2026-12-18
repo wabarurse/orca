@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { parseJson, paths } from "../config";
@@ -14,12 +15,20 @@ const empty = (): ShelfEntry => ({ archived: {}, restored: {} });
 
 export const shelfKey = (plugin: string, tab: string): string => `${plugin}/${tab}`;
 
+function shelfFrom(text: string): Shelf {
+  const json = parseJson(text);
+  const parsed = json.ok ? ShelfFile.safeParse(json.data) : null;
+  return parsed !== null && parsed.success ? parsed.data : {};
+}
+
 export async function readShelf(conversation: string): Promise<Shelf> {
   const f = Bun.file(file(conversation));
   if (!await f.exists()) return {};
-  const json = parseJson(await f.text());
-  const parsed = json.ok ? ShelfFile.safeParse(json.data) : null;
-  return parsed !== null && parsed.success ? parsed.data : {};
+  return shelfFrom(await f.text());
+}
+
+export function readShelfSync(conversation: string): Shelf {
+  try { return shelfFrom(readFileSync(file(conversation), "utf8")); } catch { return {}; }
 }
 
 export async function shelfEntry(conversation: string, key: string): Promise<ShelfEntry> {

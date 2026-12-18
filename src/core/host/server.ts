@@ -29,6 +29,7 @@ import { registryPlugin } from "./plugin";
 import { CallerRecord, ClientMessage, ToolResultRecord, lines, type CallerInfo, type HostMessage, type StoredView, type UiAsk } from "./protocol";
 import { socketFile, socketPathFile, hostLock } from "./where";
 
+export type RetentionEntry = { tab: string; archiveAfterDays: number | null; purgeAfterDays: number };
 export type Delivered = { event: string; listeners: number; boxed: boolean };
 export type BoxEntry = { id: string; plugin: string; kind: string; title: string | null; model: string | null; data: unknown; parts: BoxData["parts"] };
 
@@ -70,6 +71,7 @@ export class PluginHost {
   private trusted = false;
   private plugins = new Map<string, HostPlugin>();
   private problems: PluginProblem[] = [];
+  private quiet = false;
   private fingerprint = "";
   private revision = -1;
   private on = new Set<string>();
@@ -115,7 +117,8 @@ export class PluginHost {
     return JSON.stringify([config.approved, folders.sort(), await enabledNames(this.conversation)]);
   }
 
-  async load(): Promise<void> {
+  async load(start = true): Promise<void> {
+    this.quiet = !start;
     const meta = await readConversation(this.conversation);
     this.directory = meta?.directory ?? "";
     this.trusted = meta === null ? false : await trustState(meta.directory) === "trusted";
@@ -157,8 +160,13 @@ export class PluginHost {
     await this.refreshEnabled(true);
     for (const plugin of found) {
       this.plugins.set(plugin.name, plugin);
-      await plugin.start(this.background(plugin.name), this.log, () => this.on.has(plugin.name)).catch((error: unknown) => { this.log(`${plugin.name} start: ${errorMessage(error)}\n`); });
+      await this.startPlugin(plugin);
     }
+  }
+
+  private async startPlugin(plugin: HostPlugin): Promise<void> {
+    if (this.quiet) return;
+    await plugin.start(this.background(plugin.name), this.log, () => this.on.has(plugin.name)).catch((error: unknown) => { this.log(`${plugin.name} start: ${errorMessage(error)}\n`); });
   }
 
   async refresh(): Promise<void> {
@@ -196,6 +204,15 @@ export class PluginHost {
     await this.refresh();
     const on = await this.refreshEnabled(true);
     return [...on].flatMap(name => { const found = this.plugins.get(name); return found === undefined ? [] : [found]; });
+  }
+
+  async keeps(): Promise<Map<string, RetentionEntry[]>> {
+    await this.refresh();
+    return new Map([...this.plugins].map(([name, plugin]) => [name, plugin.manifest.contributes.retention]));
+  }
+
+  async retentions(): Promise<{ plugin: string; entry: RetentionEntry }[]> {
+    return (await this.enabled()).flatMap(plugin => plugin.manifest.contributes.retention.map(entry => ({ plugin: plugin.name, entry })));
   }
 
   async registry(): Promise<Registry> {

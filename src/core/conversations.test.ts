@@ -9,7 +9,7 @@ import { selectAntigravityProfile } from "../api/auth/antigravity-profiles";
 import { defaults, fail, ok, paths, saveConfig } from "../config";
 import { tempHome } from "../test/home";
 import { ensureBubble, ensureDataDirs, pluginData, writeNode } from "./bubbles";
-import { cleanStorage } from "./clean";
+import { applyPlan, planRows, scanStorage } from "./clean";
 import { conversationRemains, createConversation, deleteConversation, listConversations, markDeleting, readConversation, saveConversation } from "./conversations";
 import { ensureDaemon, say } from "./daemon/client";
 import { runDaemon } from "./daemon/daemon";
@@ -142,6 +142,11 @@ describe("folder trust", () => {
     expect(await trustState(dir)).toBe("trusted");
   });
 });
+
+const cleanStorage = async (apply: boolean): Promise<{ path: string; disposition: string }[]> => {
+  const plan = await scanStorage();
+  return apply ? applyPlan(plan) : planRows(plan, false);
+};
 
 describe("archiving and purging", () => {
   tempHome("retention");
