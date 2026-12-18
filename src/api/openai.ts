@@ -14,9 +14,9 @@ import type { Provider, Turn } from "./provider";
 import { rememberCatalogLimits } from "./model";
 import { codexCatalogEfforts, codexCatalogFast, rememberCatalogEfforts, rememberCatalogFast } from "./model";
 import { fail, ok, type Result } from "../config";
-import { OPENAI_API_BASE_URL } from "./auth/api-keys";
+import { CODEX_BASE_URL, OPENAI_API_BASE_URL } from "./auth/api-keys";
 
-export const CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex";
+export { CODEX_BASE_URL };
 
 export const CODEX_CLIENT_VERSION = "0.174.0";
 type CodexInputItem = ResponseInputItem | Omit<ResponseOutputMessage, "id">;

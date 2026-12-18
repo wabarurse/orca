@@ -1,13 +1,9 @@
-import Anthropic from "@anthropic-ai/sdk";
 import { fail, loadConfig, ok, type Result } from "../config";
 import { activeProfile, readApiKey, type ProviderName } from "./auth";
 import { claudeCredentials, readClaudeTokens } from "./auth";
 import { codexCredentials, readCodexTokens } from "./auth";
-import { ANTHROPIC_API_BASE_URL } from "./auth/api-keys";
-import { anthropic, CLAUDE_BETAS } from "./anthropic";
-import { openai, openaiApiKey } from "./openai";
-import { ollama } from "./ollama";
-import { openrouter } from "./openrouter";
+import { ANTHROPIC_API_BASE_URL, CODEX_BASE_URL, OPENAI_API_BASE_URL } from "./auth/api-keys";
+import { providerFor } from "./model";
 import { readOllamaUrl } from "./auth/ollama";
 import type { RecoveryPolicy } from "./errors";
 import type { Provider } from "./provider";
@@ -24,28 +20,52 @@ export async function provider(name: ProviderName, options: { promptCache?: bool
   if (name === "ollama") {
     const url = await readOllamaUrl(profile);
     if (url === null) return fail(`ollama account '${profile}' is not set up; run /login ollama ${profile}.`);
+    const { ollama } = await import("./ollama");
     return ok(metered({ account, ...ollama(url, { recovery, retry: null }) }));
   }
   const key = await readApiKey(name, profile);
   if (key !== null) {
     switch (name) {
-      case "anthropic": return ok(metered({ account, ...anthropic(new Anthropic({
-        apiKey: key, authToken: null, baseURL: ANTHROPIC_API_BASE_URL, fetchOptions: { redirect: "error" },
-      }), { promptCache: options.promptCache ?? (config.anthropicPromptCache === true), recovery }, "") }));
-      case "openai": return ok(metered({ account, ...openaiApiKey(key, { recovery }) }));
-      case "openrouter": return ok(metered({ account, ...openrouter(key, { recovery, retry: null }) }));
+      case "anthropic": {
+        const { default: Anthropic } = await import("@anthropic-ai/sdk");
+        const { anthropic } = await import("./anthropic");
+        return ok(metered({ account, ...anthropic(new Anthropic({
+          apiKey: key, authToken: null, baseURL: ANTHROPIC_API_BASE_URL, fetchOptions: { redirect: "error" },
+        }), { promptCache: options.promptCache ?? (config.anthropicPromptCache === true), recovery }, "") }));
+      }
+      case "openai": return ok(metered({ account, ...(await import("./openai")).openaiApiKey(key, { recovery }) }));
+      case "openrouter": return ok(metered({ account, ...(await import("./openrouter")).openrouter(key, { recovery, retry: null }) }));
     }
   }
   if (name === "openrouter") return fail(`openrouter profile '${profile}' is not signed in; run /login openrouter ${profile}.`);
   if (name === "anthropic") {
     if ((await readClaudeTokens(profile)) === null) return fail(`claude profile '${profile}' is not signed in; run /login anthropic ${profile}.`);
+    const { default: Anthropic } = await import("@anthropic-ai/sdk");
+    const { anthropic, CLAUDE_BETAS } = await import("./anthropic");
     return ok(metered({ account, ...anthropic(new Anthropic({
-      apiKey: null, authToken: null, baseURL: "https://api.anthropic.com",
+      apiKey: null, authToken: null, baseURL: ANTHROPIC_API_BASE_URL,
       credentials: claudeCredentials(profile),
       defaultHeaders: { "anthropic-beta": CLAUDE_BETAS, "x-api-key": null },
       fetchOptions: { redirect: "error" },
     }), { promptCache: options.promptCache ?? (config.anthropicPromptCache === true), recovery: { enabled: true, account, onRetry: event => recordRetry("anthropic", event) } }) }));
   }
   if ((await readCodexTokens(profile)) === null) return fail(`codex profile '${profile}' is not signed in; run /login openai ${profile}.`);
+  const { openai } = await import("./openai");
   return ok(metered({ account, ...openai(codexCredentials(profile), { recovery: { enabled: true, account, onRetry: event => recordRetry("openai", event) } }) }));
+}
+
+export async function providerEndpoint(model: string): Promise<string | null> {
+  const name = providerFor(model);
+  const config = await loadConfig();
+  switch (name) {
+    case "anthropic": return ANTHROPIC_API_BASE_URL;
+    case "openai": return await readApiKey("openai", activeProfile(config.openaiAccount)) !== null ? OPENAI_API_BASE_URL : CODEX_BASE_URL;
+    case "openrouter":
+    case "ollama": return null;
+  }
+}
+
+export async function warmProvider(model: string): Promise<void> {
+  const url = await providerEndpoint(model);
+  if (url !== null) fetch.preconnect(url);
 }

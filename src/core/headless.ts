@@ -1,8 +1,10 @@
 import { mkdir } from "node:fs/promises";
+import { warmProvider } from "../api";
 import { modelNameProblem } from "../api/model";
-import { errorMessage, fail, ok, paths, type Result } from "../config";
+import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { createConversation, deleting, readConversation, saveConversation, type Conversation } from "./conversations";
 import { lockPath } from "./daemon/channel";
+import { hostRegistry } from "./host/remote";
 import { pending, put } from "./inbox";
 import { tryStorageLock } from "./lock";
 import type { RollingCompactor } from "./loop/rolling";
@@ -40,6 +42,14 @@ async function headlessChat(options: HeadlessOptions): Promise<Result<Conversati
   return ok(conversation);
 }
 
+async function warmStart(conversation: Conversation, options: HeadlessOptions): Promise<void> {
+  const scripted = (process.env.ORCA_SCRIPTED ?? "").length > 0;
+  const connect = options.resolve === null && !scripted && conversation.antigravity === null
+    ? loadConfig().then(config => warmProvider(options.model ?? conversation.model ?? config.model)).catch((): void => undefined)
+    : Promise.resolve();
+  await Promise.all([hostRegistry(conversation.id), connect]);
+}
+
 export async function runHeadless(options: HeadlessOptions): Promise<number> {
   const chat = await headlessChat(options);
   if (!chat.ok) { options.out(chat.error.text); return chat.error.code; }
@@ -47,6 +57,7 @@ export async function runHeadless(options: HeadlessOptions): Promise<number> {
   await mkdir(paths.daemon(conversation.id), { recursive: true });
   const release = await tryStorageLock(lockPath(conversation.id), conversation.id);
   if (release === null) { options.out(`conversation ${conversation.id} is held by a running daemon\n`); return 70; }
+  void warmStart(conversation, options).catch((): void => undefined);
   const abort = new AbortController();
   const stop = (): void => { abort.abort(new Error("interrupted")); };
   process.on("SIGINT", stop);
