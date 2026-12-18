@@ -53,7 +53,7 @@ bun run check && bun run lint && bun test
 ```
 
 `orca pull` fast-forwards the clone to origin/main, rebuilds, reinstalls and hands running daemons over;
-`orca clean --preview` lists leftover storage (`orca clean` removes it after asking).
+`orca clean --preview` scans once and saves the plan (`.runtime/clean-plan.json`, valid 15 min, same home) and lists it; `orca clean` asks and then applies exactly that plan, re-checking each item (still there, same stamp, nothing live in it) and keeping what changed, and scans itself only without a fresh plan. The scan reads files synchronously, runs retention in a short-lived in-process plugin host only for chats whose enabled plugins keep something (never an `orca host` per chat), and writes nothing but the plan.
 
 Coming from orca2 (home `~/.orca2`, binary `orca2`): stop every orca2 chat and agent, then `bun run migrate-home
 --dry-run` and `bun run migrate-home`. It renames `~/.orca2` to `~/.orca` only when `~/.orca` does not exist,

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { errorMessage, fail, ok, parseJson, paths, type Result } from "../../config";
@@ -20,6 +21,16 @@ export async function hostRegistry(conversation: string): Promise<Result<Registr
   const cached = raw.ok ? RegistryRecord.safeParse(raw.data) : null;
   if (cached === null || !cached.success) return live;
   return ok({ ...cached.data, problems: [...cached.data.problems, { name: "host", dir: "", problem: `${live.error} (using the last known plugin list; plugin tools fail and tool.before hooks block until it is back)` }] });
+}
+
+const KeepView = z.object({ plugins: z.array(z.object({ name: z.string(), manifest: z.object({ contributes: z.object({ retention: z.array(z.object({ tab: z.string(), archiveAfterDays: z.number().nullable().default(null), purgeAfterDays: z.number() })).default([]) }) }) })) });
+
+export function cachedKeeps(conversation: string): Map<string, { tab: string; archiveAfterDays: number | null; purgeAfterDays: number }[]> | null {
+  try {
+    const json = parseJson(readFileSync(registryFile(conversation), "utf8"));
+    const view = json.ok ? KeepView.safeParse(json.data) : null;
+    return view !== null && view.success ? new Map(view.data.plugins.map(plugin => [plugin.name, plugin.manifest.contributes.retention])) : null;
+  } catch { return null; }
 }
 
 export function enabledOf(registry: Registry): RegistryPlugin[] {

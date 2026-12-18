@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import { errorMessage, fail, ok, paths, type Result } from "../config";
@@ -29,17 +30,26 @@ export async function writeAtomic(file: string, text: string): Promise<void> {
   await rename(temp, file);
 }
 
-export async function readConversation(id: string): Promise<Conversation | null> {
-  if (!validId(id)) return null;
-  const file = Bun.file(paths.meta(id));
-  if (!(await file.exists())) return null;
+function conversationFrom(id: string, text: string): Conversation | null {
   let json: unknown;
-  try { json = JSON.parse(await file.text()); } catch { return null; }
+  try { json = JSON.parse(text); } catch { return null; }
   const raw = ConversationFile.safeParse(json);
   if (!raw.success) return null;
   return { id, name: raw.data.name, directory: raw.data.directory, bubble: typeof raw.data.bubble === "string" ? raw.data.bubble : null, noBubble: raw.data.noBubble,
     model: typeof raw.data.model === "string" ? raw.data.model : null,
     antigravity: raw.data.antigravity, effort: raw.data.effort, fast: raw.data.fast, createdAt: raw.data.createdAt };
+}
+
+export async function readConversation(id: string): Promise<Conversation | null> {
+  if (!validId(id)) return null;
+  const file = Bun.file(paths.meta(id));
+  if (!(await file.exists())) return null;
+  return conversationFrom(id, await file.text());
+}
+
+export function readConversationSync(id: string): Conversation | null {
+  if (!validId(id)) return null;
+  try { return conversationFrom(id, readFileSync(paths.meta(id), "utf8")); } catch { return null; }
 }
 
 export async function saveConversation(conversation: Conversation): Promise<void> {

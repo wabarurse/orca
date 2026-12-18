@@ -1,13 +1,21 @@
 import { basename } from "node:path";
 import { createInterface } from "node:readline";
-import { cleanStorage, quietProgress, sizeOf, type CleanProgress } from "../../core/clean";
-import type { Change } from "../../core/install";
+import { applyPlan, planRows, quietProgress, scanStorage, type CleanProgress, type Outcome } from "../../core/clean";
+import { discardPlan, loadPlan, PLAN_FRESH_MS, planFresh, savePlan, type Plan } from "../../core/clean-plan";
 import { pastel } from "../../tui/components";
 
 export type CleanRow = { path: string; disposition: string; bytes: number };
 export type ReportMode = "preview" | "confirm" | "removed";
 export type CleanIO = { colour: boolean; confirm: ((table: string) => Promise<boolean>) | null; progress: CleanProgress };
-type Clean = (apply: boolean, progress: CleanProgress) => Promise<Change[]>;
+export type CleanOps = {
+  scan: (progress: CleanProgress) => Promise<Plan>;
+  apply: (plan: Plan, progress: CleanProgress) => Promise<Outcome[]>;
+  load: () => Promise<Plan | null>;
+  save: (plan: Plan) => Promise<void>;
+  discard: () => Promise<void>;
+  now: () => number;
+};
+export const realOps: CleanOps = { scan: progress => scanStorage(progress), apply: applyPlan, load: loadPlan, save: savePlan, discard: discardPlan, now: Date.now };
 
 export function terminalProgress(stream: { isTTY: boolean; columns: number; write: (text: string) => unknown }, colour: boolean): CleanProgress {
   if (!stream.isTTY) return quietProgress;
@@ -95,17 +103,41 @@ export function cleanReport(rows: CleanRow[], mode: ReportMode, colour: boolean)
     const shown = held.slice(0, 3).map(row => `${basename(row.path)} ${dim(`(${row.disposition.replace(/^(kept|partial):\s*/, "").split(";")[0] ?? ""})`)}`);
     lines.push(`  ${yellow("kept")} ${shown.join(dim(" · "))}${held.length > 3 ? dim(` · +${held.length - 3} more`) : ""}`);
   }
-  if (mode === "preview" && groups.size > 0) lines.push("", `${dim("  run ")}${bold("orca clean")}${dim(" to remove these")}`);
+  if (mode === "preview" && groups.size > 0) lines.push("", `${dim("  ")}${bold("orca clean")}${dim(` will remove exactly these items (plan saved for ${String(PLAN_FRESH_MS / 60_000)} min)`)}`);
   return lines.join("\n");
 }
 
-export async function cleanCommand(apply: boolean, io: CleanIO, clean: Clean = cleanStorage): Promise<string> {
-  const preview = await Promise.all((await clean(false, io.progress)).map(async row => ({ ...row, bytes: await sizeOf(row.path) })));
-  if (!apply || removable(preview).size === 0) return cleanReport(preview, "preview", io.colour);
-  if (io.confirm !== null && !await io.confirm(cleanReport(preview, "confirm", io.colour))) return "nothing removed";
-  const sizes = new Map(preview.map(row => [row.path, row.bytes]));
-  const done = (await clean(true, io.progress)).map(row => ({ ...row, bytes: sizes.get(row.path) ?? 0 }));
+async function stagedPlan(ops: CleanOps, progress: CleanProgress): Promise<Plan> {
+  const saved = await ops.load();
+  return saved !== null && planFresh(saved, ops.now()) ? saved : ops.scan(progress);
+}
+
+export async function cleanCommand(apply: boolean, io: CleanIO, ops: CleanOps = realOps): Promise<string> {
+  if (!apply) {
+    const plan = await ops.scan(io.progress);
+    await ops.save(plan);
+    return cleanReport(planRows(plan, false), "preview", io.colour);
+  }
+  const plan = await stagedPlan(ops, io.progress);
+  const rows = planRows(plan, false);
+  if (removable(rows).size === 0) { await ops.discard(); return cleanReport(rows, "preview", io.colour); }
+  if (io.confirm !== null && !await io.confirm(cleanReport(rows, "confirm", io.colour))) return "nothing removed";
+  const done = await ops.apply(plan, io.progress);
+  await ops.discard();
   return cleanReport(done, "removed", io.colour);
+}
+
+export async function cleanJson(apply: boolean, progress: CleanProgress, ops: CleanOps = realOps): Promise<string> {
+  if (!apply) {
+    const plan = await ops.scan(progress);
+    await ops.save(plan);
+    const rows = planRows(plan, false);
+    return JSON.stringify(plan.items.map((entry, index) => ({ ...rows[index], action: entry.action })), null, 2);
+  }
+  const plan = await stagedPlan(ops, progress);
+  const done = await ops.apply(plan, progress);
+  await ops.discard();
+  return JSON.stringify(done, null, 2);
 }
 
 export async function runClean(args: string[], out: (text: string) => void): Promise<number> {
@@ -116,7 +148,7 @@ export async function runClean(args: string[], out: (text: string) => void): Pro
   const progress = terminalProgress({ isTTY: process.stderr.isTTY, columns: process.stderr.columns, write: text => process.stderr.write(text) }, process.stderr.isTTY && colour);
   if (args.includes("--json")) {
     if (apply && !yes) { out("clean --json cannot ask before removing: add --yes, or --preview to only list\n"); return 2; }
-    out(`${JSON.stringify(await cleanStorage(apply, progress), null, 2)}\n`);
+    out(`${await cleanJson(apply, progress)}\n`);
     return 0;
   }
   const confirm = async (table: string): Promise<boolean> => { out(`${table}\n`); return askYes("Delete these? [y/N] ", process.stdin, process.stderr); };

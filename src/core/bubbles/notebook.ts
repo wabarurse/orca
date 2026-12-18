@@ -99,9 +99,14 @@ export async function queryPage(bubble: string, id: string, pattern: string, now
   rows.forEach((row, n) => { if (!test(row)) return; total++; if (found.length < NOTEBOOK.matches) found.push(`${n + 1}: ${row.slice(0, 400)}`); });
   return ok(`${page.id} "${page.title}": ${total} matching line${total === 1 ? "" : "s"} of ${rows.length}${total > found.length ? `, first ${found.length} shown` : ""}\n${found.join("\n")}`);
 }
-export async function purgeNotebook(bubble: string, now = Date.now(), days = ARCHIVE_DAYS, apply = true): Promise<Result<Page[]>> {
+const lapsed = (page: Page, now: number, days: number): boolean => page.archivedAt !== null && now - Date.parse(page.archivedAt) > days * 86_400_000;
+export async function expiredPages(bubble: string, now = Date.now(), days = ARCHIVE_DAYS): Promise<Result<Page[]>> {
+  const pages = await index(bubble);
+  return pages.ok ? ok(pages.data.filter(page => lapsed(page, now, days))) : pages;
+}
+export async function purgeNotebook(bubble: string, now = Date.now(), days = ARCHIVE_DAYS, apply = true, only: ReadonlyMap<string, string> | null = null): Promise<Result<Page[]>> {
   return locked(bubble, async pages => {
-    const expired = pages.filter(p => p.archivedAt !== null && now - Date.parse(p.archivedAt) > days * 86_400_000);
+    const expired = pages.filter(p => lapsed(p, now, days) && (only === null || only.get(p.id) === p.archivedAt));
     if (!apply || expired.length === 0) return ok(expired);
     for (const page of expired) await rm(pageFile(bubble, page), { force: true });
     await save(bubble, pages.filter(p => !expired.includes(p)));

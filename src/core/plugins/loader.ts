@@ -56,7 +56,18 @@ async function hashLeaf(hash: ReturnType<typeof createHash>, dir: string, path: 
   hash.update("\0");
 }
 
+let hashMemo: Map<string, string> | null = null;
+
+export async function withPluginHashMemo<T>(work: () => Promise<T>): Promise<T> {
+  const outer = hashMemo;
+  hashMemo = outer ?? new Map();
+  try { return await work(); } finally { hashMemo = outer; }
+}
+
 export async function pluginHash(dir: string): Promise<string> {
+  const memo = hashMemo;
+  const known = memo?.get(dir);
+  if (known !== undefined) return known;
   const hash = createHash("sha256");
   const walk = async (folder: string): Promise<void> => {
     for (const name of (await readdir(folder).catch((): string[] => [])).sort()) {
@@ -67,7 +78,9 @@ export async function pluginHash(dir: string): Promise<string> {
     }
   };
   await walk(dir);
-  return hash.digest("hex").slice(0, 16);
+  const digest = hash.digest("hex").slice(0, 16);
+  memo?.set(dir, digest);
+  return digest;
 }
 
 const isFn = (value: unknown): boolean => typeof value === "function";
