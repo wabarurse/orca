@@ -43,6 +43,7 @@ export const PutPluginReply = z.object({ result: z.enum(["stored", "older", "mis
 export const PluginFiles = z.object({ files: z.array(BundleFile).max(MAX_BUNDLE_FILES) });
 export const Register = z.object({ name: z.string().regex(DEVICE_NAME) });
 export const Registered = z.object({ device: z.string().regex(DEVICE), name: z.string(), token: z.string() });
+export const ServerInfo = z.object({ id: z.string().min(1) });
 export const Me = z.object({ device: z.string().regex(DEVICE), name: z.string() });
 
 export function deviceName(host: string): string {

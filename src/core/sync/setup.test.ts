@@ -6,28 +6,32 @@ import { runSync } from "../../cli/sync";
 import { tempHome } from "../../test/home";
 import { setup } from "./client";
 import { deviceName } from "./items";
-import { readSettings } from "./transport";
+import { readSettings, saveSettings } from "./transport";
 
-type Fake = { url: string; registered: string[]; stop: () => void };
+type Fake = { url: string; registered: string[]; tokensSeen: string[]; stop: () => void };
+
+function registerFake(body: unknown, registered: string[], tokens: Map<string, { device: string; name: string }>): Response {
+  const name = typeof body === "object" && body !== null && "name" in body && typeof body.name === "string" ? body.name : "";
+  const device = `d-${String(registered.length + 1).padStart(8, "0")}`, token = `token-${device}`;
+  registered.push(name);
+  tokens.set(token, { device, name });
+  return Response.json({ device, name, token });
+}
 
 function fakeServer(healthy: boolean): Fake {
-  const registered: string[] = [], tokens = new Map<string, { device: string; name: string }>();
+  const registered: string[] = [], tokensSeen: string[] = [], tokens = new Map<string, { device: string; name: string }>(), id = `s-${crypto.randomUUID()}`;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async req => {
     const path = new URL(req.url).pathname;
+    const auth = req.headers.get("authorization");
+    if (auth !== null) tokensSeen.push(auth);
     if (path === "/v1/health") return healthy ? Response.json({ ok: true }) : new Response("not found", { status: 404 });
-    if (path === "/v1/register" && req.method === "POST") {
-      const body: unknown = await req.json();
-      const name = typeof body === "object" && body !== null && "name" in body && typeof body.name === "string" ? body.name : "";
-      const device = `d-${String(registered.length + 1).padStart(8, "0")}`, token = `token-${device}`;
-      registered.push(name);
-      tokens.set(token, { device, name });
-      return Response.json({ device, name, token });
-    }
+    if (path === "/v1/server") return Response.json({ id });
+    if (path === "/v1/register" && req.method === "POST") return registerFake(await req.json(), registered, tokens);
     const known = tokens.get(/^Bearer (\S+)$/.exec(req.headers.get("authorization") ?? "")?.[1] ?? "");
     if (path === "/v1/device" && known !== undefined) return Response.json(known);
     return new Response("unauthorized", { status: 401 });
   } });
-  return { url: `http://127.0.0.1:${server.port}`, registered, stop: () => { void server.stop(true); } };
+  return { url: `http://127.0.0.1:${server.port}`, registered, tokensSeen, stop: () => { void server.stop(true); } };
 }
 
 describe("orca sync setup", () => {
@@ -66,11 +70,16 @@ describe("orca sync setup", () => {
       const moved = await setup(newAddress, "desk", true);
       expect(moved.ok && !moved.data.registered).toBe(true);
       expect(await readSettings()).toEqual(before === null ? null : { ...before, server: newAddress });
+      expect(before?.serverId?.startsWith("s-")).toBe(true);
       expect(fake.registered).toEqual(["desk"]);
       const refused = await setup(other.url, "desk", true);
-      expect(refused.ok).toBe(false);
-      expect(other.registered).toEqual([]);
+      expect(refused.ok ? "" : refused.error.message).toContain("different server");
+      expect([other.registered, other.tokensSeen]).toEqual([[], []]);
       expect((await readSettings())?.server).toBe(newAddress);
+      const current = await readSettings();
+      if (current !== null) await saveSettings({ ...current, serverId: null });
+      const learned = await setup(fake.url, "desk", true);
+      expect(learned.ok && learned.data.settings.serverId).toBe(before?.serverId ?? "");
     } finally { fake.stop(); other.stop(); }
   });
 

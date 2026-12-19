@@ -43,6 +43,11 @@ export async function migrate(sql: Db, dir = MIGRATIONS_DIR): Promise<string[]> 
   return applied;
 }
 
+export async function serverId(sql: Db): Promise<string> {
+  const [found] = await rows(z.object({ value: z.string() }), sql`select value from server_meta where key = 'server_id'`);
+  return found?.value ?? "";
+}
+
 export async function authenticate(sql: Db, token: string): Promise<Device | null> {
   const found = await rows(z.object({ id: z.string(), name: z.string() }),
     sql`update devices set last_seen = now() where token_sha256 = ${sha256(token)} and revoked_at is null returning id, name`);

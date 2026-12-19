@@ -6,7 +6,7 @@ side (`src/core/sync/`, `src/cli/sync.ts`), see the sync paragraph of the root `
 ## Storage
 
 ```
-orca (laptop, desktop) ──Tailscale──▶ ts sidecar (serve) ──▶ 127.0.0.1:8787 orca-sync ──dokploy-network──▶ infra-postgres:5432
+orca (laptop, desktop) ──Tailscale──▶ ts sidecar (serve) ──▶ unix:/run/orca/sync.sock orca-sync ──dokploy-network──▶ infra-postgres:5432
                                                                                                   infra-minio:9000 (bucket orca)
 ```
 
@@ -62,14 +62,37 @@ service `ts`, `orca-sync` on `network_mode: service:ts`):
 
 ```
 claude / chatgpt / gemini ──internet──▶ cloudflared ──▶ MCP_PUBLIC_HOST:8788 (0.0.0.0)  public: /mcp, OAuth (public.ts)
-devices, owner's browser ──tailnet──▶ ts sidecar (serve.json, https 443) ──▶ 127.0.0.1:8787  sync API + /mcp-auth/approve
+devices, owner's browser ──tailnet──▶ ts sidecar (serve.json, https 443) ──▶ unix:/run/orca/sync.sock  sync API + /mcp-auth/approve
 ```
 
-The tailnet listener binds `HOST=127.0.0.1` inside the shared namespace, so only the sidecar's `tailscale serve`
-reaches it; other containers on `dokploy-network` (which the sidecar joins, with the alias `orca-sync`, for
-`infra-postgres` and `infra-minio`) can reach only the public port. That is what makes `Tailscale-User-Login`
-trustworthy: serve sets it for tailnet users and drops a client-sent one. Never turn on Funnel for the sidecar.
-The sidecar publishes `127.0.0.1:8788` on the host for a host-side cloudflared.
+The tailnet listener has no TCP port in the compose: with `TAILNET_SOCKET` set it listens only on a unix socket in
+the `orca-sock` volume (a tmpfs owned by uid 1000, the image's `bun` user), which only the `ts` container mounts
+besides orca-sync. `serve.json` proxies https 443 to `unix:/run/orca/sync.sock` (Web handler `Proxy` with a `unix:`
+target, added in tailscale commit f4d34f38 "cmd/tailscale,ipn: add Unix socket support for serve",
+https://github.com/tailscale/tailscale/commit/f4d34f38bece35652ec0c4d73e2a9ffaf1fa6823; dialled in
+`ipn/ipnlocal/serve.go` `dialServeUnixSocket` in v1.106; the image is pinned to v1.106.6, past the serve unix-socket
+fixes in TS-2026-016 / 1.104.4, https://tailscale.com/security-bulletins). This matters because the sidecar runs
+tailscaled in userspace mode, whose netstack forwards inbound tailnet TCP to the same port on localhost: any TCP
+listener in the namespace is reachable by tailnet peers directly, past serve. The only TCP port there is the public
+8788 (public routes only, `Tailscale-*` dropped), so a peer that skips serve still cannot reach the approve page or
+forge `Tailscale-User-Login`; serve sets that header for tailnet users and drops a client-sent one. Never turn on
+Funnel for the sidecar. Without `TAILNET_SOCKET` (a plain run) the tailnet listener uses TCP on `HOST` (default
+`127.0.0.1`) and `PORT`; `server/main.test.ts` checks that with a socket no TCP port answers.
+
+Defense in depth, outside the repo: tag the node (auth key with `tag:orca-sync`, `TS_EXTRA_ARGS=--advertise-tags=tag:orca-sync`)
+and allow only 443 to it in the tailnet policy, e.g. `{"src": ["autogroup:member"], "dst": ["tag:orca-sync:443"]}`.
+
+`ts` joins `dokploy-network` (alias `orca-sync`) for `infra-postgres` and `infra-minio`, and publishes
+`127.0.0.1:8788` on the host for a host-side cloudflared. Dokploy adds `dokploy-network` only to services that have a
+Dokploy domain or extra service networks (it refuses that for a `network_mode` service) or with isolated deployments
+(`packages/server/src/utils/docker/domain.ts`), so give orca-sync no domain and keep isolated deployments off. If `ts`
+restarts alone, orca-sync is left in the old namespace: `depends_on` with `restart: true` covers compose operations,
+and for a crash the server checks the database every 30 s and exits after 4 failures, so its restart policy rejoins
+the new namespace. After a manual `docker restart` of `ts`, restart orca-sync too.
+
+`GET /v1/server` (tailnet only, no token) returns a random id made by migration `0006` and kept in `server_meta`.
+`orca sync setup` saves it in `sync.json` (`serverId`); `--move` sends the device token to the new URL only when that
+URL returns the same id (an older `sync.json` learns it from its old URL first).
 
 It starts only when `MCP_PUBLIC_PORT`, `MCP_PUBLIC_URL`, `MCP_TAILNET_URL` and `OWNER_LOGIN` are all set (half a
 config is a startup error). The public listener serves only `/mcp`, `/register`, `/authorize`, `/token`, `/revoke`
@@ -100,10 +123,11 @@ see the Bun `::jsonb` note below).
   with `WWW-Authenticate: Bearer resource_metadata=...`. Each request runs a fresh stateless SDK `Server` over
   `WebStandardStreamableHTTPServerTransport` with JSON replies (`mcp.ts`); GET/DELETE are 405.
 - Limits per 10 min: register 10 per address / 40 total, authorize 30 / 500, token and revoke 60 / 3000 plus 60 per
-  client id, approve 60 / 200, `/mcp` 1200 per client and 60 refused bearer tokens per address. The address is
-  `Cf-Connecting-Ip` when the peer is a loopback/private proxy (cloudflared), else the first `X-Forwarded-For` entry;
-  a container on `dokploy-network` could still set either, so add a Cloudflare rate-limit rule for real flood
-  protection.
+  client id, approve 60 / 200, `/mcp` 1200 per client and 60 refused bearer tokens per address. The per-address key
+  is `Cf-Connecting-Ip` when the peer is a loopback/private address (cloudflared reaches the public port from one),
+  else the first `X-Forwarded-For` entry. Anything else on `dokploy-network` or the tailnet that reaches 8788 directly
+  can set those headers and so pick its own key; that only weakens the per-address limits (the totals and per-client
+  limits still hold), so add a Cloudflare rate-limit rule for real flood protection.
 - Cleanup (nightly, with the rest) drops expired requests, codes and tokens a day after they lapse, clients nobody
   approved after a day (not the hand-made ones) and revoked clients after 30 days.
 

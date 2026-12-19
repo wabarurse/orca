@@ -1,10 +1,11 @@
 import { SQL } from "bun";
+import { rm } from "node:fs/promises";
 import { z } from "zod";
 import { fail, ok, parseJson, type Result } from "../src/config/result";
 import { BLOB, BUNDLE_LIST_MAX_BYTES, MISC_ID, PLUGIN, PLUGIN_HASH, PutPlugin, Register, REQUEST_MAX_BYTES, SCOPE, SyncRequest } from "../src/core/sync/items";
 import { s3Blobs, type BlobStore } from "./blobs";
 import {
-  addBlob, authenticate, cleanup, deleteBubble, findBlob, listBubbles, listDevices, listPlugins, migrate, pluginFiles, putPlugin, register, revokeDevice, syncBubble, type Db, type Device,
+  addBlob, authenticate, serverId, cleanup, deleteBubble, findBlob, listBubbles, listDevices, listPlugins, migrate, pluginFiles, putPlugin, register, revokeDevice, syncBubble, type Db, type Device,
 } from "./db";
 import { clientAddress, limiter, readBounded, type Limiter } from "./limits";
 
@@ -14,10 +15,11 @@ import { AddApp, addApp, allowed, approvePage, approveSubmit, cleanupOauth, list
 import { publicHandler } from "./public";
 
 const unset = <T>(schema: z.ZodType<T>): z.ZodType<T | null> => z.preprocess(value => value === undefined || value === "" ? null : value, schema.nullable());
-const Env = z.object({
+export const Env = z.object({
   DATABASE_URL: z.string().min(1, "set DATABASE_URL, e.g. postgres://orca:<pw>@infra-postgres:5432/orca?sslmode=disable"),
   PORT: z.coerce.number().int().default(8787),
-  HOST: z.string().default("0.0.0.0"),
+  HOST: z.string().default("127.0.0.1"),
+  TAILNET_SOCKET: unset(z.string()),
   MCP_PUBLIC_HOST: z.string().default("0.0.0.0"),
   CLEANUP_HOUR: z.coerce.number().int().min(0).max(23).default(4),
   S3_ENDPOINT: z.string().min(1, "set S3_ENDPOINT, e.g. http://infra-minio:9000"),
@@ -136,7 +138,7 @@ async function approveRoute(ctx: Ctx, req: Request, peer: string): Promise<Respo
 }
 
 const OPEN_ROUTES = new Map<string, (ctx: Ctx, req: Request, peer: string) => Promise<Response>>([
-  ["GET /v1/health", async () => json({ ok: true })], ["POST /v1/register", registerRoute],
+  ["GET /v1/health", async () => json({ ok: true })], ["GET /v1/server", async ctx => json({ id: await serverId(ctx.sql) })], ["POST /v1/register", registerRoute],
   ["GET /mcp-auth/approve", approveRoute], ["POST /mcp-auth/approve", approveRoute],
 ]);
 
@@ -191,13 +193,41 @@ function servePublic(env: Env, mcp: McpConfig, sql: Db, limits: Limits, log: (te
   log(`orca bubbles MCP connector on ${server.url.toString()} (public as ${mcp.publicUrl}/mcp)\n`);
 }
 
+const WATCH_MS = 30_000, WATCH_FAILURES = 4;
+
+function watchDatabase(sql: Db, log: (text: string) => void): void {
+  let failures = 0;
+  setInterval(() => {
+    sql`select 1`.then(() => { failures = 0; }, (error: unknown) => {
+      failures += 1;
+      log(`database check failed (${failures}/${WATCH_FAILURES}): ${String(error)}\n`);
+      if (failures >= WATCH_FAILURES) { log("exiting so the restart policy rejoins the network\n"); process.exit(1); }
+    });
+  }, WATCH_MS);
+}
+
+export type TailnetListen = Pick<Env, "HOST" | "PORT" | "TAILNET_SOCKET" | "PLUGIN_MAX_BYTES">;
+type Handle = (req: Request, peer: string) => Promise<Response>;
+
+export async function listenTailnet(env: TailnetListen, handle: Handle, log: (text: string) => void): Promise<{ stop: () => Promise<void> }> {
+  const common = { maxRequestBodySize: env.PLUGIN_MAX_BYTES + 1024 * 1024, error: internalError(log) };
+  if (env.TAILNET_SOCKET !== null) {
+    await rm(env.TAILNET_SOCKET, { force: true });
+    const server = Bun.serve({ ...common, unix: env.TAILNET_SOCKET, fetch: req => handle(req, "127.0.0.1") });
+    log(`orca sync server on unix:${env.TAILNET_SOCKET} (no TCP port)\n`);
+    return { stop: () => server.stop(true) };
+  }
+  const server = Bun.serve({ ...common, idleTimeout: 255, hostname: env.HOST, port: env.PORT, fetch: (req, srv) => handle(req, srv.requestIP(req)?.address ?? "unknown") });
+  log(`orca sync server on ${server.url.toString()}\n`);
+  return { stop: () => server.stop(true) };
+}
+
 async function serve(env: Env, mcp: McpConfig | null, sql: Db, blobs: BlobStore, log: (text: string) => void): Promise<number> {
   const limits = oauthLimits();
   const handle = handler(sql, blobs, env.PLUGIN_MAX_BYTES, mcp, limits);
-  const server = Bun.serve({ hostname: env.HOST, port: env.PORT, idleTimeout: 255, maxRequestBodySize: env.PLUGIN_MAX_BYTES + 1024 * 1024,
-    fetch: (req, srv) => handle(req, srv.requestIP(req)?.address ?? "unknown"), error: internalError(log) });
-  log(`orca sync server on ${server.url.toString()}\n`);
+  await listenTailnet(env, handle, log);
   if (mcp !== null) servePublic(env, mcp, sql, limits, log);
+  watchDatabase(sql, log);
   let lastCleanup = 0;
   setInterval(() => {
     if (new Date().getHours() !== env.CLEANUP_HOUR || Date.now() - lastCleanup < DAY_MS / 2) return;

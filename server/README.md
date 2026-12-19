@@ -10,11 +10,13 @@ Developer notes (storage, limits, migrations, cleanup) are in [NOTES.md](NOTES.m
 
 ## 📦 What it needs
 
-- A Dokploy **Compose** service on `dokploy-network` (isolated deployment off: the compose wires its own networks)
+- A Dokploy **Compose** service, with isolated deployment off and no Dokploy domain on it (the compose wires its own
+  networks; Dokploy would otherwise add one to `orca-sync`, which can't have its own)
 - The shared `infra-postgres`, with a database `orca`
 - The shared `infra-minio`, with a bucket `orca`
-- A Tailscale auth key (admin console → settings → keys; reusable off, pre-approved on). The compose runs its own
-  tailscale container, so the server's own `tailscale serve` isn't used for it.
+- A Tailscale auth key (admin console → settings → keys; reusable off, pre-approved on, tag `tag:orca-sync`). The
+  compose runs its own tailscale container, so the server's own `tailscale serve` isn't used for it.
+- In the tailnet policy, allow only port 443 to that tag, e.g. `{"src": ["autogroup:member"], "dst": ["tag:orca-sync:443"]}`
 
 Make the database and the bucket once, from the `0x2e82a-infra` checkout on the server:
 
@@ -46,13 +48,17 @@ Each asks for a password or secret; keep them for the next step.
    TS_AUTHKEY=tskey-auth-...
    ```
 
-   Optional: `TS_HOSTNAME` (default `orca-sync`), `PLUGIN_MAX_BYTES` (default 2 GiB per plugin), `CLEANUP_HOUR`
-   (default 4).
+   With a tagged key also `TS_EXTRA_ARGS=--advertise-tags=tag:orca-sync`. Optional: `TS_HOSTNAME` (default
+   `orca-sync`; if that name is taken tailscale makes it `orca-sync-1`), `PLUGIN_MAX_BYTES` (default 2 GiB per
+   plugin), `CLEANUP_HOUR` (default 4).
 
-3. Deploy. The `ts` container joins your tailnet as `orca-sync` and serves
-   `https://orca-sync.<tailnet>.ts.net` (port 443) to the sync server, which listens on `127.0.0.1:8787` inside that
-   container's network only. Nothing else on the server or on `dokploy-network` can reach it. In the admin console,
-   turn off key expiry for `orca-sync` so it doesn't drop off the tailnet in a few months.
+3. Deploy. The `ts` container joins your tailnet as `orca-sync` and serves `https://orca-sync.<tailnet>.ts.net`
+   (port 443) to the sync server over a unix socket the two containers share. The sync server has no TCP port, so
+   nothing on the server, on `dokploy-network` or on the tailnet reaches it except through that https address.
+   Tagged nodes don't expire; with an untagged key, turn off key expiry for `orca-sync` in the admin console.
+
+   If the `ts` container restarts on its own, the sync server notices within ~2 minutes and restarts too. After a
+   manual restart of `ts`, restart `orca-sync` as well (Dokploy: redeploy, or `docker compose restart`).
 
 ### moving from the old `tailscale serve --https 8787`
 
@@ -65,10 +71,11 @@ sudo tailscale serve --https=8787 off
 then redeploy with the new compose and on each device:
 
 ```sh
-orca sync setup https://orca-sync.tailc92ff8.ts.net --move
+orca sync setup https://orca-sync.<tailnet>.ts.net --move
 ```
 
-`--move` keeps the device's token (it checks the new address knows it); the old `:8787` URL stops working.
+`--move` keeps the device's token. It sends the token only after the new address proves it's the same server (a
+server id the device saves at setup), so a wrong URL never gets it. The old `:8787` URL stops working.
 
 ---
 
@@ -77,7 +84,7 @@ orca sync setup https://orca-sync.tailc92ff8.ts.net --move
 On each device:
 
 ```sh
-orca sync setup https://orca-sync.tailc92ff8.ts.net
+orca sync setup https://orca-sync.<tailnet>.ts.net
 orca sync
 ```
 
@@ -121,7 +128,7 @@ it's off until you set these four in the Environment tab:
 ```
 MCP_PUBLIC_PORT=8788
 MCP_PUBLIC_URL=https://bubbles.example.com
-MCP_TAILNET_URL=https://orca-sync.tailc92ff8.ts.net
+MCP_TAILNET_URL=https://orca-sync.<tailnet>.ts.net
 OWNER_LOGIN=<your tailscale login>
 ```
 
@@ -133,8 +140,9 @@ then:
    as `127.0.0.1:8788` and on `dokploy-network` as `orca-sync:8788`.
 2. in your cloudflare tunnel, add a public hostname `bubbles.example.com` → `http://localhost:8788` (cloudflared on
    the host) or `http://orca-sync:8788` (cloudflared as a container on `dokploy-network`). there's no other port it
-   could reach, the sync API isn't on that network.
-3. optional, in cloudflare: a rate-limit rule on that hostname (the server has its own limits too).
+   could reach, the sync API has no TCP port at all.
+3. in cloudflare, add a rate-limit rule on that hostname. the server has its own limits, but its per-address ones
+   key on the `Cf-Connecting-Ip` header, which anything reaching 8788 without cloudflare could fake.
 
 connect an app with the URL `https://bubbles.example.com/mcp`:
 

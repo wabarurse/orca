@@ -122,7 +122,9 @@ describe("the bubbles MCP connector: OAuth", () => {
   });
 
   test("the public port serves only the connector routes and ignores Tailscale headers", async () => {
-    for (const path of ["/v1/health", "/v1/bubbles", "/mcp-auth/approve", "/v1/apps", "/"]) expect((await publicCall(path, { headers: owner() })).status).toBe(404);
+    const id = z.object({ id: z.string() }).parse(await (await tailnetCall("/v1/server")).json()).id;
+    expect([id.startsWith("s-"), z.object({ id: z.string() }).parse(await (await tailnetCall("/v1/server")).json()).id]).toEqual([true, id]);
+    for (const path of ["/v1/health", "/v1/server", "/v1/bubbles", "/mcp-auth/approve", "/v1/apps", "/"]) expect((await publicCall(path, { headers: owner() })).status).toBe(404);
     const app = await registerApp(), { challenge } = pkce();
     const location = new URL(await approveUrl(app.id, challenge));
     const viaPublic = await publicCall(`/mcp-auth/approve${location.search}`, { headers: owner() });

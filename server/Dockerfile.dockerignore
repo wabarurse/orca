@@ -9,6 +9,7 @@
 !server/mcp.ts
 !server/tools.ts
 !server/store.ts
+!server/health.ts
 !server/migrations/*.sql
 !src/core/sync/items.ts
 !src/config/result.ts
