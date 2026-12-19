@@ -69,7 +69,7 @@ export type BubbleChoice = { kind: "new" } | { kind: "join"; id: string } | { ki
 export async function bubbleChoices(directory: string): Promise<{ options: string[]; choices: BubbleChoice[] }> {
   const { entries } = await bubbleEntries(directory);
   return {
-    options: ["New bubble", ...entries.map(e => `${e.bubble.name} · ${e.nodes} nodes · ${e.conversations.length} chats${e.here ? "" : ` · ${bubbleFolder(e.bubble)}`}`), "No bubble (no shared memory)"],
-    choices: [{ kind: "new" }, ...entries.map((e): BubbleChoice => ({ kind: "join", id: e.bubble.id })), { kind: "none" }],
+    options: ["No bubble (no shared memory)", "New bubble", ...entries.map(e => `${e.bubble.name} · ${e.nodes} nodes · ${e.conversations.length} chats${e.here ? "" : ` · ${bubbleFolder(e.bubble)}`}`)],
+    choices: [{ kind: "none" }, { kind: "new" }, ...entries.map((e): BubbleChoice => ({ kind: "join", id: e.bubble.id }))],
   };
 }
