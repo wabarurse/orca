@@ -6,7 +6,7 @@ export { baseText, BG_REPLY_MS, fillRow, noColour, pastel, railMark, selectionMa
 export { shimmer, swimming } from "./shimmer";
 export { linkAt, linkSpanAt, OPENABLE, underlineSpan, type LinkSpan } from "./links";
 export * as screens from "./screen-view";
-export { tabTitle, type Terminal } from "./term";
+export { directoryReport, tabTitle, type Terminal } from "./term";
 export { imageProtocol } from "./images";
 export { autoChannel, CHANNELS, inRex, isChannelSetting, notification, notifyChannel, passthrough, plainLine, programStatus, progress, reportsProgress, type Channel, type ChannelSetting, type Env, type ProgramStatus, type StatusKind } from "./notify";
 export { CODE_ROW, codeBlocks, renderMarkdown } from "./markdown";
