@@ -7,7 +7,7 @@ import { withStorageLock } from "../lock";
 import { REQUEST_MAX_BYTES, observe, tick, type Clock } from "./items";
 
 export type Problem = { kind: "unreachable" | "gone" | "server" | "setup"; message: string };
-export const Settings = z.object({ server: z.string(), serverId: z.string().nullable().default(null), device: z.string(), name: z.string(), token: z.string(), off: z.array(z.string()), pluginsOff: z.array(z.string()) });
+export const Settings = z.object({ server: z.string(), device: z.string(), name: z.string(), token: z.string(), off: z.array(z.string()), pluginsOff: z.array(z.string()) });
 export type Settings = z.infer<typeof Settings>;
 const ClockFile = z.object({ ms: z.number(), counter: z.number() });
 

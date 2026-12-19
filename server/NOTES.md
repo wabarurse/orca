@@ -87,12 +87,18 @@ and allow only 443 to it in the tailnet policy, e.g. `{"src": ["autogroup:member
 Dokploy domain or extra service networks (it refuses that for a `network_mode` service) or with isolated deployments
 (`packages/server/src/utils/docker/domain.ts`), so give orca-sync no domain and keep isolated deployments off. If `ts`
 restarts alone, orca-sync is left in the old namespace: `depends_on` with `restart: true` covers compose operations,
-and for a crash the server checks the database every 30 s and exits after 4 failures, so its restart policy rejoins
+and for a crash the server checks the database every 30 s (5 s timeout) and exits after 4 failures, so its restart policy rejoins
 the new namespace. After a manual `docker restart` of `ts`, restart orca-sync too.
 
-`GET /v1/server` (tailnet only, no token) returns a random id made by migration `0006` and kept in `server_meta`.
-`orca sync setup` saves it in `sync.json` (`serverId`); `--move` sends the device token to the new URL only when that
-URL returns the same id (an older `sync.json` learns it from its old URL first).
+`orca sync setup <url> --move` never sends the device token to a URL that has not shown it holds it: the device posts
+its id and a random 32-byte nonce to `POST /v1/proof` (tailnet listener, no token, register limits), the server
+answers `HMAC-SHA256(key = the stored sha256 of the token, nonce)` (`tokenProof`, `items.ts`), the device computes the
+same from its own token and only then calls `GET /v1/device` with it and saves the new URL. A server that does not
+know the device (404) or answers wrong is refused with a hint to run plain `orca sync setup <url>`. The old URL is
+never contacted, so this works after the old address is gone. The unix listener passes the peer as `unix`, so rate
+limits there key on serve's `X-Forwarded-For` (serve sets it to the real tailnet source), never `Cf-Connecting-Ip`.
+Its requests get the same 255 s idle timeout as the TCP listener (`server.timeout` per request; Bun's default is 10 s).
+The database watchdog races each `select 1` against 5 s, keeps one check in flight, and counts a timeout as a failure.
 
 It starts only when `MCP_PUBLIC_PORT`, `MCP_PUBLIC_URL`, `MCP_TAILNET_URL` and `OWNER_LOGIN` are all set (half a
 config is a startup error). The public listener serves only `/mcp`, `/register`, `/authorize`, `/token`, `/revoke`

@@ -5,11 +5,12 @@ import { describeOwner, lockOwner, tryStorageLock } from "../lock";
 import { forgetRetiredMisc, listBubbles, miscBubble, readBubble, removeBubbleShared, retiredMisc } from "../bubbles";
 import { saveBackup, type Saved } from "./backup";
 import { scopeLabel, type Counts, type Progress, type ScopeResult } from "./events";
-import { AddedApp, App, BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Me, Registered, REQUEST_MAX_BYTES, ServerInfo, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
+import { AddedApp, App, BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Me, Proof, Registered, REQUEST_MAX_BYTES, SCOPE, SyncResponse, tokenProof, tokenSha256, USER_SCOPE, wins, type Item } from "./items";
 import { applyItems, localItems, syncsKey, type LocalItem } from "./local";
 import { loadManifest, removeManifest, saveManifest, stampPending, type Known, type Manifest } from "./manifest";
 import { syncPlugins, type PendingPlugin } from "./plugins";
 import { call, formatDuration, readSettings, saveSettings, settingsFile, syncLock, type Problem, type Settings } from "./transport";
+import { randomBytes } from "node:crypto";
 import { rm } from "node:fs/promises";
 
 export { readSettings, saveSettings, serverProblem, syncLock, type Problem, type Settings } from "./transport";
@@ -21,47 +22,44 @@ export type SyncReport = { scopes: ScopeResult[]; plugins: PendingPlugin[]; uplo
 export type SetUp = { settings: Settings; registered: boolean };
 const Health = z.object({ ok: z.literal(true) });
 
-async function serverIdAt(server: string): Promise<string | null> {
-  const info = await call(null, server, "GET", "/v1/server", null, ServerInfo, 10_000);
-  return info.ok ? info.data.id : null;
+async function provesToken(old: Settings, server: string): Promise<Result<null, Problem>> {
+  const nonce = randomBytes(32).toString("hex");
+  const answer = await call(null, server, "POST", "/v1/proof", { device: old.device, nonce }, Proof, 10_000);
+  const fallback = `run orca sync setup ${server} without --move to register this device there`;
+  if (!answer.ok) return fail({ kind: "setup", message: `${server} could not show it knows this device (${answer.error.message}), so its token was not sent; ${fallback}` });
+  if (answer.data.proof !== tokenProof(tokenSha256(old.token), nonce)) return fail({ kind: "setup", message: `${server} does not hold this device's token, so it was not sent; ${fallback}` });
+  return ok(null);
 }
 
-async function sameServer(old: Settings, server: string, id: string | null): Promise<Result<null, Problem>> {
-  const known = old.serverId ?? await serverIdAt(old.server);
-  if (known !== null && id !== null && known === id) return ok(null);
-  const why = known === null ? `the id of ${old.server} is unknown (it is unreachable or too old)` : id === null ? `${server} gives no server id` : `${server} is a different server`;
-  return fail({ kind: "setup", message: `${why}, so this device's token was not sent; run orca sync setup ${server} without --move to register there` });
-}
-
-async function keepToken(old: Settings, server: string, id: string | null, move: boolean): Promise<Result<Settings | null, Problem>> {
+async function keepToken(old: Settings, server: string, move: boolean): Promise<Result<Settings | null, Problem>> {
   if (move) {
-    const same = await sameServer(old, server, id);
-    if (!same.ok) return same;
+    const proven = await provesToken(old, server);
+    if (!proven.ok) return proven;
   }
   const me = await call(old, server, "GET", "/v1/device", null, Me, 10_000);
   if (me.ok && me.data.device === old.device) {
-    const kept = { ...old, server, serverId: id ?? old.serverId };
-    if (JSON.stringify(kept) !== JSON.stringify(old)) await saveSettings(kept);
+    const kept = { ...old, server };
+    if (old.server !== server) await saveSettings(kept);
     return ok(kept);
   }
   if (!move) return ok(null);
-  return fail({ kind: "setup", message: me.ok ? `${server} does not know this device's token; run orca sync setup ${server} without --move to register it` : `checking this device's token at ${server}: ${me.error.message}` });
+  return fail({ kind: "setup", message: me.ok ? `${server} answers for another device; run orca sync setup ${server} without --move` : `checking this device's token at ${server}: ${me.error.message}` });
 }
 
 export async function setup(url: string, name: string, move: boolean): Promise<Result<SetUp, Problem>> {
   const server = url.trim().replace(/\/+$/, "");
   const health = await call(null, server, "GET", "/v1/health", null, Health, 10_000);
   if (!health.ok) return fail({ kind: health.error.kind, message: `${server} is not an orca sync server or is unreachable: ${health.error.message}` });
-  const old = await readSettings(), id = await serverIdAt(server);
+  const old = await readSettings();
   if (move && old === null) return fail({ kind: "setup", message: "this device has no sync token to move; run orca sync setup without --move" });
   if (old !== null && (old.server === server || move)) {
-    const kept = await keepToken(old, server, id, move);
+    const kept = await keepToken(old, server, move);
     if (!kept.ok) return kept;
     if (kept.data !== null) return ok({ settings: kept.data, registered: false });
   }
   const added = await call(null, server, "POST", "/v1/register", { name }, Registered, 15_000);
   if (!added.ok) return added;
-  const settings: Settings = { server, serverId: id, device: added.data.device, name: added.data.name, token: added.data.token, off: old?.off ?? [], pluginsOff: old?.pluginsOff ?? [] };
+  const settings: Settings = { server, device: added.data.device, name: added.data.name, token: added.data.token, off: old?.off ?? [], pluginsOff: old?.pluginsOff ?? [] };
   await saveSettings(settings);
   return ok({ settings, registered: true });
 }

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { z } from "zod";
 
 export const SCOPE = /^(?:bubble-[a-f0-9]{8}|user)$/;
@@ -43,7 +43,11 @@ export const PutPluginReply = z.object({ result: z.enum(["stored", "older", "mis
 export const PluginFiles = z.object({ files: z.array(BundleFile).max(MAX_BUNDLE_FILES) });
 export const Register = z.object({ name: z.string().regex(DEVICE_NAME) });
 export const Registered = z.object({ device: z.string().regex(DEVICE), name: z.string(), token: z.string() });
-export const ServerInfo = z.object({ id: z.string().min(1) });
+export const NONCE = /^[a-f0-9]{64}$/;
+export const ProofRequest = z.object({ device: z.string().regex(DEVICE), nonce: z.string().regex(NONCE) });
+export const Proof = z.object({ proof: z.string().regex(/^[a-f0-9]{64}$/) });
+export const tokenProof = (tokenSha256: string, nonce: string): string => createHmac("sha256", tokenSha256).update(nonce).digest("hex");
+export const tokenSha256 = (token: string): string => createHash("sha256").update(token).digest("hex");
 export const Me = z.object({ device: z.string().regex(DEVICE), name: z.string() });
 
 export function deviceName(host: string): string {

@@ -5,7 +5,7 @@ import { paths } from "../../config";
 import { runSync } from "../../cli/sync";
 import { tempHome } from "../../test/home";
 import { setup } from "./client";
-import { deviceName } from "./items";
+import { deviceName, ProofRequest, tokenProof, tokenSha256 } from "./items";
 import { readSettings, saveSettings } from "./transport";
 
 type Fake = { url: string; registered: string[]; tokensSeen: string[]; stop: () => void };
@@ -18,14 +18,21 @@ function registerFake(body: unknown, registered: string[], tokens: Map<string, {
   return Response.json({ device, name, token });
 }
 
-function fakeServer(healthy: boolean): Fake {
-  const registered: string[] = [], tokensSeen: string[] = [], tokens = new Map<string, { device: string; name: string }>(), id = `s-${crypto.randomUUID()}`;
+function proveFake(body: unknown, tokens: Map<string, { device: string; name: string }>, liar: boolean): Response {
+  const parsed = ProofRequest.safeParse(body);
+  const token = parsed.success ? [...tokens].find(([, known]) => known.device === parsed.data.device)?.[0] ?? null : null;
+  if (!parsed.success || (token === null && !liar)) return new Response("no such device", { status: 404 });
+  return Response.json({ proof: liar || token === null ? tokenProof(tokenSha256("guess"), parsed.data.nonce) : tokenProof(tokenSha256(token), parsed.data.nonce) });
+}
+
+function fakeServer(healthy: boolean, liar = false): Fake {
+  const registered: string[] = [], tokensSeen: string[] = [], tokens = new Map<string, { device: string; name: string }>();
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async req => {
     const path = new URL(req.url).pathname;
     const auth = req.headers.get("authorization");
     if (auth !== null) tokensSeen.push(auth);
     if (path === "/v1/health") return healthy ? Response.json({ ok: true }) : new Response("not found", { status: 404 });
-    if (path === "/v1/server") return Response.json({ id });
+    if (path === "/v1/proof" && req.method === "POST") return proveFake(await req.json(), tokens, liar);
     if (path === "/v1/register" && req.method === "POST") return registerFake(await req.json(), registered, tokens);
     const known = tokens.get(/^Bearer (\S+)$/.exec(req.headers.get("authorization") ?? "")?.[1] ?? "");
     if (path === "/v1/device" && known !== undefined) return Response.json(known);
@@ -61,26 +68,25 @@ describe("orca sync setup", () => {
     } finally { first.stop(); second.stop(); }
   });
 
-  test("--move keeps the device's token when the same server answers at a new address, and refuses a server that does not know it", async () => {
-    const fake = fakeServer(true), other = fakeServer(true);
+  test("--move keeps the token only after the new address proves it holds it (old address gone), and never sends it to a server that cannot", async () => {
+    const fake = fakeServer(true), other = fakeServer(true), liar = fakeServer(true, true);
     try {
       expect((await setup(fake.url, "desk", false)).ok).toBe(true);
-      const before = await readSettings();
+      const first = await readSettings();
+      if (first === null) throw new Error("no settings");
+      await saveSettings({ ...first, server: "https://gone.invalid:8787" });
       const newAddress = fake.url.replace("127.0.0.1", "localhost");
       const moved = await setup(newAddress, "desk", true);
       expect(moved.ok && !moved.data.registered).toBe(true);
-      expect(await readSettings()).toEqual(before === null ? null : { ...before, server: newAddress });
-      expect(before?.serverId?.startsWith("s-")).toBe(true);
+      expect(await readSettings()).toEqual({ ...first, server: newAddress });
       expect(fake.registered).toEqual(["desk"]);
-      const refused = await setup(other.url, "desk", true);
-      expect(refused.ok ? "" : refused.error.message).toContain("different server");
-      expect([other.registered, other.tokensSeen]).toEqual([[], []]);
+      for (const stranger of [other, liar]) {
+        const refused = await setup(stranger.url, "desk", true);
+        expect(refused.ok ? "" : refused.error.message).toContain("without --move");
+        expect([stranger.registered, stranger.tokensSeen]).toEqual([[], []]);
+      }
       expect((await readSettings())?.server).toBe(newAddress);
-      const current = await readSettings();
-      if (current !== null) await saveSettings({ ...current, serverId: null });
-      const learned = await setup(fake.url, "desk", true);
-      expect(learned.ok && learned.data.settings.serverId).toBe(before?.serverId ?? "");
-    } finally { fake.stop(); other.stop(); }
+    } finally { fake.stop(); other.stop(); liar.stop(); }
   });
 
   test("a URL that is not a sync server saves nothing", async () => {

@@ -2,12 +2,12 @@ import { SQL } from "bun";
 import { rm } from "node:fs/promises";
 import { z } from "zod";
 import { fail, ok, parseJson, type Result } from "../src/config/result";
-import { BLOB, BUNDLE_LIST_MAX_BYTES, MISC_ID, PLUGIN, PLUGIN_HASH, PutPlugin, Register, REQUEST_MAX_BYTES, SCOPE, SyncRequest } from "../src/core/sync/items";
+import { BLOB, BUNDLE_LIST_MAX_BYTES, MISC_ID, PLUGIN, PLUGIN_HASH, ProofRequest, PutPlugin, Register, REQUEST_MAX_BYTES, SCOPE, SyncRequest } from "../src/core/sync/items";
 import { s3Blobs, type BlobStore } from "./blobs";
 import {
-  addBlob, authenticate, serverId, cleanup, deleteBubble, findBlob, listBubbles, listDevices, listPlugins, migrate, pluginFiles, putPlugin, register, revokeDevice, syncBubble, type Db, type Device,
+  addBlob, authenticate, cleanup, deviceProof, deleteBubble, findBlob, listBubbles, listDevices, listPlugins, migrate, pluginFiles, putPlugin, register, revokeDevice, syncBubble, type Db, type Device,
 } from "./db";
-import { clientAddress, limiter, readBounded, type Limiter } from "./limits";
+import { clientAddress, limiter, readBounded, UNIX_PEER, type Limiter } from "./limits";
 
 export { clientAddress };
 import { MCP_BODY_MAX } from "./mcp";
@@ -131,6 +131,14 @@ const ROUTES = new Map<string, Route>([
   ["PUT /v1/plugins/:/:", putPluginRoute], ["GET /v1/plugins/:/:", getPluginRoute], ["PUT /v1/blobs/:", putBlobRoute], ["GET /v1/blobs/:", getBlobRoute],
 ]);
 
+async function proofRoute(ctx: Ctx, req: Request, peer: string): Promise<Response> {
+  if (!ctx.registerIp.allow(clientAddress(req, peer)) || !ctx.registerAll.allow("all")) return problem(429, "too many tries; wait a few minutes");
+  const input = await body(req, ProofRequest, REGISTER_BODY_MAX);
+  if (!input.ok) return input.error;
+  const proof = await deviceProof(ctx.sql, input.data.device, input.data.nonce);
+  return proof === null ? problem(404, "no active device with that id") : json({ proof });
+}
+
 async function approveRoute(ctx: Ctx, req: Request, peer: string): Promise<Response> {
   if (ctx.mcp === null) return problem(404, "the MCP connector is off on this server");
   if (!allowed(ctx.limits.approve, clientAddress(req, peer))) return problem(429, "too many tries; wait a few minutes");
@@ -138,7 +146,7 @@ async function approveRoute(ctx: Ctx, req: Request, peer: string): Promise<Respo
 }
 
 const OPEN_ROUTES = new Map<string, (ctx: Ctx, req: Request, peer: string) => Promise<Response>>([
-  ["GET /v1/health", async () => json({ ok: true })], ["GET /v1/server", async ctx => json({ id: await serverId(ctx.sql) })], ["POST /v1/register", registerRoute],
+  ["GET /v1/health", async () => json({ ok: true })], ["POST /v1/proof", proofRoute], ["POST /v1/register", registerRoute],
   ["GET /mcp-auth/approve", approveRoute], ["POST /mcp-auth/approve", approveRoute],
 ]);
 
@@ -193,14 +201,26 @@ function servePublic(env: Env, mcp: McpConfig, sql: Db, limits: Limits, log: (te
   log(`orca bubbles MCP connector on ${server.url.toString()} (public as ${mcp.publicUrl}/mcp)\n`);
 }
 
-const WATCH_MS = 30_000, WATCH_FAILURES = 4;
+const WATCH_MS = 30_000, WATCH_FAILURES = 4, WATCH_TIMEOUT_MS = 5000, IDLE_SECONDS = 255;
+
+export async function databaseAnswers(sql: Db, timeoutMs: number): Promise<boolean> {
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const late = new Promise<boolean>(resolve => { timers.push(setTimeout(() => { resolve(false); }, timeoutMs)); });
+  const answered = sql`select 1`.then(() => true, () => false);
+  const result = await Promise.race([answered, late]);
+  for (const timer of timers) clearTimeout(timer);
+  return result;
+}
 
 function watchDatabase(sql: Db, log: (text: string) => void): void {
-  let failures = 0;
+  let failures = 0, checking = false;
   setInterval(() => {
-    sql`select 1`.then(() => { failures = 0; }, (error: unknown) => {
-      failures += 1;
-      log(`database check failed (${failures}/${WATCH_FAILURES}): ${String(error)}\n`);
+    if (checking) return;
+    checking = true;
+    void databaseAnswers(sql, WATCH_TIMEOUT_MS).then(alive => {
+      checking = false;
+      failures = alive ? 0 : failures + 1;
+      if (!alive) log(`database check failed or took over ${WATCH_TIMEOUT_MS / 1000} s (${failures}/${WATCH_FAILURES})\n`);
       if (failures >= WATCH_FAILURES) { log("exiting so the restart policy rejoins the network\n"); process.exit(1); }
     });
   }, WATCH_MS);
@@ -213,11 +233,11 @@ export async function listenTailnet(env: TailnetListen, handle: Handle, log: (te
   const common = { maxRequestBodySize: env.PLUGIN_MAX_BYTES + 1024 * 1024, error: internalError(log) };
   if (env.TAILNET_SOCKET !== null) {
     await rm(env.TAILNET_SOCKET, { force: true });
-    const server = Bun.serve({ ...common, unix: env.TAILNET_SOCKET, fetch: req => handle(req, "127.0.0.1") });
+    const server = Bun.serve({ ...common, unix: env.TAILNET_SOCKET, fetch: (req, srv) => { srv.timeout(req, IDLE_SECONDS); return handle(req, UNIX_PEER); } });
     log(`orca sync server on unix:${env.TAILNET_SOCKET} (no TCP port)\n`);
     return { stop: () => server.stop(true) };
   }
-  const server = Bun.serve({ ...common, idleTimeout: 255, hostname: env.HOST, port: env.PORT, fetch: (req, srv) => handle(req, srv.requestIP(req)?.address ?? "unknown") });
+  const server = Bun.serve({ ...common, idleTimeout: IDLE_SECONDS, hostname: env.HOST, port: env.PORT, fetch: (req, srv) => handle(req, srv.requestIP(req)?.address ?? "unknown") });
   log(`orca sync server on ${server.url.toString()}\n`);
   return { stop: () => server.stop(true) };
 }

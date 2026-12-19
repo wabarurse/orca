@@ -57,7 +57,7 @@ Each asks for a password or secret; keep them for the next step.
    nothing on the server, on `dokploy-network` or on the tailnet reaches it except through that https address.
    Tagged nodes don't expire; with an untagged key, turn off key expiry for `orca-sync` in the admin console.
 
-   If the `ts` container restarts on its own, the sync server notices within ~2 minutes and restarts too. After a
+   If the `ts` container restarts on its own, the sync server notices within ~2-3 minutes and restarts too. After a
    manual restart of `ts`, restart `orca-sync` as well (Dokploy: redeploy, or `docker compose restart`).
 
 ### moving from the old `tailscale serve --https 8787`
@@ -74,8 +74,10 @@ then redeploy with the new compose and on each device:
 orca sync setup https://orca-sync.<tailnet>.ts.net --move
 ```
 
-`--move` keeps the device's token. It sends the token only after the new address proves it's the same server (a
-server id the device saves at setup), so a wrong URL never gets it. The old `:8787` URL stops working.
+`--move` keeps the device's token. It sends the token only after the new address proves it already holds it (it
+answers a random challenge with a key derived from the token), so a wrong URL never gets it, and the old address
+doesn't need to be up. If a device refuses to move, run `orca sync setup <new url>` without `--move`: it registers
+again, and you can revoke the old entry with `bun server/main.ts device revoke <name>`.
 
 ---
 

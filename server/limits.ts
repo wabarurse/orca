@@ -40,8 +40,10 @@ export async function readBounded(req: Request, max: number): Promise<Result<str
 
 const PROXY_PEER = /^(?:::ffff:)?(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)\d{1,3}\.\d{1,3}(?:\.\d{1,3})?$|^::1$/;
 
+export const UNIX_PEER = "unix";
+
 export function clientAddress(req: Request, peer: string): string {
-  if (!PROXY_PEER.test(peer)) return peer;
+  if (peer !== UNIX_PEER && !PROXY_PEER.test(peer)) return peer;
   const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "";
   return forwarded === "" ? peer : forwarded;
 }

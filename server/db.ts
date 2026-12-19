@@ -4,7 +4,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, ok, type Result } from "../src/config/result";
-import { BATCH_BYTES, BundleFile, ITEM_MAX_BYTES, MAX_CHANGES, SKEW_MS, TOMBSTONE_DAYS, bundleHash, bundleProblem, stampMs, type BubbleRow, type Item, type SyncResponse } from "../src/core/sync/items";
+import { BATCH_BYTES, BundleFile, ITEM_MAX_BYTES, MAX_CHANGES, SKEW_MS, TOMBSTONE_DAYS, bundleHash, bundleProblem, stampMs, tokenProof, type BubbleRow, type Item, type SyncResponse } from "../src/core/sync/items";
 import type { BlobStore } from "./blobs";
 
 export type Db = SQL;
@@ -43,9 +43,9 @@ export async function migrate(sql: Db, dir = MIGRATIONS_DIR): Promise<string[]> 
   return applied;
 }
 
-export async function serverId(sql: Db): Promise<string> {
-  const [found] = await rows(z.object({ value: z.string() }), sql`select value from server_meta where key = 'server_id'`);
-  return found?.value ?? "";
+export async function deviceProof(sql: Db, device: string, nonce: string): Promise<string | null> {
+  const [found] = await rows(z.object({ token_sha256: z.string() }), sql`select token_sha256 from devices where id = ${device} and revoked_at is null`);
+  return found === undefined ? null : tokenProof(found.token_sha256, nonce);
 }
 
 export async function authenticate(sql: Db, token: string): Promise<Device | null> {

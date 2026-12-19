@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { memoryNodes, MISC, miscBubble, pageIndex, pageContent, readBubble } from "../src/core/bubbles";
-import { MISC_ID } from "../src/core/sync/items";
+import { MISC_ID, tokenProof, tokenSha256 } from "../src/core/sync/items";
 import { setup, silent, syncAll } from "../src/core/sync/client";
 import type { BlobStore } from "./blobs";
 import { setBehavior } from "../src/core/bubbles/behavior";
@@ -122,9 +122,12 @@ describe("the bubbles MCP connector: OAuth", () => {
   });
 
   test("the public port serves only the connector routes and ignores Tailscale headers", async () => {
-    const id = z.object({ id: z.string() }).parse(await (await tailnetCall("/v1/server")).json()).id;
-    expect([id.startsWith("s-"), z.object({ id: z.string() }).parse(await (await tailnetCall("/v1/server")).json()).id]).toEqual([true, id]);
-    for (const path of ["/v1/health", "/v1/server", "/v1/bubbles", "/mcp-auth/approve", "/v1/apps", "/"]) expect((await publicCall(path, { headers: owner() })).status).toBe(404);
+    const device = z.object({ device: z.string(), token: z.string() }).parse(await (await tailnetCall("/v1/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "proof" }) })).json());
+    const nonce = "ab".repeat(32), ask = (body: object): Promise<Response> => tailnetCall("/v1/proof", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect(await (await ask({ device: device.device, nonce })).json()).toEqual({ proof: tokenProof(tokenSha256(device.token), nonce) });
+    expect((await ask({ device: "d-ffffffff", nonce })).status).toBe(404);
+    expect((await ask({ device: device.device, nonce: "short" })).status).toBe(400);
+    for (const path of ["/v1/health", "/v1/proof", "/v1/bubbles", "/mcp-auth/approve", "/v1/apps", "/"]) expect((await publicCall(path, { headers: owner() })).status).toBe(404);
     const app = await registerApp(), { challenge } = pkce();
     const location = new URL(await approveUrl(app.id, challenge));
     const viaPublic = await publicCall(`/mcp-auth/approve${location.search}`, { headers: owner() });

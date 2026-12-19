@@ -4,7 +4,8 @@ import type { BlobStore } from "./blobs";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clientAddress, Env, handler, listenTailnet } from "./main";
+import { UNIX_PEER } from "./limits";
+import { clientAddress, databaseAnswers, Env, handler, listenTailnet } from "./main";
 
 const blobs: BlobStore = { put: async () => { throw new Error("unused"); }, stream: () => new ReadableStream(), remove: async () => undefined };
 const unreachableDb = (): SQL => new SQL("postgres://orca:x@127.0.0.1:1/orca?sslmode=disable");
@@ -68,6 +69,32 @@ describe("the tailnet listener on a unix socket", () => {
       await listening.stop();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("a request that stays silent for over 10 s still gets its answer over the socket", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "orca-sock-")), socket = join(dir, "slow.sock");
+    const slow = async (): Promise<Response> => { await Bun.sleep(10_500); return new Response("done"); };
+    const listening = await listenTailnet({ HOST: "127.0.0.1", PORT: 0, TAILNET_SOCKET: socket, PLUGIN_MAX_BYTES: 1024 }, slow, () => undefined);
+    try {
+      expect(await fetch("http://localhost/slow", { unix: socket }).then(res => res.text(), (error: unknown) => String(error))).toBe("done");
+    } finally {
+      await listening.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("on the socket the rate-limit address is serve's X-Forwarded-For, never a client-sent Cf-Connecting-Ip", () => {
+    const req = new Request("http://orca.test/", { headers: { "x-forwarded-for": "100.64.0.9", "cf-connecting-ip": "1.2.3.4" } });
+    expect(clientAddress(req, UNIX_PEER)).toBe("100.64.0.9");
+  });
+
+  test("the database check gives up after its timeout when the database never answers", async () => {
+    const silent = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: () => undefined } });
+    const sql = new SQL(`postgres://orca:x@127.0.0.1:${silent.port}/orca?sslmode=disable`);
+    const started = Date.now();
+    expect(await databaseAnswers(sql, 300)).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2000);
+    silent.stop(true);
   });
 
   test("the code default binds the TCP listener to loopback only", () => {
