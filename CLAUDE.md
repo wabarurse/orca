@@ -125,6 +125,9 @@ What the core is:
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% (~50k verbatim tail). Everything compaction replaces is archived in `archive.sqlite`; `memory search`
   finds it. Bubbles share memory nodes, notebook pages, behavior lines and plugin switches.
+  A chat without a bubble (the picker's "misc (no project)", Esc on first open, headless, never chosen) joins the one
+  `misc` bubble of the home (`miscBubble`, `src/core/bubbles/store.ts`; its id is in `bubbles/misc.json`); old
+  no-bubble chats move there when opened (`settleBubble`: TUI header poll, daemon start, headless).
 - Sync (`src/core/sync/`, `src/cli/sync.ts`, `server/`): `orca sync` pushes and pulls each bubble and the user's
   `system-prompt.md` (scope `user`; behavior lines are bubble-only) with a self-hosted server, one item at a time (memory entry,
   node head, page, behavior line, plugin switch, bubble name); the later hybrid-clock stamp wins, deletes are

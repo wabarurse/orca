@@ -22,8 +22,8 @@ import { write } from "./write";
 import { behaviorTool } from "./behavior";
 import { memory } from "./memory";
 import { subagent } from "./subagent";
-import { createConversation } from "../conversations";
-import { leaveBubbles } from "../bubbles";
+import { createConversation, readConversation } from "../conversations";
+import { joinMisc, readBubble } from "../bubbles";
 import { ensureBuiltinSkills } from "../builtin-skills";
 
 describe("the bash guard", () => {
@@ -356,14 +356,16 @@ describe("the skill tool", () => {
 describe("the behavior tool", () => {
   const home = tempHome("behavior");
 
-  test("a chat without a bubble keeps no behavior lines and is pointed to orca prompt add", async () => {
+  test("a chat that chose no bubble keeps its behavior lines in the misc bubble", async () => {
     const chat = await createConversation(home.path(), "solo");
-    expect((await leaveBubbles(chat.id)).ok).toBe(true);
+    expect((await joinMisc(chat.id)).ok).toBe(true);
     const ctx: ToolContext = { conversation: chat.id, agent: "orchestrator", role: "orchestrator", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
       callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
       runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
-    await expect(behaviorTool.run({ action: "list" }, ctx)).rejects.toThrow("orca prompt add");
-    await expect(behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).rejects.toThrow("orca prompt add");
+    expect(await behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).toContain("saved behavior k");
+    const meta = await readConversation(chat.id);
+    expect((meta === null || meta.bubble === null ? null : await readBubble(meta.bubble))?.name).toBe("misc");
+    expect(await behaviorTool.run({ action: "list" }, ctx)).toContain("a rule");
   });
 });
 
