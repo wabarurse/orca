@@ -17,7 +17,7 @@ import { SKILL_BYTES, skill } from "./skill";
 import type { AgentListing, ToolContext } from "./registry";
 import { inbox } from "./inbox";
 import { pending } from "../inbox";
-import { newRun, writeRun, type RunRecord } from "../runner/runs";
+import { forgetRun, newRun, writeRun, type RunRecord } from "../runner/runs";
 import { write } from "./write";
 import { behaviorTool } from "./behavior";
 import { memory } from "./memory";
@@ -494,5 +494,13 @@ describe("the inbox tool", () => {
     const last: [string, string][] = [["crashed", "running"], ["killed", "reported"], ["unstarted", "starting"]];
     for (const [branch, state] of last)
       expect(await send(chat.id, `worker-${branch}`)).toEqual({ result: queuedFor(branch, `no live process, last state ${state}`), queued: ["worker-sender: are you there"] });
+  });
+
+  test("a message to an agent whose record orca clean removed is queued like one to an ended agent, naming its branch", async () => {
+    const chat = await createConversation(home.path(), "cleaned");
+    await writeRun({ ...newRun({ conversation: chat.id, agent: "worker-feat-old", role: "worker", bundle: "worker", branch: "feat/old", runner: "plain" }), state: "exited", endedAt: ENDED });
+    expect(await forgetRun(chat.id, "worker-feat-old", async () => true, [])).toBe(true);
+    const result = await send(chat.id, "worker-feat-old");
+    expect(result.result).toBe("queued for worker-feat-old, which is not running (ended; orca clean removed its old transcript and record): it reads the message only when subagent spawn on its branch feat/old continues it");
   });
 });

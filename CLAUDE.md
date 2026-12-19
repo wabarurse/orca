@@ -54,6 +54,23 @@ bun run check && bun run lint && bun test
 
 `orca pull` fast-forwards the clone to origin/main, rebuilds, reinstalls and hands running daemons over;
 `orca clean --preview` scans once and saves the plan (`.runtime/clean-plan.json`, valid 15 min, same home) and lists it; `orca clean` asks and then applies exactly that plan, re-checking each item (still there, same stamp, nothing live in it) and keeping what changed, and scans itself only without a fresh plan. The scan reads files synchronously, runs retention in a short-lived in-process plugin host only for chats whose enabled plugins keep something (never an `orca host` per chat), and writes nothing but the plan.
+Chats are rarely deleted, so what grows is picked up by age, in live chats too (`src/core/clean-agents.ts`): a
+finished worker's worktree goes with `git worktree remove` + prune when no agent of that branch runs or has mail,
+its agents ended 7 days ago or more, it is git-clean, its only ignored files (`status --ignored=matching`) sit in
+rebuildable folders (`REGENERABLE`: node_modules, dist, build, .next, target, .venv, __pycache__, .turbo, coverage),
+and its HEAD is in the default branch (local or `origin/`) or its upstream is gone (no fetch, no `gh`); a
+zero-commit branch counts as merged. Dirty trees, other ignored files and unmerged ones are kept with the reason.
+The recheck and the removal hold the owners' run-record locks, and a spawn re-runs `workspaceFor` after `beginRun`
+when its cwd vanished. A finished agent's transcripts (rotated ones too), log and run record go after 30 idle days
+when it has no undelivered message and its branch is merged, gone or deleted (`branchFate` fails closed: a missing
+folder or any git error keeps them; only git's "not a git repository" counts as no checkout), checked again at
+apply; never the orchestrator's. The name and branch are added to `runs/cleaned.txt`, so `agentNames` still knows
+it (the chat view keeps hiding its reports) and `inbox` answers like for an ended agent; a respawn starts fresh,
+on the default model. The plan also holds `suggestions` that are never applied (`src/core/clean-suggest.ts`): the
+five largest chats (folder + worktrees, 10 MB or more; sizes measured once per scan) and the five longest idle
+(30 days or more), none with a running agent or a live daemon, each with `orca delete --conversation <id>`, plus
+kept worktrees of finished workers. The preview and the question before `orca clean` show them. Clean runs only
+when the user runs it.
 
 Coming from orca2 (home `~/.orca2`, binary `orca2`): stop every orca2 chat and agent, then `bun run migrate-home
 --dry-run` and `bun run migrate-home`. It renames `~/.orca2` to `~/.orca` only when `~/.orca` does not exist,
