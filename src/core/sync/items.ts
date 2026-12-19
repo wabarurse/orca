@@ -4,6 +4,7 @@ import { z } from "zod";
 export const SCOPE = /^(?:bubble-[a-f0-9]{8}|user)$/;
 export const USER_SCOPE = "user";
 export const DEVICE = /^d-[a-f0-9]{8}$/;
+export const DEVICE_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const PLUGIN = /^[a-z][a-z0-9-]{0,39}$/;
 export const PLUGIN_HASH = /^[a-f0-9]{16}$/;
 export const STAMP = /^\d{13}:\d{6}:d-[a-f0-9]{8}$/;
@@ -40,7 +41,14 @@ export type BundleFile = z.infer<typeof BundleFile>;
 export const PutPlugin = z.object({ stamp: z.string().regex(STAMP), files: z.array(BundleFile).min(1).max(MAX_BUNDLE_FILES) });
 export const PutPluginReply = z.object({ result: z.enum(["stored", "older", "missing"]), missing: z.array(z.string().regex(BLOB)) });
 export const PluginFiles = z.object({ files: z.array(BundleFile).max(MAX_BUNDLE_FILES) });
-export const Paired = z.object({ device: z.string().regex(DEVICE), name: z.string(), token: z.string() });
+export const Register = z.object({ name: z.string().regex(DEVICE_NAME) });
+export const Registered = z.object({ device: z.string().regex(DEVICE), name: z.string(), token: z.string() });
+export const Me = z.object({ device: z.string().regex(DEVICE), name: z.string() });
+
+export function deviceName(host: string): string {
+  const name = (host.split(".")[0] ?? "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+/, "").slice(0, 32).replace(/-+$/, "");
+  return DEVICE_NAME.test(name) ? name : "device";
+}
 
 export const hashText = (text: string | null): string => text === null ? "" : createHash("sha256").update(text).digest("hex").slice(0, 32);
 

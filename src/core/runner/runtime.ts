@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
 import { emitCore } from "../events";
 import { fail, loadConfig, ok, parseJson, paths, saveConfig, type Result } from "../../config";
@@ -104,6 +105,10 @@ export async function showAgent(conversation: string, agent: string): Promise<st
   return plan.data.kind === "shown" ? plan.data.note : `${agent} runs in ${run.runner}; the user attaches with Enter on its Agents row`;
 }
 
+async function workspaceStill(conversation: string, directory: string, branch: string, cwd: string): Promise<string> {
+  return existsSync(cwd) ? cwd : settled(await workspaceFor(conversation, directory, branch));
+}
+
 export function runtimeFor(conversation: string, self: string, confirm: (question: string) => Promise<boolean>): Runtime {
   return {
     async spawn(request: SpawnRequest): Promise<Spawned> {
@@ -126,11 +131,12 @@ export function runtimeFor(conversation: string, self: string, confirm: (questio
       const available = await runnerNames(conversation);
       if (request.runner !== null && !available.includes(request.runner)) throw new Error(`unknown runner ${request.runner}; this bubble has ${available.join(", ")}`);
       if (wanted.model !== null || wanted.effort !== null) settled(await checkAgentModel(conversation, chosen));
-      const cwd = settled(await workspaceFor(conversation, meta.directory, request.branch));
+      let cwd = settled(await workspaceFor(conversation, meta.directory, request.branch));
       await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
       const record = { ...newRun({ conversation, agent, role: shape.bundle.role, bundle: shape.bundle.name, branch: request.branch, runner: request.runner ?? (await selectedRunner(conversation)).name }), ...chosen };
       const begun = await beginRun(record);
       if (begun.run !== record.run) return { ...toInfo(begun), state: "running", delivered: true };
+      cwd = await workspaceStill(conversation, meta.directory, request.branch, cwd);
       const started = settled(await launch(record, cwd, ["--bundle", shape.bundle.name, "--branch", request.branch, "--cwd", cwd, ...(request.fresh ? ["--fresh"] : [])]));
       return { ...toInfo(started), delivered: false };
     },

@@ -10,7 +10,7 @@ import { contextLine } from "./app";
 import type { Key, screens } from "./components";
 import { linkAt, linkSpanAt, underlineSpan } from "./components/links";
 import { autoChannel, isChannelSetting, notification, notifyChannel, passthrough, plainLine, programStatus, progress, reportsProgress } from "./components/notify";
-import { renderMarkdown } from "./components/markdown";
+import { CODE_ROW, codeBlocks, renderMarkdown } from "./components/markdown";
 import { swimming, WAVE_MS } from "./components/shimmer";
 import { wordWrap } from "./components/text";
 import { Display } from "./otui/display";
@@ -124,24 +124,60 @@ describe("drawing the chat", () => {
     await setup.dispose();
   });
 
-  test("a code block has no gutter glyphs, a long line wraps on screen, and selecting across the wrap copies it as one line", async () => {
+  test("a code block has a bar on its left that a drag never copies, a long line wraps beside the bar, and selecting across the wrap copies it as one line", async () => {
     const long = "rm -rf /Applications/Tourbillon.app && cp -R ~/Documents/github/tourbillon/build/Tourbillon.app /Applications/";
     const rows = renderMarkdown(`run:\n\n\`\`\`sh\n${long}\necho done\n\`\`\``, 40);
     expect(rows.map(r => Bun.stripANSI(r))).toEqual(["run:", "", "sh", long, "echo done"]);
-    expect(rows.join("")).not.toContain("│");
     const setup = await createTestRenderer({ width: 40, height: 12 });
     const actions: screens.ScreenAction[] = [];
     const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
     display.show(chat(rows));
     await setup.renderOnce();
     const frame = setup.captureCharFrame().split("\n");
-    const top = frame.findIndex(line => line.startsWith("rm -rf"));
-    expect(frame.slice(top, top + 4).map(l => l.trimEnd())).toEqual([long.slice(0, 40), long.slice(40, 80), long.slice(80), "echo done"]);
-    expect(frame.join("\n")).not.toContain("│");
-    await setup.mockMouse.drag(0, top, 9, top + 3);
+    const top = frame.findIndex(line => line.startsWith("│ rm -rf"));
+    expect(frame.slice(top, top + 4).map(l => l.trimEnd())).toEqual([`│ ${long.slice(0, 38)}`, `│ ${long.slice(38, 76)}`, `│ ${long.slice(76)}`, "│ echo done"]);
+    expect(frame.slice(0, top).join("\n")).not.toContain("│");
+    await setup.mockMouse.drag(0, top, 11, top + 3);
     await setup.renderOnce();
     expect(actions.filter(a => a.kind === "copy")).toEqual([{ kind: "copy", text: `${long}\necho done` }]);
+    await setup.mockMouse.drag(0, top - 3, 11, top + 3);
+    await setup.renderOnce();
+    const last = actions.filter(a => a.kind === "copy").at(-1);
+    const copied = last?.kind === "copy" ? last.text : "";
+    expect(copied).not.toContain("│");
+    expect(copied.startsWith("run:")).toBe(true);
+    expect(copied.endsWith(`${long}\necho done`)).toBe(true);
     await setup.dispose();
+  });
+
+  test("inline code is just bold, code block rows carry an invisible mark and no colour, and the copied block stays plain", () => {
+    const text = "Run `bun test` now.\n\n```sh\nbun install\n\nbun run check\n```";
+    const rows = renderMarkdown(text, 80);
+    expect(rows[0]).toBe("Run \x1b[1mbun test\x1b[0m now.");
+    expect(rows.slice(3)).toEqual([`${CODE_ROW}bun install`, CODE_ROW, `${CODE_ROW}bun run check`]);
+    expect(rows.slice(3).map(r => Bun.stripANSI(r))).toEqual(["bun install", "", "bun run check"]);
+    expect(codeBlocks(text)).toEqual(["bun install\n\nbun run check"]);
+  });
+
+  test("with NO_COLOR the code bar is still drawn, and still not copied", async () => {
+    const saved = process.env.NO_COLOR;
+    process.env.NO_COLOR = "1";
+    try {
+      const setup = await createTestRenderer({ width: 40, height: 8 });
+      const actions: screens.ScreenAction[] = [];
+      const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
+      display.show(chat(renderMarkdown("```\nls -la\n```", 40)));
+      await setup.renderOnce();
+      const frame = setup.captureCharFrame().split("\n");
+      const top = frame.findIndex(line => line.startsWith("│ ls -la"));
+      expect(top).toBeGreaterThanOrEqual(0);
+      await setup.mockMouse.drag(0, top, 8, top);
+      await setup.renderOnce();
+      expect(actions.filter(a => a.kind === "copy")).toEqual([{ kind: "copy", text: "ls -la" }]);
+      await setup.dispose();
+    } finally {
+      if (saved === undefined) delete process.env.NO_COLOR; else process.env.NO_COLOR = saved;
+    }
   });
 
   test("a link on the wrapped part of a long row is still found under the mouse", async () => {

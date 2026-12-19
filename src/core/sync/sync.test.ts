@@ -12,7 +12,7 @@ import { writeNode } from "../bubbles/nodes";
 import { putPage } from "../bubbles/notebook";
 import { pluginHash } from "../plugins/loader";
 import { idleEnough } from "./auto";
-import { readManifest, syncOne, type ScopeResult } from "./client";
+import { readManifest, silent, syncOne, type ScopeResult } from "./client";
 import { REQUEST_MAX_BYTES, SyncRequest, bundleProblem, hashText, observe, tick, wins, type BundleFile, type Item } from "./items";
 import { applyItems, localItems, type LocalItem } from "./local";
 import { saveManifest, stampPending, type Manifest } from "./manifest";
@@ -107,7 +107,7 @@ function fakeServer(): Fake {
 }
 
 const rowOf = (id: string, rev: number): { id: string; name: string; rev: number; deleted: boolean } => ({ id, name: "shared", rev, deleted: false });
-const sync = async (fake: Fake, scope: string, rev: number): Promise<ScopeResult> => syncOne({ ...settings, server: fake.url }, scope, [rowOf(scope, rev)], 5000);
+const sync = async (fake: Fake, scope: string, rev: number): Promise<ScopeResult> => syncOne({ ...settings, server: fake.url }, scope, [rowOf(scope, rev)], 5000, silent);
 
 describe("synced data is checked before it touches the disk", () => {
   tempHome("sync-safety");
@@ -305,7 +305,7 @@ describe("first sync, failed applies and removals", () => {
     const data = join(paths.bubbleData(scope), "myplugin");
     await mkdir(data, { recursive: true });
     await writeFile(join(data, "state.json"), "{\"keep\":true}");
-    const done = await syncOne({ ...settings, server: "http://127.0.0.1:1" }, scope, [{ id: scope, name: "going", rev: 4, deleted: true }], 1000);
+    const done = await syncOne({ ...settings, server: "http://127.0.0.1:1" }, scope, [{ id: scope, name: "going", rev: 4, deleted: true }], 1000, silent);
     expect(done.outcome).toBe("removed");
     expect(await readBubble(scope)).toBeNull();
     expect(await Bun.file(join(data, "state.json")).text()).toBe("{\"keep\":true}");
@@ -334,7 +334,7 @@ describe("plugin bundles and pinned repositories", () => {
 
   test("cloneRepos refuses a bad layout before it runs git", async () => {
     const folder = await mkdtemp(join(tmpdir(), "orca-clone-"));
-    const done = await cloneRepos(folder, [repo("vendor/a"), repo("vendor/a/b")], []);
+    const done = await cloneRepos(folder, [repo("vendor/a"), repo("vendor/a/b")], [], "p", silent);
     expect(done.ok).toBe(false);
     expect(existsSync(join(folder, "vendor"))).toBe(false);
   });
@@ -359,12 +359,12 @@ describe("plugin bundles and pinned repositories", () => {
     process.env.PATH = `${bin}:${path ?? ""}`;
     const text: string[] = [];
     try {
-      expect(await installPending([pending], false, t => { text.push(t); }, () => Promise.resolve(true), false)).toBe(3);
-      expect(await installPending([pending], false, t => { text.push(t); }, () => Promise.resolve(false), true)).toBe(1);
+      expect(await installPending([pending], false, t => { text.push(t); }, () => Promise.resolve(true), false, silent)).toBe(3);
+      expect(await installPending([pending], false, t => { text.push(t); }, () => Promise.resolve(false), true, silent)).toBe(1);
       expect(existsSync(marker)).toBe(false);
       expect(text.join("")).toContain("https://example.com/owner/lib.git @ " + COMMIT);
       expect(text.join("")).toContain("demo@0123456789abcdef");
-      expect(await installPending([pending], true, () => undefined, () => Promise.resolve(true), false)).toBe(1);
+      expect(await installPending([pending], true, () => undefined, () => Promise.resolve(true), false, silent)).toBe(1);
       expect(existsSync(marker)).toBe(true);
     } finally { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; }
   });

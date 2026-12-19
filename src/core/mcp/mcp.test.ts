@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { paths, type Result } from "../../config";
 import { readServers, usableServer, serverKey, loginKey } from "./config";
 import { connected, disconnectServers, withServer } from "./client";
-import { loginServer, logoutServer, oauthProvider, signedIn } from "./auth";
+import { authFetch, loginServer, logoutServer, oauthProvider, signedIn } from "./auth";
+import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
 import { mcp } from "../tools/mcp";
 import type { ToolContext } from "../tools/registry";
 import { runMcp } from "../../cli/mcp";
@@ -65,8 +66,8 @@ test("mcp.json: a command or a url per server, ${VAR} from the environment, and 
   const { entries, problem } = readServers(), by = Object.fromEntries(entries.map(e => [e.name, e]));
   expect(problem).toBeUndefined();
   expect(entries.map(e => e.name)).toEqual(["files", "linear", "api", "off", "both", "neither", "typo", "plain", "secret", "old", "unset", "bad name"]);
-  expect(by.files?.server).toEqual({ name: "files", command: "npx", args: ["-y", "a  b"], env: { TOKEN: "private-token", PLAIN: "literal" }, headers: {}, timeoutMs: 5000 });
-  expect(by.linear?.server).toEqual({ name: "linear", url: "https://mcp.linear.app/mcp", args: [], env: {}, headers: {}, timeoutMs: 60000 });
+  expect(by.files?.server).toEqual({ name: "files", command: "npx", args: ["-y", "a  b"], env: { TOKEN: "private-token", PLAIN: "literal" }, headers: {}, oauth: null, timeoutMs: 5000 });
+  expect(by.linear?.server).toEqual({ name: "linear", url: "https://mcp.linear.app/mcp", args: [], env: {}, headers: {}, oauth: null, timeoutMs: 60000 });
   expect(by.api?.server?.headers).toEqual({ Authorization: "Bearer private-token" });
   expect(by.off).toEqual({ name: "off", disabled: true });
   expect(by.both?.problem).toContain("either a command");
@@ -211,4 +212,135 @@ test("sign-in uses PKCE and checks state; tokens stay out of mcp.json, survive a
     expect(loginKey({ ...s, url: s.url + "/other" })).not.toBe(loginKey(s));
     await logoutServer(s); expect(await signedIn(s)).toBe(false);
   } finally { await server.stop(true); }
+});
+
+test("mcp.json: an oauth client for a url server, its secret from the environment, and what it may not be combined with", () => {
+  process.env.ORCA_TEST_MCP_TOKEN = "private-secret";
+  write({
+    slack: { url: "https://mcp.slack.com/mcp", oauth: { clientId: "app-id", clientSecret: "${ORCA_TEST_MCP_TOKEN}", callbackPort: 8765, scopes: ["chat:write", "search:read.public"] } },
+    public: { url: "https://example.com/mcp", oauth: { clientId: "public-id" } },
+    command: { command: "x", oauth: { clientId: "id" } },
+    header: { url: "https://example.com/mcp", headers: { authorization: "Bearer x" }, oauth: { clientId: "id" } },
+    typo: { url: "https://example.com/mcp", oauth: { clientId: "id", secret: "x" } },
+    noId: { url: "https://example.com/mcp", oauth: { clientSecret: "x" } },
+    empty: { url: "https://example.com/mcp", oauth: null },
+    port: { url: "https://example.com/mcp", oauth: { clientId: "id", callbackPort: 70000 } },
+    scopes: { url: "https://example.com/mcp", oauth: { clientId: "id", scopes: ["a b"] } },
+    unset: { url: "https://example.com/mcp", oauth: { clientId: "id", clientSecret: "${ORCA_TEST_UNSET_VARIABLE}" } },
+    blank: { url: "https://example.com/mcp", oauth: { clientId: "id", clientSecret: "" } },
+  });
+  const by = Object.fromEntries(readServers().entries.map(e => [e.name, e]));
+  expect(by.slack?.server?.oauth).toEqual({ clientId: "app-id", clientSecret: "private-secret", callbackPort: 8765, scopes: ["chat:write", "search:read.public"] });
+  expect(by.public?.server?.oauth).toEqual({ clientId: "public-id", clientSecret: null, callbackPort: null, scopes: [] });
+  expect(by.command?.problem).toContain("oauth applies to a url");
+  expect(by.header?.problem).toContain("Authorization header");
+  expect(by.typo?.problem).toContain('unknown oauth setting "secret"');
+  expect(by.noId?.problem).toContain("oauth.clientId");
+  expect(by.empty?.problem).toContain("oauth must look like");
+  expect(by.port?.problem).toContain("oauth.callbackPort");
+  expect(by.scopes?.problem).toContain("oauth.scopes");
+  expect(by.unset?.problem).toContain("${ORCA_TEST_UNSET_VARIABLE}");
+  expect(by.blank?.problem).toContain("oauth.clientSecret");
+  const slack = usable("slack");
+  expect(serverKey(slack)).not.toBe(serverKey({ ...slack, oauth: null }));
+  expect(serverKey(slack)).toBe(serverKey({ ...slack }));
+  write({ other: { url: "https://example.com/x", headers: { X: "1" }, bogus: 1 } });
+  expect(refusal("other")).toContain("use command, args, env, url, headers, oauth, disabled, timeout");
+});
+
+test("sign-in with a pre-registered client never registers, sends the secret in the token request only and keeps it out of the saved file", async () => {
+  const registrations: string[] = [], tokenForms: { grant: string | null; id: string | null; secret: string | null; basic: string | null }[] = [];
+  const secret = "app secret/value+1", spellings = [secret, encodeURIComponent(secret), new URLSearchParams({ x: secret }).toString().slice(2)];
+  let mode: "ok" | "refused" | "refresh-refused" | "echo" = "ok";
+  const fake = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    const origin = new URL(req.url).origin, path = new URL(req.url).pathname;
+    if (path.includes("oauth-protected-resource")) return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin], scopes_supported: ["a:read", "b:read"] });
+    if (path.includes("oauth-authorization-server")) return Response.json({ issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, token_endpoint_auth_methods_supported: ["client_secret_post"], response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"] });
+    if (path === "/register") { registrations.push(await req.text()); return new Response(null, { status: 500 }); }
+    if (path === "/token") {
+      const form = new URLSearchParams(await req.text());
+      tokenForms.push({ grant: form.get("grant_type"), id: form.get("client_id"), secret: form.get("client_secret"), basic: req.headers.get("authorization") });
+      if (mode === "echo") return Response.json({ error: "invalid_request", error_description: `rejected ${spellings.join(" | ")}` }, { status: 400 });
+      if (mode === "refused") return Response.json({ ok: false, error: "invalid_client" });
+      if (mode === "refresh-refused" && form.get("grant_type") === "refresh_token") return Response.json({ ok: false, error: "invalid_refresh_token" });
+      return Response.json({ access_token: "fresh-token", token_type: "Bearer", refresh_token: "fresh-refresh" });
+    }
+    if (path === "/mcp") return new Response(null, { status: 401, headers: { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` } });
+    return new Response(null, { status: 404 });
+  }});
+  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const fixedPort = probe.port;
+  await probe.stop(true);
+  const browse = (seen: URL[]) => (url: string) => { void (async () => {
+    const u = new URL(url); seen.push(u);
+    const target = new URL(u.searchParams.get("redirect_uri") ?? ""); target.searchParams.set("code", "test-code"); target.searchParams.set("state", u.searchParams.get("state") ?? "");
+    await fetch(target);
+  })(); };
+  try {
+    process.env.ORCA_TEST_MCP_TOKEN = secret;
+    write({ slack: { url: `http://127.0.0.1:${fake.port}/mcp`, oauth: { clientId: "app-id", clientSecret: "${ORCA_TEST_MCP_TOKEN}", callbackPort: fixedPort, scopes: ["chat:write"] } } });
+    const s = usable("slack");
+    const seen: URL[] = [];
+    expect(await loginServer(s, browse(seen))).toEqual({ ok: true, data: null });
+    expect(registrations).toEqual([]);
+    expect(seen[0]?.searchParams.get("client_id")).toBe("app-id");
+    expect(seen[0]?.searchParams.get("scope")).toBe("chat:write");
+    expect(seen[0]?.searchParams.get("redirect_uri")).toBe(`http://127.0.0.1:${fixedPort}/callback`);
+    expect(seen[0]?.href).not.toContain(secret);
+    expect(tokenForms).toEqual([{ grant: "authorization_code", id: "app-id", secret, basic: null }]);
+    const saved = readFileSync(join(paths.runtime, "mcp-auth", `${loginKey(s)}.json`), "utf8");
+    expect(saved).not.toContain(secret);
+    expect(JSON.parse(saved)).toMatchObject({ clientId: "app-id", tokens: { access_token: "fresh-token" } });
+    expect(readFileSync(paths.mcp, "utf8")).not.toContain("fresh-token");
+    expect(await signedIn(s)).toBe(true);
+
+    expect(await auth(oauthProvider(s), { serverUrl: s.url ?? "" })).toBe("AUTHORIZED");
+    expect(tokenForms[1]).toEqual({ grant: "refresh_token", id: "app-id", secret, basic: null });
+    expect(registrations).toEqual([]);
+    expect(readFileSync(join(paths.runtime, "mcp-auth", `${loginKey(s)}.json`), "utf8")).not.toContain(secret);
+
+    const otherClient = { ...s, oauth: { clientId: "other-id", clientSecret: null, callbackPort: null, scopes: [] } };
+    expect(await signedIn(otherClient)).toBe(false);
+    expect(await oauthProvider(otherClient).tokens()).toBeUndefined();
+    expect(await signedIn({ ...s, oauth: null })).toBe(false);
+    expect(await signedIn(s)).toBe(true);
+
+    const busy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const busyPort = busy.port ?? null;
+    const taken = await loginServer({ ...s, oauth: { clientId: "app-id", clientSecret: secret, callbackPort: busyPort, scopes: [] } }, () => {});
+    await busy.stop(true);
+    expect(taken.ok ? "" : taken.error).toContain(`could not listen for the browser's return on port ${busyPort}`);
+
+    const plain = { ...s, oauth: { clientId: "app-id", clientSecret: secret, callbackPort: null, scopes: [] } };
+    await logoutServer(s);
+    expect(await loginServer(plain, browse(seen))).toEqual({ ok: true, data: null });
+    expect(seen[1]?.searchParams.get("scope")).toBe("a:read b:read");
+
+    mode = "refused";
+    await expect(auth(oauthProvider(plain), { serverUrl: s.url ?? "", fetchFn: authFetch(plain, (input, init) => fetch(input, init)) })).rejects.toThrow("needs a sign-in; run: orca mcp login slack");
+    await logoutServer(s);
+    const refusedLogin = await loginServer(plain, browse([]));
+    expect(refusedLogin).toEqual({ ok: false, error: "slack sign-in failed: the server answered invalid_client" });
+
+    mode = "ok"; await logoutServer(s);
+    expect(await loginServer(plain, browse([]))).toEqual({ ok: true, data: null });
+    mode = "refresh-refused";
+    expect(await failure(withServer("slack", home, undefined, async () => true))).toContain("needs a sign-in; run: orca mcp login slack");
+    const healed: URL[] = [], grants = tokenForms.length;
+    expect(await signedIn(s)).toBe(true);
+    expect(await loginServer(plain, browse(healed))).toEqual({ ok: true, data: null });
+    expect(healed.length).toBe(1);
+    expect(tokenForms.slice(grants).map(form => form.grant)).toEqual(["refresh_token", "authorization_code"]);
+    expect(await signedIn(s)).toBe(true);
+    mode = "echo";
+    const midSession = await failure(withServer("slack", home, undefined, async () => true));
+    expect(midSession).toContain("rejected ***");
+    for (const spelling of spellings) expect(midSession).not.toContain(spelling);
+    await logoutServer(s);
+    const echoed = await loginServer(plain, browse([]));
+    expect(echoed.ok).toBe(false);
+    expect(echoed.ok ? "" : echoed.error).toContain("rejected ***");
+    for (const spelling of spellings) expect(echoed.ok ? "" : echoed.error).not.toContain(spelling);
+    expect(registrations).toEqual([]);
+  } finally { await fake.stop(true); }
 });

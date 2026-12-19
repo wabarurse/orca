@@ -2,6 +2,7 @@ import { lstat, mkdir, realpath, rename, rm } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fail, ok, type Result } from "../../config";
 import type { Repo } from "../host/manifest";
+import type { Progress } from "./events";
 
 const HOST = /^[A-Za-z0-9][A-Za-z0-9.-]*$/;
 const SCP = /^git@([A-Za-z0-9][A-Za-z0-9.-]*):(?!-)[^\s]+$/;
@@ -94,7 +95,7 @@ async function cloneOne(home: string, folder: string, repo: Repo): Promise<Resul
   return ok(null);
 }
 
-export async function cloneRepos(folder: string, repos: readonly Repo[], bundlePaths: readonly string[]): Promise<Result<Repo[]>> {
+export async function cloneRepos(folder: string, repos: readonly Repo[], bundlePaths: readonly string[], plugin: string, progress: Progress): Promise<Result<Repo[]>> {
   const problem = reposProblem(repos, bundlePaths);
   if (problem !== null) return fail(problem);
   const root = await realpath(folder).catch(() => null);
@@ -103,7 +104,9 @@ export async function cloneRepos(folder: string, repos: readonly Repo[], bundleP
   await mkdir(base, { recursive: true, mode: 0o700 });
   try {
     for (const repo of repos) {
+      progress({ kind: "repo.start", plugin, url: repo.url, commit: repo.commit });
       const made = await cloneOne(base, root, repo);
+      progress({ kind: "repo.done", plugin, url: repo.url, commit: repo.commit, error: made.ok ? null : made.error });
       if (!made.ok) return made;
       await rm(join(base, "clone"), { recursive: true, force: true });
     }

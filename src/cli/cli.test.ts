@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAntigravityProfiles, selectAntigravityProfile } from "../api/auth/antigravity-profiles";
 import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../config";
-import { ensureBubble, type Bubble } from "../core/bubbles";
+import { createBubble, type Bubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
 import { command, COMMANDS, commandUsage, type Choices, type CommandContext } from "../core/commands";
 import { createConversation, markDeleting, readConversation, saveConversation } from "../core/conversations";
@@ -30,7 +30,7 @@ import { lockPath } from "../core/daemon/channel";
 import { tryStorageLock } from "../core/lock";
 
 async function bubbleOf(conversation: string): Promise<Bubble> {
-  const bubble = await ensureBubble(conversation);
+  const bubble = await createBubble(conversation, conversation);
   if (!bubble.ok) throw new Error(bubble.error);
   return bubble.data;
 }
@@ -352,7 +352,7 @@ describe("orca plugin", () => {
     const dir = await makePlugin(name);
     expect((await cli("enable", name, "--global", "--yes")).code).toBe(0);
     const conversation = await createConversation(home.path(), "upd");
-    const bubble = await ensureBubble(conversation.id);
+    const bubble = await createBubble(conversation.id, "upd");
     if (!bubble.ok) throw new Error(bubble.error);
     expect((await cli("disable", name, "--bubble", bubble.data.id)).code).toBe(0);
     const before = await loadConfig();

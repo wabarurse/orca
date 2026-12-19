@@ -4,6 +4,7 @@ import { loadConfig, paths } from "../../../config";
 import { DATA_SENTENCE } from "../../bubbles";
 import { ToolRefusal, type Tool } from "../registry";
 import { refusal } from "./guard";
+import { artifactsPath } from "../path";
 import { hint } from "./hints";
 import { readOnly } from "./readonly";
 
@@ -16,6 +17,15 @@ export function truncateMiddle(text: string, max: number): string {
   return `${bytes.subarray(0, half).toString()}\n...[truncated ${bytes.length - half * 2} bytes]...\n${bytes.subarray(-half).toString()}`;
 }
 
+const TAIL_SHARE = 3;
+
+function truncateKeepingTail(text: string, max: number): string {
+  const bytes = Buffer.from(text);
+  if (bytes.length <= max) return text;
+  const head = Math.floor(max / (TAIL_SHARE + 1)), tail = max - head;
+  return `${bytes.subarray(0, head).toString()}\n...[truncated ${bytes.length - max} bytes]...\n${bytes.subarray(-tail).toString()}`;
+}
+
 function killGroup(pid: number): void {
   try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
 }
@@ -23,14 +33,14 @@ function killGroup(pid: number): void {
 export function agentEnv(conversation: string, agent: string, data: string): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
-  return { ...env, ORCA_DATA: data, ORCA_CONVERSATION: conversation, ORCA_AGENT: agent, ORCA_ARTIFACTS: join(paths.conversation(conversation), "artifacts", agent) };
+  return { ...env, ORCA_DATA: data, ORCA_CONVERSATION: conversation, ORCA_AGENT: agent, ORCA_ARTIFACTS: artifactsPath(conversation, agent) };
 }
 
 export const bash: Tool = {
   parallel: input => typeof input.command === "string" && readOnly(input.command),
   spec: {
     name: "bash",
-    description: `Run a non-interactive shell command in the working directory. Some commands are refused with a replacement (recursive grep → rg, editors, unbounded git log/diff, secrets, broad deletes and hard resets, sudo, curl|sh). Change files with edit or write rather than sed -i. Set timeout_ms (default and maximum 600000) for checks that may stall. Use web_search to look things up, curl only for a known URL. Save evidence (screenshots, logs) in $ORCA_ARTIFACTS. ${DATA_SENTENCE} Large output is saved whole and the result shows its head, tail and path. Send independent read-only commands together in one response; they run concurrently.`,
+    description: `Run a non-interactive shell command in the working directory; every call is a fresh shell already there (no cd into it; cd and exports do not carry over). Some commands are refused with a replacement (recursive grep → rg, editors, unbounded git log/diff, secrets, broad deletes and hard resets, sudo, curl|sh). Change files with edit or write rather than sed -i. Set timeout_ms (default and maximum 600000) for checks that may stall. Use web_search to look things up, curl only for a known URL. Save evidence (screenshots, logs) in $ORCA_ARTIFACTS. ${DATA_SENTENCE} Large output is saved whole and the result shows its head, tail and path. Send independent read-only commands together in one response; they run concurrently.`,
     input_schema: { type: "object", properties: {
       command: { type: "string" },
       timeout_ms: { type: "integer", minimum: 1, maximum: MAX_TIMEOUT_MS },
@@ -81,8 +91,8 @@ export const bash: Tool = {
       await mkdir(dir, { recursive: true });
       const file = join(dir, `${crypto.randomUUID()}.txt`);
       await Bun.write(file, output);
-      shown = truncateMiddle(output, Math.min(4096, config.maxToolResultBytes));
-      notes.push(`[full output: ${file}]`);
+      shown = truncateKeepingTail(output, Math.min(4096, config.maxToolResultBytes));
+      notes.push(`[full output: ${file}; read or rg it for any part]`);
     }
     return [shown.replace(/\n$/, ""), ...notes].filter(part => part.length > 0).join("\n");
   },

@@ -1,33 +1,40 @@
 import { z } from "zod";
 import { fail, ok, type Result } from "../../config";
 import { listConversations } from "../conversations";
-import { tryStorageLock, withStorageLock } from "../lock";
+import { describeOwner, lockOwner, tryStorageLock } from "../lock";
 import { listBubbles, readBubble, removeBubbleShared } from "../bubbles";
 import { saveBackup, type Saved } from "./backup";
-import { BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Paired, REQUEST_MAX_BYTES, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
+import { scopeLabel, type Counts, type Progress, type ScopeResult } from "./events";
+import { BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Me, Registered, REQUEST_MAX_BYTES, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
 import { applyItems, localItems, syncsKey, type LocalItem } from "./local";
 import { loadManifest, removeManifest, saveManifest, stampPending, type Known, type Manifest } from "./manifest";
 import { syncPlugins, type PendingPlugin } from "./plugins";
-import { call, readSettings, saveSettings, settingsFile, syncLock, type Problem, type Settings } from "./transport";
+import { call, formatDuration, readSettings, saveSettings, settingsFile, syncLock, type Problem, type Settings } from "./transport";
 import { rm } from "node:fs/promises";
 
 export { readSettings, saveSettings, serverProblem, syncLock, type Problem, type Settings } from "./transport";
 export { readManifest } from "./manifest";
 export { cloneStaged, markInstalled, syncPluginsOnly, type PendingPlugin } from "./plugins";
-export type Counts = Record<string, number>;
-export type ScopeResult = {
-  scope: string; name: string; outcome: "unchanged" | "synced" | "removed" | "kept" | "failed";
-  pushed: Counts; pulled: Counts; warnings: string[]; error: string | null;
-};
+export { silent, type Counts, type Progress, type ScopeResult, type SyncEvent } from "./events";
 export type SyncReport = { scopes: ScopeResult[]; plugins: PendingPlugin[]; uploaded: string[]; warnings: string[] };
 
-export async function login(server: string, code: string, name: string): Promise<Result<Settings, Problem>> {
-  const paired = await call(null, server, "POST", "/v1/pair", { code: code.trim(), name }, Paired, 15_000);
-  if (!paired.ok) return paired;
+export type SetUp = { settings: Settings; registered: boolean };
+const Health = z.object({ ok: z.literal(true) });
+
+export async function setup(url: string, name: string): Promise<Result<SetUp, Problem>> {
+  const server = url.trim().replace(/\/+$/, "");
+  const health = await call(null, server, "GET", "/v1/health", null, Health, 10_000);
+  if (!health.ok) return fail({ kind: health.error.kind, message: `${server} is not an orca sync server or is unreachable: ${health.error.message}` });
   const old = await readSettings();
-  const settings: Settings = { server: server.replace(/\/$/, ""), device: paired.data.device, name: paired.data.name, token: paired.data.token, off: old?.off ?? [], pluginsOff: old?.pluginsOff ?? [] };
+  if (old !== null && old.server === server) {
+    const known = await call(old, server, "GET", "/v1/device", null, Me, 10_000);
+    if (known.ok && known.data.device === old.device) return ok({ settings: old, registered: false });
+  }
+  const added = await call(null, server, "POST", "/v1/register", { name }, Registered, 15_000);
+  if (!added.ok) return added;
+  const settings: Settings = { server, device: added.data.device, name: added.data.name, token: added.data.token, off: old?.off ?? [], pluginsOff: old?.pluginsOff ?? [] };
   await saveSettings(settings);
-  return ok(settings);
+  return ok({ settings, registered: true });
 }
 
 export async function logout(): Promise<boolean> {
@@ -65,6 +72,8 @@ async function removedHere(scope: string, name: string, manifest: Manifest): Pro
 }
 
 const problem = (message: string): Problem => ({ kind: "setup", message });
+const during = (what: string, p: Problem): Problem => ({ ...p, message: `${what}: ${p.message}` });
+const total = (counts: Counts): number => Object.values(counts).reduce((sum, n) => sum + n, 0);
 
 type Base = { local: Map<string, LocalItem>; items: Record<string, Known>; replaced: number; backup: string | null; part: number };
 
@@ -85,12 +94,14 @@ async function takeServerPage(scope: string, changes: readonly Item[], base: Bas
   return ok(null);
 }
 
-async function baseline(settings: Settings, scope: string, timeoutMs: number, result: ScopeResult): Promise<Result<Manifest, Problem>> {
+async function baseline(settings: Settings, scope: string, timeoutMs: number, result: ScopeResult, progress: Progress): Promise<Result<Manifest, Problem>> {
   const base: Base = { local: new Map((await localItems(scope)).map(item => [item.key, item])), items: {}, replaced: 0, backup: null, part: 0 };
+  const what = `reading the server's copy of ${scopeLabel(scope, result.name)} from ${settings.server}`;
+  progress({ kind: "step", text: `first sync of ${result.name}: ${what}` });
   let cursor = 0, more = true;
   while (more) {
     const res = await call(settings, settings.server, "POST", `/v1/bubbles/${scope}/sync`, { cursor, changes: [] }, SyncResponse, timeoutMs);
-    if (!res.ok) return res;
+    if (!res.ok) return fail(during(what, res.error));
     const taken = await takeServerPage(scope, res.data.changes, base, result);
     if (!taken.ok) return taken;
     cursor = res.data.rev;
@@ -102,7 +113,7 @@ async function baseline(settings: Settings, scope: string, timeoutMs: number, re
 
 type Run = {
   settings: Settings; scope: string; timeoutMs: number; result: ScopeResult; manifest: Manifest; local: Map<string, LocalItem>;
-  queue: string[]; tried: Map<string, string>; seen: Set<string>; resync: boolean;
+  queue: string[]; tried: Map<string, string>; seen: Set<string>; resync: boolean; progress: Progress;
 };
 
 async function observe(run: Run): Promise<void> {
@@ -166,18 +177,24 @@ async function receive(run: Run, incoming: readonly Item[]): Promise<Result<null
   return applied.failed.length === 0 ? ok(null) : fail(`could not apply ${applied.failed.length} item(s) from the server; they will be retried on the next sync`);
 }
 
+function batchWhat(run: Run, size: number): string {
+  const label = scopeLabel(run.scope, run.result.name);
+  return size > 0 ? `pushing ${size} change${size === 1 ? "" : "s"} of ${label} to ${run.settings.server}` : `pulling ${label} from ${run.settings.server}`;
+}
+
 async function exchange(run: Run): Promise<Result<null, Problem>> {
   let more = true, cursor = run.manifest.cursor;
   while (run.queue.length > 0 || more) {
     const batch = await takeBatch(run);
     const res = await call(run.settings, run.settings.server, "POST", `/v1/bubbles/${run.scope}/sync`, { cursor, changes: batch }, SyncResponse, run.timeoutMs);
-    if (!res.ok) return res;
+    if (!res.ok) return fail(during(batchWhat(run, batch.length), res.error));
     recordPush(run, batch, res.data);
     if (res.data.full && !run.resync) { run.resync = true; cursor = 0; more = true; continue; }
     const applied = await receive(run, res.data.changes);
     if (!applied.ok) { await saveManifest(run.scope, run.manifest); return fail(problem(applied.error)); }
     cursor = res.data.rev;
     more = res.data.more;
+    run.progress({ kind: "scope.batch", scope: run.scope, name: run.result.name, pushed: total(run.result.pushed), pulled: total(run.result.pulled) });
     run.manifest = { ...run.manifest, cursor };
     await saveManifest(run.scope, run.manifest);
   }
@@ -195,9 +212,9 @@ async function finishResync(run: Run): Promise<void> {
 
 const scopeName = async (scope: string, server: BubbleRow | null): Promise<string> => scope === USER_SCOPE ? "user (system prompt)" : (await readBubble(scope))?.name ?? server?.name ?? scope;
 
-async function firstContact(settings: Settings, scope: string, server: BubbleRow | null, timeoutMs: number, result: ScopeResult, loaded: Manifest): Promise<Result<Manifest, Problem>> {
+async function firstContact(settings: Settings, scope: string, server: BubbleRow | null, timeoutMs: number, result: ScopeResult, loaded: Manifest, progress: Progress): Promise<Result<Manifest, Problem>> {
   if (loaded.cursor > 0 || server === null || server.rev === 0) return ok(loaded);
-  const first = await baseline(settings, scope, timeoutMs, result);
+  const first = await baseline(settings, scope, timeoutMs, result, progress);
   return first.ok ? ok({ ...first.data, pending: loaded.pending }) : first;
 }
 
@@ -217,17 +234,20 @@ async function settle(run: Run, server: BubbleRow | null, name: string): Promise
   return { ...result, outcome: moved(result) ? "synced" : "unchanged" };
 }
 
-async function syncScope(settings: Settings, scope: string, server: BubbleRow | null, timeoutMs: number): Promise<ScopeResult> {
+async function syncScope(settings: Settings, scope: string, server: BubbleRow | null, timeoutMs: number, progress: Progress): Promise<ScopeResult> {
   const name = await scopeName(scope, server), result = blank(scope, name);
+  progress({ kind: "scope.start", scope, name });
   if (server?.deleted === true) return dropDeleted(scope, name);
   const loaded = await loadManifest(scope);
   const removed = await removedHere(scope, name, loaded.manifest);
   if (removed !== null) return removed;
   if (loaded.corrupt) result.warnings.push(`${name}: the sync record was unreadable and was set aside; syncing as a first sync`);
-  const first = await firstContact(settings, scope, server, timeoutMs, result, loaded.manifest);
+  const pull = Math.max(0, (server?.rev ?? 0) - loaded.manifest.cursor);
+  const first = await firstContact(settings, scope, server, timeoutMs, result, loaded.manifest, progress);
   if (!first.ok) return first.error.kind === "gone" ? dropDeleted(scope, name) : failed(result, first.error.message);
-  const run: Run = { settings, scope, timeoutMs, result, manifest: first.data, local: new Map(), queue: [], tried: new Map(), seen: new Set(), resync: false };
+  const run: Run = { settings, scope, timeoutMs, result, manifest: first.data, local: new Map(), queue: [], tried: new Map(), seen: new Set(), resync: false, progress };
   await observe(run);
+  progress({ kind: "scope.plan", scope, name, push: run.queue.length, pull });
   return settle(run, server, name);
 }
 
@@ -256,28 +276,64 @@ export async function scopesWithLocalChanges(settings: Settings): Promise<string
   return out;
 }
 
-export async function syncOne(settings: Settings, scope: string, rows: readonly BubbleRow[], timeoutMs: number): Promise<ScopeResult> {
-  return syncScope(settings, scope, rows.find(row => row.id === scope) ?? null, timeoutMs);
+export async function syncOne(settings: Settings, scope: string, rows: readonly BubbleRow[], timeoutMs: number, progress: Progress): Promise<ScopeResult> {
+  const result = await syncScope(settings, scope, rows.find(row => row.id === scope) ?? null, timeoutMs, progress);
+  progress({ kind: "scope.done", result });
+  return result;
 }
 
-export async function syncAll(settings: Settings, timeoutMs: number): Promise<Result<SyncReport, Problem>> {
-  const rows = await listServerBubbles(settings, timeoutMs);
-  if (!rows.ok) return rows;
+export const LOCK_WAIT_MS = 120_000, LIST_TIMEOUT_MS = 30_000;
+
+export async function underSyncLock<T>(scope: string, what: string, progress: Progress, waitMs: number, action: () => Promise<T>): Promise<Result<T, string>> {
+  const path = syncLock(scope), started = Date.now();
+  let told = false;
+  for (;;) {
+    const release = await tryStorageLock(path, null);
+    if (release !== null) { try { return ok(await action()); } finally { await release(); } }
+    const owner = describeOwner(await lockOwner(path));
+    if (Date.now() - started >= waitMs) return fail(`${what}: another sync (${owner}) still holds ${path} after ${formatDuration(waitMs)}`);
+    if (!told) progress({ kind: "wait", text: `${what}: waiting for another sync to finish (${owner})` });
+    told = true;
+    await Bun.sleep(200);
+  }
+}
+
+async function lockedScope(settings: Settings, scope: string, rows: readonly BubbleRow[], timeoutMs: number, progress: Progress, waitMs: number): Promise<ScopeResult> {
+  const done = await underSyncLock(scope, `syncing ${scope}`, progress, waitMs, () => syncOne(settings, scope, rows, timeoutMs, progress));
+  if (done.ok) return done.data;
+  const result = failed(blank(scope, await scopeName(scope, rows.find(row => row.id === scope) ?? null)), done.error);
+  progress({ kind: "scope.done", result });
+  return result;
+}
+
+async function dropRemote(row: BubbleRow, progress: Progress, waitMs: number): Promise<ScopeResult> {
+  progress({ kind: "scope.start", scope: row.id, name: row.name });
+  const done = await underSyncLock(row.id, `removing ${row.name}`, progress, waitMs, () => dropDeleted(row.id, row.name));
+  const result = done.ok ? done.data : failed(blank(row.id, row.name), done.error);
+  progress({ kind: "scope.done", result });
+  return result;
+}
+
+export async function syncAll(settings: Settings, timeoutMs: number, progress: Progress, waitMs: number): Promise<Result<SyncReport, Problem>> {
+  progress({ kind: "connect", server: settings.server, device: settings.name });
+  const rows = await listServerBubbles(settings, Math.min(timeoutMs, LIST_TIMEOUT_MS));
+  if (!rows.ok) return fail(during(`listing bubbles on ${settings.server}`, rows.error));
   const scopes = [...new Set([USER_SCOPE, ...(await listBubbles()).map(b => b.id), ...rows.data.filter(r => !r.deleted).map(r => r.id)])]
     .filter(scope => SCOPE.test(scope) && !settings.off.includes(scope));
   const results: ScopeResult[] = [];
-  for (const scope of scopes) results.push(await withStorageLock(syncLock(scope), () => syncOne(settings, scope, rows.data, timeoutMs)));
+  for (const scope of scopes) results.push(await lockedScope(settings, scope, rows.data, timeoutMs, progress, waitMs));
   for (const row of rows.data.filter(r => r.deleted && !settings.off.includes(r.id))) {
-    if (await readBubble(row.id) !== null) results.push(await withStorageLock(syncLock(row.id), () => dropDeleted(row.id, row.name)));
+    if (await readBubble(row.id) !== null) results.push(await dropRemote(row, progress, waitMs));
   }
-  const plugins = await withStorageLock(syncLock("plugins"), () => syncPlugins(settings, timeoutMs));
-  if (!plugins.ok) return plugins;
-  return ok({ scopes: results, ...plugins.data });
+  const plugins = await underSyncLock("plugins", "syncing plugins", progress, waitMs, () => syncPlugins(settings, timeoutMs, progress));
+  if (!plugins.ok) return fail(problem(plugins.error));
+  if (!plugins.data.ok) return plugins.data;
+  return ok({ scopes: results, ...plugins.data.data });
 }
 
 export async function deleteEverywhere(id: string): Promise<Result<null, Problem>> {
   const settings = await readSettings();
-  if (settings === null) return fail({ kind: "setup", message: "not logged in to a sync server (orca sync login <url>)" });
+  if (settings === null) return fail({ kind: "setup", message: "sync is not set up on this device (orca sync setup <url>)" });
   const done = await call(settings, settings.server, "DELETE", `/v1/bubbles/${id}`, null, z.unknown(), 30_000);
   if (!done.ok && done.error.kind !== "gone") return done;
   await removeManifest(id);

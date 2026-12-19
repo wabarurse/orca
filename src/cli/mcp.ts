@@ -6,8 +6,9 @@ import { disconnectServers, EXAMPLE, loginServer, logoutServer, readServers, sig
 
 export const MCP_USAGE = `orca mcp                 list the servers in ~/.orca/mcp.json (creates the file if missing)
   orca mcp test [name]     connect and count each server's tools
-  orca mcp login <name>    sign in to a url server in the browser
-  orca mcp logout <name>   forget that sign-in`;
+  orca mcp login <name>    sign in to a url server in the browser ("oauth" in its entry for your own app)
+  orca mcp logout <name>   forget that sign-in
+  oauth settings: clientId, clientSecret, callbackPort, scopes (without scopes, every scope the server lists is requested)`;
 
 const given = (value: string | null | undefined): value is string => typeof value === "string" && value !== "";
 
@@ -33,7 +34,7 @@ async function act(action: string, name: string | undefined, out: (line: string)
     out(`MCP servers in ${path}`);
     if (given(problem)) return fail(problem);
     for (const entry of entries) out(await describe(entry));
-    if (entries.length === 0) out(`  none yet. Add one inside "mcpServers", for example:\n    "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"] },\n    "linear": { "url": "https://mcp.linear.app/mcp" }`);
+    if (entries.length === 0) out(`  none yet. Add one inside "mcpServers", for example:\n    "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"] },\n    "linear": { "url": "https://mcp.linear.app/mcp" },\n    "slack": { "url": "https://mcp.slack.com/mcp", "oauth": { "clientId": "<your app's client ID>", "clientSecret": "\${SLACK_CLIENT_SECRET}" } }`);
     return ok(null);
   }
   if (action === "test") {

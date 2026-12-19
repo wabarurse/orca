@@ -5,14 +5,14 @@ import { basename, dirname, join } from "node:path";
 import { main } from "../cli/main";
 import { loadConfig, paths, saveConfig, type Result } from "../config";
 import { drainEvents } from "../core/events";
-import { ensureBubble, readBubble } from "../core/bubbles";
+import { createBubble, ensureBubble, joinBubble, readBubble, setBubblePlugin } from "../core/bubbles";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
 import { createConversation, markDeleting, readConversation } from "../core/conversations";
 import { writeStatus } from "../core/daemon/channel";
 import { reloadHost } from "../core/host/client";
 import { pending } from "../core/inbox";
-import { removeConversation } from "../core/lifecycle";
+import { removeConversation, renameConversation } from "../core/lifecycle";
 import { pluginHash } from "../core/plugins/loader";
 import { say } from "../core/daemon/client";
 import { builtinPlugins, defineBackground, definePlugin, defineUi, noHooks, registerBuiltins, type BuiltinPlugin } from "../core/plugins";
@@ -29,7 +29,7 @@ import { agentRows, type AgentRun, type Clock } from "./agents";
 import { App, type AppDeps } from "./app";
 import { groupHeading, isHeading } from "./archive";
 import { toolLabel } from "../core/toolview";
-import { keyLogRedacted, type Key, type screens, selectionMarks, type Terminal } from "./components";
+import { keyLogRedacted, type Key, type screens, selectionMarks, tabTitle, type Terminal } from "./components";
 import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
 import { paletteSelected } from "./orcs";
@@ -72,8 +72,9 @@ for await (const line of console) {
     const keys: ((key: Key) => void)[] = [];
     const acts: ((action: screens.ScreenAction) => void)[] = [];
     const handed: string[][] = [];
+    const titles: string[] = [];
     const state: { screen: screens.Screen | null } = { screen: null };
-    const terminal: Terminal = { cols: 100, rows: 30, write() {}, onKey: cb => { keys.push(cb); }, onResize() {}, open() {}, close() {}, eraseOnExit() {},
+    const terminal: Terminal = { cols: 100, rows: 30, write() {}, setTitle: title => { titles.push(title); }, onKey: cb => { keys.push(cb); }, onResize() {}, open() {}, close() {}, eraseOnExit() {},
       show: screen => { state.screen = screen; }, scroll() {}, onAction: cb => { acts.push(cb); }, selection: () => "", signal: () => true, answersStatus: () => false, handOver: async argv => { handed.push(argv); return 0; } };
     const press = async (...list: Key[]): Promise<void> => { for (const key of list) { for (const cb of keys) cb(key); await Bun.sleep(20); } };
     const type = async (text: string): Promise<void> => { await press(...[...text].map(ch => ({ name: "char", text: ch }))); };
@@ -91,7 +92,7 @@ for await (const line of console) {
     const act = async (action: screens.ScreenAction): Promise<void> => { for (const cb of acts) cb(action); await Bun.sleep(20); };
     const header = (): string => state.screen?.kind === "chat" ? state.screen.header?.account ?? "" : "";
     const command = (line: string) => press({ name: "paste", text: line }, { name: "enter" });
-    return { terminal, press, type, text, shows, act, dismiss, header, command, screen: (): screens.Screen | null => state.screen };
+    return { terminal, press, type, text, shows, act, dismiss, header, command, titles, screen: (): screens.Screen | null => state.screen };
   }
 
   async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab) {
@@ -185,6 +186,21 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(await t.shows("glow v2")).toContain("glow v2");
       t.app.stop();
       await saveConfig({ plugins: [], approved: [] });
+    });
+
+    test("the tab title is )\\ with the chat's name and its folder, the folder once when they are equal, and follows a rename", async () => {
+      expect(tabTitle("my-chat", "/work/orca")).toBe(")\\ my-chat orca");
+      expect(tabTitle("orca", "/work/orca")).toBe(")\\ orca");
+      expect(tabTitle("", "/work/orca")).toBe(")\\ orca");
+      expect(tabTitle("my-chat", "/")).toBe(")\\ my-chat");
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-title-"));
+      const t = await app(dir);
+      const id = t.app["conversation"].id;
+      expect(t.titles.at(-1)).toBe(tabTitle(t.app["conversation"].name, dir));
+      expect((await renameConversation(id, "my-chat")).ok).toBe(true);
+      await t.app.refresh();
+      expect(t.titles.at(-1)).toBe(`)\\ my-chat ${basename(dir)}`);
+      t.app.stop();
     });
 
     test("a new folder opens without a trust question; a plugin tab, its count and its command work", async () => {
@@ -965,14 +981,14 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       a.stop();
     });
 
-    test("a new chat offers New bubble (created at once, named after the folder, shown in the top bar), this folder's bubbles, and No bubble (which memory cannot undo)", async () => {
+    test("a new chat offers misc first and selected (Enter takes it, one misc bubble for every such chat), then New bubble (created at once, named after the folder, shown in the top bar) and this folder's bubbles", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-newbubble-"));
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }),
         copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       await a.start();
-      expect(await t.shows("bubble for this chat")).toContain("No bubble (no shared memory)");
-      await t.press({ name: "enter" });
+      expect(await t.shows("bubble for this chat")).toContain("misc (no project)");
+      await t.press({ name: "down" }, { name: "enter" });
       expect(t.text()).toContain(`name the new bubble: ${basename(dir)}`);
       await t.press({ name: "enter" });
       await Bun.sleep(50);
@@ -986,15 +1002,24 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
 
       await t.press({ name: "n", ctrl: true });
       expect(await t.shows("bubble for the new chat")).toContain(basename(dir));
-      await t.press({ name: "down" }, { name: "down" }, { name: "enter" });
+      await t.press({ name: "enter" });
       await Bun.sleep(50);
       const none = await readConversation(a.conversationId());
-      expect(none?.noBubble).toBe(true);
-      expect(none?.bubble).toBeNull();
+      expect(none?.noBubble).toBe(false);
+      const misc = none === null || none.bubble === null ? null : await readBubble(none.bubble);
+      expect(misc?.name).toBe("misc");
       await a.refresh();
-      expect(header()).toBe("no bubble");
+      expect(header()).toBe("bubble misc");
       const ensured = await ensureBubble(a.conversationId());
-      expect(ensured.ok ? "" : ensured.error).toContain("this chat has no bubble");
+      expect(ensured.ok ? ensured.data.id : ensured.error).toBe(misc?.id ?? "");
+
+      await t.press({ name: "n", ctrl: true });
+      expect(await t.shows("bubble for the new chat")).not.toContain("misc ·");
+      await t.press({ name: "enter" });
+      await Bun.sleep(50);
+      const again = await readConversation(a.conversationId());
+      expect(again?.id).not.toBe(none?.id);
+      expect(again?.bubble).toBe(misc?.id ?? "");
       a.stop();
     });
 
@@ -1182,6 +1207,8 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.press({ name: "escape" });
       const after = t.screen();
       expect(after?.kind === "chat" ? Bun.stripANSI(after.footer.join("\n")) : "").toContain("0 plugins · Ctrl+P");
+      const shared = (await readConversation(t.app.conversationId()))?.bubble ?? null;
+      if (shared !== null) await setBubblePlugin(shared, "example", null);
       await saveConfig({ plugins: [] });
       t.app.stop();
     });
@@ -1297,6 +1324,8 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const stuck = await createConversation(dir, "stuck");
       await Bun.sleep(5);
       const kept = await createConversation(dir, "kept");
+      const own = await createBubble(stuck.id, "stuck-bubble");
+      if (own.ok) await joinBubble(kept.id, own.data.id);
       const locked = join(paths.logs(stuck.id), "locked");
       mkdirSync(locked, { recursive: true });
       writeFileSync(join(locked, "agent.log"), "still open");

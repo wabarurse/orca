@@ -4,6 +4,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { BUILD_ID, errorMessage, parseJson, paths } from "../../config";
+import { settleBubble } from "../bubbles";
 import { deleting, readConversation, writeAtomic } from "../conversations";
 import { drainEvents, emitCore } from "../events";
 import { consume, pending, put } from "../inbox";
@@ -75,6 +76,8 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
   await mkdir(paths.daemon(conversation), { recursive: true, mode: 0o700 });
   const release = await tryStorageLock(lockPath(conversation), conversation);
   if (release === null) { options.log("another daemon holds this conversation\n"); return 70; }
+  const settled = await settleBubble(conversation);
+  if (!settled.ok) options.log(`bubble: ${settled.error}\n`);
   const transcript = openTranscript(paths.transcript(conversation, "orchestrator"));
   const userSeen = new Set<string>();
   let rolling: RollingCompactor | null = null;
