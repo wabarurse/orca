@@ -34,3 +34,16 @@ export async function readBounded(req: Request, max: number): Promise<Result<str
     text += decoder.decode(chunk, { stream: true });
   }
 }
+
+const PROXY_PEER = /^(?:::ffff:)?(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)\d{1,3}\.\d{1,3}(?:\.\d{1,3})?$|^::1$/;
+
+export function clientAddress(req: Request, peer: string): string {
+  if (!PROXY_PEER.test(peer)) return peer;
+  const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "";
+  return forwarded === "" ? peer : forwarded;
+}
+
+export function publicAddress(req: Request, peer: string): string {
+  const edge = req.headers.get("cf-connecting-ip")?.trim() ?? "";
+  return PROXY_PEER.test(peer) && edge !== "" ? edge : clientAddress(req, peer);
+}

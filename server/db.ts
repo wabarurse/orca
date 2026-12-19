@@ -9,7 +9,7 @@ import type { BlobStore } from "./blobs";
 
 export type Db = SQL;
 export type Device = { id: string; name: string };
-type Tx = SQL | TransactionSQL;
+export type Tx = SQL | TransactionSQL;
 
 const MIGRATIONS_DIR = join(import.meta.dir, "migrations");
 const SNAPSHOT_DAYS = 14, LIST_LIMIT = 5000;
@@ -20,7 +20,7 @@ function jsonOrNull(text: string): unknown {
   try { const parsed: unknown = JSON.parse(text); return parsed; } catch { return null; }
 }
 
-async function rows<T>(schema: z.ZodType<T>, query: Promise<unknown>): Promise<T[]> {
+export async function rows<T>(schema: z.ZodType<T>, query: Promise<unknown>): Promise<T[]> {
   return z.array(schema).parse(await query);
 }
 
@@ -96,9 +96,9 @@ async function store(tx: Tx, bubble: string, device: Device, change: Item, rev: 
 
 const refused = (change: Item, device: Device): boolean => stampMs(change.stamp) > Date.now() + SKEW_MS || bodySize(change) > ITEM_MAX_BYTES || !change.stamp.endsWith(device.id);
 
-type Written = { rev: number; name: string; accepted: string[]; rejected: string[] };
+export type Written = { rev: number; name: string; accepted: string[]; rejected: string[] };
 
-async function writeChanges(tx: Tx, bubble: string, device: Device, head: { name: string; rev: number }, changes: readonly Item[]): Promise<Written> {
+export async function writeChanges(tx: Tx, bubble: string, device: Device, head: { name: string; rev: number }, changes: readonly Item[]): Promise<Written> {
   const out: Written = { rev: head.rev, name: head.name, accepted: [], rejected: [] };
   for (const change of changes) {
     if (refused(change, device)) { out.rejected.push(change.key); continue; }

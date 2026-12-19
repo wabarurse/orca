@@ -93,5 +93,50 @@ On the device itself, `orca sync logout` forgets the token.
 
 ---
 
-🔒 **Security:** only your tailnet can reach the server, and anyone on it can register a device. Keep the tailnet to
-your own devices.
+## 🤖 bubbles in claude, chatgpt and gemini
+
+the server can also be a custom MCP connector, so the regular claude / chatgpt / gemini apps (web, desktop, phone)
+can read and write your bubbles: memory, notebook and behavior. no bubble picked = `misc`, the one misc bubble every
+device shares. what an app writes shows up on your devices on their next `orca sync`, and the other way round.
+
+it's off until you set these four in the Environment tab:
+
+```
+MCP_PUBLIC_PORT=8788
+MCP_PUBLIC_URL=https://bubbles.example.com
+MCP_TAILNET_URL=https://0x2e82a.tailc92ff8.ts.net:8787
+OWNER_LOGIN=<your tailscale login>
+```
+
+`OWNER_LOGIN` is your login exactly as the tailscale admin console shows it (users page), e.g. `you@github`.
+
+then:
+
+1. redeploy. the connector listens on `127.0.0.1:8788`, next to the sync server on `127.0.0.1:8787`.
+2. in your cloudflare tunnel, add a public hostname `bubbles.example.com` → `http://localhost:8788` (or
+   `http://orca-sync:8788` if cloudflared runs as a container on `dokploy-network`). route **only** 8788, never 8787.
+3. `tailscale serve` stays exactly as it is.
+
+connect an app with the URL `https://bubbles.example.com/mcp`:
+
+| app | where |
+|---|---|
+| claude | settings → connectors → add custom connector (phone uses the ones you add on web/desktop) |
+| chatgpt | settings → apps & connectors → advanced → developer mode, then create → MCP server URL, OAuth |
+| gemini | settings → connectors → add a custom MCP server; if it asks for a client id and secret, run `orca sync apps add gemini <the redirect URI it shows>` and paste what it prints |
+
+the app opens a sign-in page. it sends you to the approve page on your tailnet, so the browser has to be on a device
+that's on your tailnet (phone with tailscale on works). only `OWNER_LOGIN` can press allow.
+
+```sh
+orca sync apps
+orca sync apps revoke <id>
+```
+
+lists what's connected (created, last used) and cuts one off.
+
+---
+
+🔒 **Security:** only your tailnet can reach the sync server, and anyone on it can register a device. Keep the tailnet
+to your own devices. The internet reaches only the connector port (8788), and an app gets in only after you allow it
+on the tailnet approve page.

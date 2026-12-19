@@ -4,6 +4,11 @@
 !server/db.ts
 !server/blobs.ts
 !server/limits.ts
+!server/oauth.ts
+!server/public.ts
+!server/mcp.ts
+!server/tools.ts
+!server/store.ts
 !server/migrations/*.sql
 !src/core/sync/items.ts
 !src/config/result.ts

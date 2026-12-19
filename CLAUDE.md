@@ -144,7 +144,8 @@ What the core is:
   from 25% (~50k verbatim tail). Everything compaction replaces is archived in `archive.sqlite`; `memory search`
   finds it. Bubbles share memory nodes, notebook pages, behavior lines and plugin switches.
   A chat without a bubble (the picker's "misc (no project)", Esc on first open, headless, never chosen) joins the one
-  `misc` bubble of the home (`miscBubble`, `src/core/bubbles/store.ts`; its id is in `bubbles/misc.json`); old
+  `misc` bubble (`miscBubble`, `src/core/bubbles/store.ts`), the fixed id `MISC_ID` (`bubble-00000000`) on every device and
+  the server (an older per-home misc is renamed to it and its old id deleted on the server at the next sync); old
   no-bubble chats move there when opened (`settleBubble`: TUI header poll, daemon start, headless).
 - Sync (`src/core/sync/`, `src/cli/sync.ts`, `server/`): `orca sync` pushes and pulls each bubble and the user's
   `system-prompt.md` (scope `user`; behavior lines are bubble-only) with a self-hosted server, one item at a time (memory entry,
@@ -171,7 +172,9 @@ What the core is:
   Plugin data never syncs. `server/` (Bun; metadata in Postgres in the shared `infra-postgres`, file contents in the
   `infra-minio` bucket `orca` through Bun's S3 client; SQL migrations in `server/migrations/`; Dokploy compose, Tailscale
   only) imports only `src/core/sync/items.ts` and `src/config/result.ts`; see `server/README.md` (deploy and use) and
-  `server/NOTES.md` (storage, limits, migrations, cleanup). The engine reports progress as `SyncEvent`s
+  `server/NOTES.md` (storage, limits, migrations, cleanup, MCP connector). With the four `MCP_*`/`OWNER_LOGIN` env vars the
+  server is also an MCP connector for the Claude/ChatGPT/Gemini apps (public `/mcp` + OAuth via Cloudflare tunnel, approval
+  only on the tailnet page for `OWNER_LOGIN`); its tools write items as device `d-00000000`; `orca sync apps` lists/revokes apps. The engine reports progress as `SyncEvent`s
   (`events.ts`: connect, step, wait, scope start/plan/batch/done, plugin start/bytes/done, repo start/done) to a
   `Progress` callback and holds no terminal code; `cli/sync-progress.ts` renders them (TTY: one redrawn status line on
   stderr with finished lines kept above it; otherwise plain lines), changed scopes and the summary go to stdout, and

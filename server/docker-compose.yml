@@ -13,8 +13,13 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY}
       PLUGIN_MAX_BYTES: ${PLUGIN_MAX_BYTES:-2147483648}
       CLEANUP_HOUR: ${CLEANUP_HOUR:-4}
+      MCP_PUBLIC_PORT: ${MCP_PUBLIC_PORT:-}
+      MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
+      MCP_TAILNET_URL: ${MCP_TAILNET_URL:-}
+      OWNER_LOGIN: ${OWNER_LOGIN:-}
     ports:
       - "127.0.0.1:8787:8787"
+      - "127.0.0.1:8788:8788"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8787/v1/health || exit 1"]
       interval: 10s

@@ -2,10 +2,10 @@ import { z } from "zod";
 import { fail, ok, type Result } from "../../config";
 import { listConversations } from "../conversations";
 import { describeOwner, lockOwner, tryStorageLock } from "../lock";
-import { listBubbles, readBubble, removeBubbleShared } from "../bubbles";
+import { forgetRetiredMisc, listBubbles, miscBubble, readBubble, removeBubbleShared, retiredMisc } from "../bubbles";
 import { saveBackup, type Saved } from "./backup";
 import { scopeLabel, type Counts, type Progress, type ScopeResult } from "./events";
-import { BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Me, Registered, REQUEST_MAX_BYTES, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
+import { AddedApp, App, BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Me, Registered, REQUEST_MAX_BYTES, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
 import { applyItems, localItems, syncsKey, type LocalItem } from "./local";
 import { loadManifest, removeManifest, saveManifest, stampPending, type Known, type Manifest } from "./manifest";
 import { syncPlugins, type PendingPlugin } from "./plugins";
@@ -314,8 +314,21 @@ async function dropRemote(row: BubbleRow, progress: Progress, waitMs: number): P
   return result;
 }
 
+export async function retireOldMisc(settings: Settings, timeoutMs: number): Promise<Result<null, Problem>> {
+  await miscBubble();
+  for (const id of await retiredMisc()) {
+    const done = await call(settings, settings.server, "DELETE", `/v1/bubbles/${id}`, null, z.unknown(), timeoutMs);
+    if (!done.ok && done.error.kind !== "gone") return fail(during(`retiring the old misc bubble ${id}`, done.error));
+    await removeManifest(id);
+    await forgetRetiredMisc(id);
+  }
+  return ok(null);
+}
+
 export async function syncAll(settings: Settings, timeoutMs: number, progress: Progress, waitMs: number): Promise<Result<SyncReport, Problem>> {
   progress({ kind: "connect", server: settings.server, device: settings.name });
+  const retired = await retireOldMisc(settings, Math.min(timeoutMs, LIST_TIMEOUT_MS));
+  if (!retired.ok) return retired;
   const rows = await listServerBubbles(settings, Math.min(timeoutMs, LIST_TIMEOUT_MS));
   if (!rows.ok) return fail(during(`listing bubbles on ${settings.server}`, rows.error));
   const scopes = [...new Set([USER_SCOPE, ...(await listBubbles()).map(b => b.id), ...rows.data.filter(r => !r.deleted).map(r => r.id)])]
@@ -338,6 +351,19 @@ export async function deleteEverywhere(id: string): Promise<Result<null, Problem
   if (!done.ok && done.error.kind !== "gone") return done;
   await removeManifest(id);
   return ok(null);
+}
+
+export async function connectedApps(settings: Settings): Promise<Result<App[], Problem>> {
+  return call(settings, settings.server, "GET", "/v1/apps", null, z.array(App), 30_000);
+}
+
+export async function addConnectedApp(settings: Settings, name: string, redirectUri: string): Promise<Result<AddedApp, Problem>> {
+  return call(settings, settings.server, "POST", "/v1/apps", { name, redirectUri }, AddedApp, 30_000);
+}
+
+export async function revokeConnectedApp(settings: Settings, id: string): Promise<Result<boolean, Problem>> {
+  const done = await call(settings, settings.server, "DELETE", `/v1/apps/${encodeURIComponent(id)}`, null, z.object({ revoked: z.boolean() }), 30_000);
+  return done.ok ? ok(done.data.revoked) : done;
 }
 
 export function describeCounts(counts: Counts): string {
