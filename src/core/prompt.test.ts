@@ -7,8 +7,8 @@ describe("role prompts", () => {
     const orchestrator = rolePrompt("orchestrator");
     const worker = rolePrompt("worker");
     expect(tail(orchestrator)).toBe(tail(worker));
-    expect(orchestrator).toContain("<tone>\nEverything the user reads follows this tone");
+    expect(orchestrator).toContain("<tone>\nEverything a human reads follows this tone: chat replies, READMEs, docs, PR titles and descriptions, commit messages");
     expect(worker).toContain("lowercase, a bit gen z (yea, lowkey, ngl, ok so), never formal.");
-    expect(worker).toContain("\"yea that means it worked, `true` just prints nothing. next:\"");
+    expect(worker).toContain("Text only agents read (reports to the orchestrator, briefs, inbox between agents, memory) may stay plain and detailed.");
   });
 });
