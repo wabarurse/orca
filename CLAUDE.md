@@ -128,8 +128,10 @@ What the core is:
 - Sync (`src/core/sync/`, `src/cli/sync.ts`, `server/`): `orca sync` pushes and pulls each bubble and the user's
   `system-prompt.md` (scope `user`; behavior lines are bubble-only) with a self-hosted server, one item at a time (memory entry,
   node head, page, behavior line, plugin switch, bubble name); the later hybrid-clock stamp wins, deletes are
-  tombstones, and each device keeps a manifest and cursor per scope in `~/.orca/sync/` (token in `~/.orca/sync.json`,
-  0600; the server URL must be https except loopback). Items are stamped when they were edited or deleted
+  tombstones, and each device keeps a manifest and cursor per scope in `~/.orca/sync/` (`orca sync setup [url]` checks
+  `/v1/health` and registers the device by hostname with no pairing code, `POST /v1/register`; anyone who reaches the
+  server can register, so the tailnet is the trust boundary; token in `~/.orca/sync.json`, 0600; the server URL must be
+  https except loopback). Items are stamped when they were edited or deleted
   (`stampPending`, `manifest.ts`: the item's own edit time, a deletion when first seen, always above the last known
   stamp) and kept as `pending` until the server accepts them; only accepted items count as pushed. A first sync of an
   existing bubble takes the server's value for items that differ after saving the local value in `~/.orca/sync/backups/`.

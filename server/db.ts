@@ -49,21 +49,16 @@ export async function authenticate(sql: Db, token: string): Promise<Device | nul
   return found[0] ?? null;
 }
 
-export async function addPairing(sql: Db, name: string): Promise<string> {
-  const code = randomBytes(8).toString("base64url").slice(0, 10);
-  await sql`delete from pairings where expires_at < now()`;
-  await sql`insert into pairings (code_sha256, device_name, expires_at) values (${sha256(code)}, ${name}, now() + interval '10 minutes')`;
-  return code;
-}
-
-export async function pair(sql: Db, code: string): Promise<{ device: string; name: string; token: string } | null> {
+export async function register(sql: Db, wanted: string): Promise<{ device: string; name: string; token: string }> {
   return sql.begin(async tx => {
-    const [pairing] = await rows(z.object({ device_name: z.string() }), tx`delete from pairings where code_sha256 = ${sha256(code)} and expires_at > now() returning device_name`);
-    if (pairing === undefined) return null;
+    await tx`select pg_advisory_xact_lock(4208)`;
+    await tx`delete from devices where revoked_at is not null and (name = ${wanted} or name like ${`${wanted}-%`})`;
+    const taken = new Set((await rows(z.object({ name: z.string() }), tx`select name from devices where name = ${wanted} or name like ${`${wanted}-%`}`)).map(d => d.name));
+    let name = wanted;
+    for (let n = 2; taken.has(name); n++) name = `${wanted}-${n}`;
     const device = `d-${randomBytes(4).toString("hex")}`, token = randomBytes(32).toString("hex");
-    await tx`delete from devices where name = ${pairing.device_name} and revoked_at is not null`;
-    await tx`insert into devices (id, name, token_sha256) values (${device}, ${pairing.device_name}, ${sha256(token)})`;
-    return { device, name: pairing.device_name, token };
+    await tx`insert into devices (id, name, token_sha256) values (${device}, ${name}, ${sha256(token)})`;
+    return { device, name, token };
   });
 }
 
@@ -225,7 +220,6 @@ export async function cleanup(sql: Db, blobs: BlobStore): Promise<Cleaned> {
     const expired = await rows(z.object({ object: z.string() }), tx`delete from blobs where unused_since < now() - ${keep}::interval and not exists
       (select 1 from plugin_versions v, jsonb_array_elements(v.files) f where f->>'sha256' = blobs.sha256) returning object`);
     await tx`delete from snapshots where taken_at < now() - ${`${SNAPSHOT_DAYS} days`}::interval`;
-    await tx`delete from pairings where expires_at < now()`;
     return { snapshot, items: items.length, bubbles: bubbles.length, versions: versions.length, expired: expired.map(b => b.object) };
   });
   for (const object of done.expired) await blobs.remove(object).catch(() => undefined);

@@ -6,9 +6,9 @@ import { findBubble, joinBubble, listBubbles, removeUnusedBubble, setBubbleDirec
 import { readConversation } from "../core/conversations";
 import { builtinPlugins, pluginHash } from "../core/plugins";
 import {
-  cloneStaged, deleteEverywhere, describeCounts, login, logout, markInstalled, readSettings, saveSettings, scopesWithLocalChanges, serverProblem, syncAll, type PendingPlugin, type ScopeResult, type Settings, type SyncReport,
+  cloneStaged, deleteEverywhere, describeCounts, logout, markInstalled, readSettings, saveSettings, scopesWithLocalChanges, serverProblem, setup, syncAll, type PendingPlugin, type ScopeResult, type Settings, type SyncReport,
 } from "../core/sync/client";
-import { PLUGIN, SCOPE, USER_SCOPE } from "../core/sync/items";
+import { deviceName, PLUGIN, SCOPE, USER_SCOPE } from "../core/sync/items";
 import { installStaged } from "./plugin";
 
 type Out = (text: string) => void;
@@ -16,7 +16,7 @@ const misuse = (err: Out, reason: string, usage: string): number => { err(`orca:
 type Ask = (question: string) => Promise<boolean>;
 
 export const SYNC_USAGE = `orca sync [--yes]                     push and pull every bubble with the sync server; lists only bubbles that changed
-  orca sync login <url> | logout       pair this device (asks for a code from: bun server/main.ts device add <name>) or forget its token
+  orca sync setup [url] | logout       connect this device to your sync server (asks for the URL if not given) or forget its token
   orca sync off|on <bubble|user>       stop or resume syncing one bubble (user = your system prompt)
   orca sync plugins off|on <name>      stop or resume syncing one plugin's code`;
 
@@ -35,7 +35,7 @@ const result = (r: ScopeResult): string => {
 
 async function toggle(list: "off" | "pluginsOff", state: string, name: string, out: Out, err: Out): Promise<number> {
   const settings = await readSettings();
-  if (settings === null) { out("not logged in: orca sync login <url>\n"); return 1; }
+  if (settings === null) { out("sync is not set up on this device: orca sync setup <url>\n"); return 1; }
   let id = name;
   if (list === "off" && name !== USER_SCOPE) {
     const found = await findBubble(name);
@@ -64,14 +64,19 @@ async function consent(pending: readonly PendingPlugin[], yes: boolean, out: Out
   return 1;
 }
 
-async function pair(url: string | undefined, out: Out, err: Out): Promise<number> {
-  const problem = url === undefined ? "a server URL is required" : serverProblem(url);
-  if (url === undefined || problem !== null) return misuse(err, problem ?? "orca sync login needs the server URL", "orca sync login <url>");
-  const code = prompt("pairing code (from: bun server/main.ts device add <name>):")?.trim() ?? "";
-  if (code.length === 0) { out("no code entered; nothing saved\n"); return 1; }
-  const done = await login(url, code, hostname().split(".")[0] ?? "device");
-  if (!done.ok) { out(`login failed: ${done.error.message}\n`); return 1; }
-  out(`paired as ${done.data.name} (${done.data.device}); token saved in ${join(paths.root, "sync.json")}\n`);
+const SETUP_USAGE = "orca sync setup [url]";
+
+async function setUp(given: string | undefined, out: Out, err: Out, interactive: boolean): Promise<number> {
+  const url = (given ?? (interactive ? prompt("sync server URL (e.g. https://orca.<tailnet>.ts.net):") ?? "" : "")).trim();
+  if (url === "") return misuse(err, "orca sync setup needs the server URL", SETUP_USAGE);
+  const problem = serverProblem(url);
+  if (problem !== null) return misuse(err, problem, SETUP_USAGE);
+  const done = await setup(url, deviceName(hostname()));
+  if (!done.ok) { out(`setup failed: ${done.error.message}\n`); return 1; }
+  const { settings, registered } = done.data;
+  out(registered ? `registered this device as ${settings.name} (${settings.device}) on ${settings.server}; token saved in ${join(paths.root, "sync.json")}\n`
+    : `already set up as ${settings.name} (${settings.device}) on ${settings.server}\n`);
+  out("next: orca sync\n");
   return 0;
 }
 
@@ -122,9 +127,10 @@ async function toggles(args: string[], out: Out, err: Out): Promise<number | nul
   return null;
 }
 
-async function admin(args: string[], out: Out, err: Out): Promise<number | null> {
+async function admin(args: string[], out: Out, err: Out, interactive: boolean): Promise<number | null> {
   const [action, first] = args;
-  if (action === "login") return args.length > 2 ? misuse(err, "sync login takes one URL", "orca sync login <url>") : pair(first, out, err);
+  if (action === "setup") return args.length > 2 ? misuse(err, "sync setup takes one URL", SETUP_USAGE) : setUp(first, out, err, interactive);
+  if (action === "login") return misuse(err, "orca sync login was replaced by orca sync setup (no pairing code needed)", SETUP_USAGE);
   if (action === "logout") { out(await logout() ? "token removed from this device; revoke it on the server with: bun server/main.ts device revoke <name>\n" : "not logged in\n"); return 0; }
   const toggled = await toggles(args, out, err);
   if (toggled !== null) return toggled;
@@ -139,10 +145,10 @@ async function unreachable(settings: Settings, out: Out): Promise<number> {
 }
 
 export async function runSync(args: string[], out: Out, err: Out, ask: Ask, interactive: boolean): Promise<number> {
-  const handled = await admin(args, out, err);
+  const handled = await admin(args, out, err, interactive);
   if (handled !== null) return handled;
   const settings = await readSettings();
-  if (settings === null) { out("not logged in: orca sync login <url>\n"); return 1; }
+  if (settings === null) { out("sync is not set up on this device: orca sync setup <url>\n"); return 1; }
   const report = await syncAll(settings, 120_000);
   if (!report.ok && report.error.kind === "unreachable") return unreachable(settings, out);
   if (!report.ok) { out(`sync failed: ${report.error.message}\n`); return 1; }

@@ -53,7 +53,7 @@ Rules:
   only bubbles that changed; pulled plugin code is installed only after the user confirms (the prompt lists each
   plugin and any git repos it pins; nothing is fetched before that, and without `--yes` a non-interactive run never
   clones). Run `orca sync`, `orca sync off|on <bubble|user>`, `orca sync plugins off|on <name>` or
-  `orca bubble join <name|id>` (link a chat to a pulled bubble) only when the user asks; never `orca sync login` or
+  `orca bubble join <name|id>` (link a chat to a pulled bubble) only when the user asks; never `orca sync setup` or
   `logout`. The server lives in `server/` of the orca repository (`server/README.md`).
 - Your system prompt is orca's built-in prompt, then the user's `~/.orca/system-prompt.md` (orca creates it with one
   comment line and never overwrites it; `orca prompt path` prints its path), then the bubble's behavior lines (rules

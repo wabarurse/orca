@@ -1,10 +1,10 @@
 import { SQL } from "bun";
 import { z } from "zod";
 import { fail, ok, parseJson, type Result } from "../src/config/result";
-import { BLOB, BUNDLE_LIST_MAX_BYTES, PLUGIN, PLUGIN_HASH, PutPlugin, REQUEST_MAX_BYTES, SCOPE, SyncRequest } from "../src/core/sync/items";
+import { BLOB, BUNDLE_LIST_MAX_BYTES, PLUGIN, PLUGIN_HASH, PutPlugin, Register, REQUEST_MAX_BYTES, SCOPE, SyncRequest } from "../src/core/sync/items";
 import { s3Blobs, type BlobStore } from "./blobs";
 import {
-  addBlob, addPairing, authenticate, cleanup, deleteBubble, findBlob, listBubbles, listDevices, listPlugins, migrate, pair, pluginFiles, putPlugin, revokeDevice, syncBubble, type Db, type Device,
+  addBlob, authenticate, cleanup, deleteBubble, findBlob, listBubbles, listDevices, listPlugins, migrate, pluginFiles, putPlugin, register, revokeDevice, syncBubble, type Db, type Device,
 } from "./db";
 import { limiter, readBounded, type Limiter } from "./limits";
 
@@ -20,13 +20,13 @@ const Env = z.object({
   PLUGIN_MAX_BYTES: z.coerce.number().int().positive().default(2 * 1024 ** 3),
 });
 const DAY_MS = 86_400_000;
-const PAIR_BODY_MAX = 4096, PAIR_WINDOW_MS = 10 * 60_000;
-const Pair = z.object({ code: z.string().min(1).max(64), name: z.string().max(60) });
+const REGISTER_BODY_MAX = 4096, REGISTER_WINDOW_MS = 10 * 60_000;
+const PROXY_PEER = /^(?:::ffff:)?(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)\d{1,3}\.\d{1,3}(?:\.\d{1,3})?$|^::1$/;
 
 const json = (body: unknown, status = 200): Response => Response.json(body, { status });
 const problem = (status: number, message: string): Response => json({ error: message }, status);
 
-type Ctx = { sql: Db; blobs: BlobStore; max: number; pairIp: Limiter; pairAll: Limiter };
+type Ctx = { sql: Db; blobs: BlobStore; max: number; registerIp: Limiter; registerAll: Limiter };
 type Request3 = { req: Request; device: Device; id: string; hash: string; parts: string[] };
 type Route = (ctx: Ctx, call: Request3) => Promise<Response>;
 
@@ -38,12 +38,17 @@ async function body<T>(req: Request, schema: z.ZodType<T>, max: number): Promise
   return parsed !== null && parsed.success ? ok(parsed.data) : fail(problem(400, "unexpected body"));
 }
 
-async function pairRoute(ctx: Ctx, req: Request, peer: string): Promise<Response> {
-  if (!ctx.pairIp.allow(peer) || !ctx.pairAll.allow("all")) return problem(429, "too many pairing attempts; wait a few minutes");
-  const input = await body(req, Pair, PAIR_BODY_MAX);
+export function clientAddress(req: Request, peer: string): string {
+  if (!PROXY_PEER.test(peer)) return peer;
+  const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "";
+  return forwarded === "" ? peer : forwarded;
+}
+
+async function registerRoute(ctx: Ctx, req: Request, peer: string): Promise<Response> {
+  if (!ctx.registerIp.allow(clientAddress(req, peer)) || !ctx.registerAll.allow("all")) return problem(429, "too many devices registered; wait a few minutes");
+  const input = await body(req, Register, REGISTER_BODY_MAX);
   if (!input.ok) return input.error;
-  const paired = await pair(ctx.sql, input.data.code);
-  return paired === null ? problem(403, "unknown or expired pairing code") : json(paired);
+  return json(await register(ctx.sql, input.data.name));
 }
 
 const syncRoute: Route = async (ctx, { req, device, id, parts }) => {
@@ -91,6 +96,7 @@ const getBlobRoute: Route = async (ctx, { id }) => {
 };
 
 const ROUTES = new Map<string, Route>([
+  ["GET /v1/device", async (_ctx, { device }) => json({ device: device.id, name: device.name })],
   ["GET /v1/bubbles", async ctx => json(await listBubbles(ctx.sql))],
   ["POST /v1/bubbles/:/:", syncRoute], ["DELETE /v1/bubbles/:", deleteRoute],
   ["GET /v1/plugins", async ctx => json(await listPlugins(ctx.sql))],
@@ -98,12 +104,12 @@ const ROUTES = new Map<string, Route>([
 ]);
 
 export function handler(sql: Db, blobs: BlobStore, max: number): (req: Request, peer: string) => Promise<Response> {
-  const ctx: Ctx = { sql, blobs, max, pairIp: limiter(10, PAIR_WINDOW_MS), pairAll: limiter(40, PAIR_WINDOW_MS) };
+  const ctx: Ctx = { sql, blobs, max, registerIp: limiter(10, REGISTER_WINDOW_MS), registerAll: limiter(40, REGISTER_WINDOW_MS) };
   return async (req, peer) => {
     const url = new URL(req.url), parts = url.pathname.split("/").filter(p => p !== "");
     const route = `${req.method} /${parts.map((p, n) => n >= 2 ? ":" : p).join("/")}`;
     if (route === "GET /v1/health") return json({ ok: true });
-    if (route === "POST /v1/pair") return pairRoute(ctx, req, peer);
+    if (route === "POST /v1/register") return registerRoute(ctx, req, peer);
     const token = /^Bearer (\S+)$/.exec(req.headers.get("authorization") ?? "")?.[1] ?? null;
     const device = token === null ? null : await authenticate(sql, token);
     if (device === null) return problem(401, "missing, unknown or revoked device token");
@@ -121,7 +127,6 @@ async function runCleanup(sql: Db, blobs: BlobStore, log: (text: string) => void
 
 const USAGE = `usage:
   bun server/main.ts                     serve (runs migrations first; nightly cleanup inside)
-  bun server/main.ts device add <name>   print a one-time pairing code (10 minutes) for orca sync login
   bun server/main.ts device list
   bun server/main.ts device revoke <name>
   bun server/main.ts cleanup             snapshot, then purge tombstones, deleted bubbles and replaced plugin versions older than 30 days and unused plugin files
@@ -129,7 +134,6 @@ const USAGE = `usage:
 
 async function command(sql: Db, blobs: BlobStore, argv: string[], log: (text: string) => void): Promise<number | null> {
   const [command, action, name] = argv;
-  if (command === "device" && action === "add" && name !== undefined) { log(`pairing code for ${name} (valid 10 minutes): ${await addPairing(sql, name)}\n`); return 0; }
   if (command === "device" && action === "list") { for (const d of await listDevices(sql)) log(`${d.id}  ${d.name.padEnd(20)} ${d.revoked ? "revoked" : `last seen ${d.last_seen ?? "never"}`}\n`); return 0; }
   if (command === "device" && action === "revoke" && name !== undefined) { log(await revokeDevice(sql, name) ? `revoked ${name}\n` : `no active device ${name}\n`); return 0; }
   if (command === "cleanup") { await runCleanup(sql, blobs, log); return 0; }
