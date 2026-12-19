@@ -29,8 +29,7 @@ function fakeServer(healthy: boolean, liar = false): Fake {
   const registered: string[] = [], tokensSeen: string[] = [], tokens = new Map<string, { device: string; name: string }>();
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async req => {
     const path = new URL(req.url).pathname;
-    const auth = req.headers.get("authorization");
-    if (auth !== null) tokensSeen.push(auth);
+    tokensSeen.push(...[req.headers.get("authorization")].filter((auth): auth is string => auth !== null));
     if (path === "/v1/health") return healthy ? Response.json({ ok: true }) : new Response("not found", { status: 404 });
     if (path === "/v1/proof" && req.method === "POST") return proveFake(await req.json(), tokens, liar);
     if (path === "/v1/register" && req.method === "POST") return registerFake(await req.json(), registered, tokens);
