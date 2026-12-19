@@ -31,12 +31,15 @@ const json = (body: unknown, status = 200, headers: Record<string, string> = {})
 const oauthError = (error: string, description: string, status = 400): Response => json({ error, error_description: description }, status);
 const text = (body: string, status: number): Response => new Response(body, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
 
-export type Limits = { register: Limiter[]; authorize: Limiter[]; token: Limiter[]; approve: Limiter[] };
+export type Limits = { register: Limiter[]; authorize: Limiter[]; token: Limiter[]; approve: Limiter[]; tokenClient: Limiter; mcpClient: Limiter; mcpRefused: Limiter };
 export const oauthLimits = (): Limits => ({
   register: [limiter(10, WINDOW_MS), limiter(40, WINDOW_MS)],
-  authorize: [limiter(30, WINDOW_MS), limiter(200, WINDOW_MS)],
-  token: [limiter(60, WINDOW_MS), limiter(600, WINDOW_MS)],
+  authorize: [limiter(30, WINDOW_MS), limiter(500, WINDOW_MS)],
+  token: [limiter(60, WINDOW_MS), limiter(3000, WINDOW_MS)],
   approve: [limiter(60, WINDOW_MS), limiter(200, WINDOW_MS)],
+  tokenClient: limiter(60, WINDOW_MS),
+  mcpClient: limiter(1200, WINDOW_MS),
+  mcpRefused: limiter(60, WINDOW_MS),
 });
 export const allowed = (pair: Limiter[], address: string): boolean => pair[0]?.allow(address) === true && pair[1]?.allow("all") === true;
 
@@ -118,7 +121,7 @@ async function findClient(sql: Db, id: string): Promise<Client | null> {
 }
 
 export type AuthRequest = { client: Client; redirectUri: string; challenge: string; state: string };
-type Refusal = { redirect: string | null; message: string };
+type Refusal = string;
 
 const withParams = (uri: string, params: Record<string, string>): string => {
   const url = new URL(uri);
@@ -134,24 +137,21 @@ function resourceOk(config: McpConfig, resource: string | null): boolean {
 
 export async function checkAuthorize(sql: Db, config: McpConfig, params: URLSearchParams): Promise<Result<AuthRequest, Refusal>> {
   const client = await findClient(sql, params.get("client_id") ?? "");
-  if (client === null) return fail({ redirect: null, message: "unknown app (client_id); add the connector again" });
+  if (client === null) return fail("unknown app (client_id); add the connector again");
   const given = params.get("redirect_uri");
   const redirectUri = given ?? (client.redirectUris.length === 1 ? client.redirectUris[0] ?? "" : "");
-  if (!client.redirectUris.includes(redirectUri)) return fail({ redirect: null, message: "redirect_uri is not one this app registered" });
-  const state = params.get("state") ?? "";
-  const refuse = (error: string, description: string): Result<AuthRequest, Refusal> =>
-    fail({ redirect: withParams(redirectUri, { error, error_description: description, state, iss: config.publicUrl }), message: description });
-  if (params.get("response_type") !== "code") return refuse("unsupported_response_type", "only response_type=code");
+  if (!client.redirectUris.includes(redirectUri)) return fail("redirect_uri is not one this app registered");
+  if (params.get("response_type") !== "code") return fail("only response_type=code");
   const challenge = params.get("code_challenge") ?? "";
-  if (params.get("code_challenge_method") !== "S256" || !CHALLENGE.test(challenge)) return refuse("invalid_request", "PKCE with code_challenge_method=S256 is required");
-  if (!resourceOk(config, params.get("resource"))) return refuse("invalid_target", `resource must be ${resourceUrl(config)}`);
-  return ok({ client, redirectUri, challenge, state });
+  if (params.get("code_challenge_method") !== "S256" || !CHALLENGE.test(challenge)) return fail("PKCE with code_challenge_method=S256 is required");
+  if (!resourceOk(config, params.get("resource"))) return fail(`resource must be ${resourceUrl(config)}`);
+  return ok({ client, redirectUri, challenge, state: params.get("state") ?? "" });
 }
 
 export async function authorizeRoute(sql: Db, config: McpConfig, req: Request): Promise<Response> {
   const params = new URL(req.url).searchParams;
   const checked = await checkAuthorize(sql, config, params);
-  if (!checked.ok) return checked.error.redirect === null ? text(checked.error.message, 400) : Response.redirect(checked.error.redirect, 302);
+  if (!checked.ok) return text(checked.error, 400);
   const target = new URL(`${config.tailnetUrl}/mcp-auth/approve`);
   for (const [key, value] of params) target.searchParams.set(key, value);
   return Response.redirect(target.toString(), 302);
@@ -159,19 +159,23 @@ export async function authorizeRoute(sql: Db, config: McpConfig, req: Request): 
 
 const PAGE_HEADERS = { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", "referrer-policy": "no-referrer", ...NO_STORE };
 const page = (body: string, status = 200): Response => new Response(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>orca bubbles</title>
-<style>body{font:16px/1.5 system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;color:#222}button{font:inherit;padding:.5rem 1.2rem;margin-right:.5rem;border-radius:.4rem;border:1px solid #888;background:#fff}button.allow{background:#222;color:#fff}code{background:#eee;padding:0 .2rem}</style></head><body>${body}</body></html>`, { status, headers: PAGE_HEADERS });
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;color:#222}button{font:inherit;padding:.5rem 1.2rem;margin-right:.5rem;border-radius:.4rem;border:1px solid #888;background:#fff}button.allow{background:#222;color:#fff}code{background:#eee;padding:0 .2rem}.warn{background:#fee;border:1px solid #c33;padding:.5rem;border-radius:.4rem}</style></head><body>${body}</body></html>`, { status, headers: PAGE_HEADERS });
+
+const KNOWN_HOSTS = new Set(["claude.ai", "chatgpt.com", "chat.openai.com", "gemini.google.com", "vertexaisearch.cloud.google.com"]);
 
 export const ownerOf = (req: Request, config: McpConfig): boolean => req.headers.get("tailscale-user-login") === config.owner;
 
 export async function approvePage(sql: Db, config: McpConfig, req: Request): Promise<Response> {
   if (!ownerOf(req, config)) return page("<p>only the owner of this server can approve apps.</p>", 403);
   const checked = await checkAuthorize(sql, config, new URL(req.url).searchParams);
-  if (!checked.ok) return page(`<p>${escape(checked.error.message)}</p>`, 400);
+  if (!checked.ok) return page(`<p>${escape(checked.error)}</p>`, 400);
   const { client, redirectUri, challenge, state } = checked.data, id = random();
   await sql`insert into oauth_requests (id_sha256, client_id, redirect_uri, code_challenge, state, expires_at)
     values (${sha256(id)}, ${client.id}, ${redirectUri}, ${challenge}, ${state}, now() + ${`${REQUEST_SECONDS} seconds`}::interval)`;
-  return page(`<h2>connect ${escape(client.name)}?</h2><p>it gets to read and write your bubbles (memory, notebook, behavior) until you revoke it with <code>orca sync apps revoke ${escape(client.id)}</code>.</p>
-<p>it signs in through <code>${escape(new URL(redirectUri).host)}</code>.</p>
+  const host = new URL(redirectUri).host, known = KNOWN_HOSTS.has(host);
+  return page(`<h2>connect an app that signs in through <code>${escape(host)}</code>?</h2>
+${known ? "" : `<p class="warn">heads up: ${escape(host)} is not claude.ai, chatgpt.com or gemini.google.com. only allow it if you just added it yourself.</p>`}
+<p>it calls itself <b>${escape(client.name)}</b> (any app can pick that name). it gets to read and write your bubbles' memory and notebook, and read their behavior lines, until you revoke it with <code>orca sync apps revoke ${escape(client.id)}</code>.</p>
 <form method="post"><input type="hidden" name="request" value="${id}"><button class="allow" name="decision" value="allow">allow</button><button name="decision" value="deny">deny</button></form>`);
 }
 
@@ -205,12 +209,17 @@ const redirect = (location: string): Response => new Response(null, { status: 30
 
 type ClientAuth = { id: string; secret: string | null };
 
+function uriPart(text: string): string | null {
+  try { return decodeURIComponent(text); } catch { return null; }
+}
+
 function clientAuth(req: Request, form: URLSearchParams): ClientAuth | null {
   const basic = /^Basic (\S+)$/i.exec(req.headers.get("authorization") ?? "")?.[1] ?? null;
   if (basic !== null) {
-    const decoded = Buffer.from(basic, "base64").toString("utf8"), at = decoded.indexOf(":");
+    const pair = Buffer.from(basic, "base64").toString("utf8"), at = pair.indexOf(":");
     if (at < 0) return null;
-    return { id: decodeURIComponent(decoded.slice(0, at)), secret: decodeURIComponent(decoded.slice(at + 1)) };
+    const id = uriPart(pair.slice(0, at)), secret = uriPart(pair.slice(at + 1));
+    return id === null || secret === null ? null : { id, secret };
   }
   const id = form.get("client_id");
   return id === null ? null : { id, secret: form.get("client_secret") };
@@ -255,12 +264,18 @@ async function codeGrant(sql: Db, client: Client, form: URLSearchParams): Promis
   return issue(sql, client.id, found.grant_id);
 }
 
+const ROTATION_GRACE_SECONDS = 10;
+
 async function refreshGrant(sql: Db, client: Client, form: URLSearchParams): Promise<Response> {
   const token = sha256(form.get("refresh_token") ?? "");
-  const [rotated] = await rows(z.object({ grant_id: z.string() }), sql`update oauth_tokens set revoked_at = now()
+  const [rotated] = await rows(z.object({ grant_id: z.string() }), sql`update oauth_tokens set revoked_at = now(), rotated_at = now()
     where token_sha256 = ${token} and kind = 'refresh' and client_id = ${client.id} and revoked_at is null and expires_at > now() returning grant_id`);
   if (rotated !== undefined) return issue(sql, client.id, rotated.grant_id);
-  const [reused] = await rows(z.object({ grant_id: z.string() }), sql`select grant_id from oauth_tokens where token_sha256 = ${token} and kind = 'refresh' and revoked_at is not null`);
+  const [reused] = await rows(z.object({ grant_id: z.string(), recent: z.boolean(), live: z.boolean() }), sql`select grant_id,
+      coalesce(rotated_at > now() - ${`${ROTATION_GRACE_SECONDS} seconds`}::interval, false) as recent,
+      exists (select 1 from oauth_tokens g where g.grant_id = t.grant_id and g.revoked_at is null and g.expires_at > now()) as live
+    from oauth_tokens t where token_sha256 = ${token} and kind = 'refresh' and client_id = ${client.id} and revoked_at is not null`);
+  if (reused !== undefined && reused.recent && reused.live) return issue(sql, client.id, reused.grant_id);
   if (reused !== undefined) await revokeGrant(sql, reused.grant_id);
   return oauthError("invalid_grant", "unknown, expired or already used refresh token");
 }
@@ -270,10 +285,12 @@ async function readForm(req: Request): Promise<URLSearchParams | null> {
   return raw.ok ? new URLSearchParams(raw.data) : null;
 }
 
-export async function tokenRoute(sql: Db, req: Request): Promise<Response> {
+export async function tokenRoute(sql: Db, req: Request, perClient: Limiter): Promise<Response> {
   const form = await readForm(req);
   if (form === null) return oauthError("invalid_request", "unreadable form");
-  const client = await verifiedClient(sql, clientAuth(req, form));
+  const auth = clientAuth(req, form);
+  if (auth !== null && !perClient.allow(auth.id)) return oauthError("slow_down", "too many token requests for this app; wait a few minutes", 429);
+  const client = await verifiedClient(sql, auth);
   if (client === null) return oauthError("invalid_client", "unknown app or wrong client secret", 401);
   const grant = form.get("grant_type");
   if (grant === "authorization_code") return codeGrant(sql, client, form);

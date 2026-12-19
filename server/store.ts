@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { fail, ok, type Result } from "../src/config/result";
-import { editStamp, hashText, MISC_ID, MISC_NAME, SCOPE, SERVER_DEVICE, type Item } from "../src/core/sync/items";
+import { editStamp, hashText, MISC_ID, MISC_NAME, SERVER_DEVICE, type Item } from "../src/core/sync/items";
 import { rows, writeChanges, type Db, type Tx } from "./db";
 
 export type Stored = { key: string; stamp: string; rev: number; deleted: boolean; body: string | null };
@@ -8,12 +8,13 @@ export type Bubble = { id: string; name: string };
 export type Change = { key: string; body: string | null; hash: string | null };
 
 const SERVER = { id: SERVER_DEVICE, name: "mcp" };
+const BUBBLE_ID = /^bubble-[a-f0-9]{8}$/;
 const StoredRow = z.object({ key: z.string(), stamp: z.string(), rev: z.coerce.number(), deleted: z.boolean(), body: z.string().nullable() });
 const BubbleName = z.object({ id: z.string(), name: z.string() });
 
 export async function serverBubbles(sql: Db): Promise<Bubble[]> {
   const found = await rows(BubbleName, sql`select id, name from bubbles where deleted_at is null order by name, id`);
-  const others = found.filter(b => b.id !== MISC_ID);
+  const others = found.filter(b => b.id !== MISC_ID && BUBBLE_ID.test(b.id));
   return [{ id: MISC_ID, name: MISC_NAME }, ...others];
 }
 
@@ -21,7 +22,7 @@ export async function resolveBubble(sql: Db, given: string | null): Promise<Resu
   const wanted = (given ?? "").trim();
   if (wanted === "" || wanted === MISC_ID || wanted.toLowerCase() === MISC_NAME) return ok({ id: MISC_ID, name: MISC_NAME });
   const all = await serverBubbles(sql);
-  if (SCOPE.test(wanted)) {
+  if (BUBBLE_ID.test(wanted)) {
     const byId = all.find(b => b.id === wanted);
     return byId === undefined ? fail(`no bubble ${wanted}; the bubbles tool lists them`) : ok(byId);
   }
@@ -44,8 +45,8 @@ export type PageRow = { id: string; title: string; summary: string; createdAt: s
 
 export async function pageRows(sql: Db, bubble: string): Promise<PageRow[]> {
   const found = await rows(z.object({ key: z.string(), title: z.string().nullable(), summary: z.string().nullable(), created: z.string().nullable(), bytes: z.coerce.number().nullable() }),
-    sql`select key, (body::jsonb)->>'title' as title, (body::jsonb)->>'summary' as summary, (body::jsonb)->>'createdAt' as created,
-      octet_length((body::jsonb)->>'content') as bytes from items where bubble_id = ${bubble} and left(key, 5) = 'page:' and not deleted`);
+    sql`select key, (body::json)->>'title' as title, (body::json)->>'summary' as summary, (body::json)->>'createdAt' as created,
+      size as bytes from items where bubble_id = ${bubble} and left(key, 5) = 'page:' and not deleted`);
   return found.map(row => ({ id: row.key.slice(5), title: row.title ?? "", summary: row.summary ?? "", createdAt: row.created ?? "", bytes: row.bytes ?? 0 }))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
@@ -78,5 +79,5 @@ export async function writeItems(sql: Db, bubble: Bubble, prefix: string, plan: 
     if (written.rejected.length > 0) throw new Error(`refused ${written.rejected.join(", ")}`);
     await tx`update bubbles set rev = ${written.rev}, name = ${written.name} where id = ${bubble.id}`;
     return ok(written.rev);
-  }).catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));
+  }).catch(() => fail("could not save that; try again"));
 }

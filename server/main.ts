@@ -18,6 +18,7 @@ const Env = z.object({
   DATABASE_URL: z.string().min(1, "set DATABASE_URL, e.g. postgres://orca:<pw>@infra-postgres:5432/orca?sslmode=disable"),
   PORT: z.coerce.number().int().default(8787),
   HOST: z.string().default("0.0.0.0"),
+  MCP_PUBLIC_HOST: z.string().default("0.0.0.0"),
   CLEANUP_HOUR: z.coerce.number().int().min(0).max(23).default(4),
   S3_ENDPOINT: z.string().min(1, "set S3_ENDPOINT, e.g. http://infra-minio:9000"),
   S3_BUCKET: z.string().min(1, "set S3_BUCKET, e.g. orca"),
@@ -178,10 +179,15 @@ async function command(sql: Db, blobs: BlobStore, argv: string[], log: (text: st
   return null;
 }
 
+const internalError = (log: (text: string) => void) => (error: Error): Response => {
+  log(`request failed: ${error.message}\n`);
+  return problem(500, "internal error");
+};
+
 function servePublic(env: Env, mcp: McpConfig, sql: Db, limits: Limits, log: (text: string) => void): void {
   const handle = publicHandler(sql, mcp, limits);
-  const server = Bun.serve({ hostname: env.HOST, port: env.MCP_PUBLIC_PORT ?? 0, idleTimeout: 120, maxRequestBodySize: MCP_BODY_MAX + 1024,
-    fetch: (req, srv) => handle(req, srv.requestIP(req)?.address ?? "unknown"), error: error => problem(500, error.message) });
+  const server = Bun.serve({ hostname: env.MCP_PUBLIC_HOST, port: env.MCP_PUBLIC_PORT ?? 0, idleTimeout: 120, maxRequestBodySize: MCP_BODY_MAX + 1024,
+    fetch: (req, srv) => handle(req, srv.requestIP(req)?.address ?? "unknown"), error: internalError(log) });
   log(`orca bubbles MCP connector on ${server.url.toString()} (public as ${mcp.publicUrl}/mcp)\n`);
 }
 
@@ -189,7 +195,7 @@ async function serve(env: Env, mcp: McpConfig | null, sql: Db, blobs: BlobStore,
   const limits = oauthLimits();
   const handle = handler(sql, blobs, env.PLUGIN_MAX_BYTES, mcp, limits);
   const server = Bun.serve({ hostname: env.HOST, port: env.PORT, idleTimeout: 255, maxRequestBodySize: env.PLUGIN_MAX_BYTES + 1024 * 1024,
-    fetch: (req, srv) => handle(req, srv.requestIP(req)?.address ?? "unknown"), error: error => problem(500, error.message) });
+    fetch: (req, srv) => handle(req, srv.requestIP(req)?.address ?? "unknown"), error: internalError(log) });
   log(`orca sync server on ${server.url.toString()}\n`);
   if (mcp !== null) servePublic(env, mcp, sql, limits, log);
   let lastCleanup = 0;

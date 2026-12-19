@@ -1,6 +1,6 @@
 import { fail, ok, type Result } from "../src/config/result";
 
-export type Limiter = { allow: (key: string, now?: number) => boolean };
+export type Limiter = { allow: (key: string, now?: number) => boolean; full: (key: string, now?: number) => boolean };
 
 export function limiter(max: number, windowMs: number): Limiter {
   const hits = new Map<string, number[]>();
@@ -12,6 +12,9 @@ export function limiter(max: number, windowMs: number): Limiter {
       hits.set(key, recent);
       if (hits.size > 10_000) for (const [name, times] of hits) if (times.every(at => now - at >= windowMs)) hits.delete(name);
       return true;
+    },
+    full(key, now = Date.now()) {
+      return (hits.get(key) ?? []).filter(at => now - at < windowMs).length >= max;
     },
   };
 }

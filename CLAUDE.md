@@ -174,7 +174,8 @@ What the core is:
   only) imports only `src/core/sync/items.ts` and `src/config/result.ts`; see `server/README.md` (deploy and use) and
   `server/NOTES.md` (storage, limits, migrations, cleanup, MCP connector). With the four `MCP_*`/`OWNER_LOGIN` env vars the
   server is also an MCP connector for the Claude/ChatGPT/Gemini apps (public `/mcp` + OAuth via Cloudflare tunnel, approval
-  only on the tailnet page for `OWNER_LOGIN`); its tools write items as device `d-00000000`; `orca sync apps` lists/revokes apps. The engine reports progress as `SyncEvent`s
+  only on the tailnet page for `OWNER_LOGIN`; the tailnet listener binds 127.0.0.1 in a tailscale sidecar's network namespace);
+  its memory/notebook tools write items as device `d-00000000`, behavior is read-only; `orca sync apps` lists/revokes apps. The engine reports progress as `SyncEvent`s
   (`events.ts`: connect, step, wait, scope start/plan/batch/done, plugin start/bytes/done, repo start/done) to a
   `Progress` callback and holds no terminal code; `cli/sync-progress.ts` renders them (TTY: one redrawn status line on
   stderr with finished lines kept above it; otherwise plain lines), changed scopes and the summary go to stdout, and

@@ -36,12 +36,12 @@ describe("orca sync setup", () => {
   test("registers this device with no code, saves the token 0600, and a second setup keeps it", async () => {
     const fake = fakeServer(true);
     try {
-      const first = await setup(`${fake.url}/`, "laptop");
+      const first = await setup(`${fake.url}/`, "laptop", false);
       expect(first.ok && first.data.registered).toBe(true);
       const saved = await readSettings();
       expect(saved).toMatchObject({ server: fake.url, device: "d-00000001", name: "laptop", token: "token-d-00000001" });
       expect((await stat(join(paths.root, "sync.json"))).mode & 0o777).toBe(0o600);
-      const again = await setup(fake.url, "laptop");
+      const again = await setup(fake.url, "laptop", false);
       expect(again.ok && !again.data.registered).toBe(true);
       expect(fake.registered).toEqual(["laptop"]);
     } finally { fake.stop(); }
@@ -50,17 +50,34 @@ describe("orca sync setup", () => {
   test("registers again when the saved token no longer works", async () => {
     const first = fakeServer(true), second = fakeServer(true);
     try {
-      expect((await setup(first.url, "desk")).ok).toBe(true);
-      const moved = await setup(second.url, "desk");
+      expect((await setup(first.url, "desk", false)).ok).toBe(true);
+      const moved = await setup(second.url, "desk", false);
       expect(moved.ok && moved.data.registered).toBe(true);
       expect((await readSettings())?.server).toBe(second.url);
     } finally { first.stop(); second.stop(); }
   });
 
+  test("--move keeps the device's token when the same server answers at a new address, and refuses a server that does not know it", async () => {
+    const fake = fakeServer(true), other = fakeServer(true);
+    try {
+      expect((await setup(fake.url, "desk", false)).ok).toBe(true);
+      const before = await readSettings();
+      const newAddress = fake.url.replace("127.0.0.1", "localhost");
+      const moved = await setup(newAddress, "desk", true);
+      expect(moved.ok && !moved.data.registered).toBe(true);
+      expect(await readSettings()).toEqual(before === null ? null : { ...before, server: newAddress });
+      expect(fake.registered).toEqual(["desk"]);
+      const refused = await setup(other.url, "desk", true);
+      expect(refused.ok).toBe(false);
+      expect(other.registered).toEqual([]);
+      expect((await readSettings())?.server).toBe(newAddress);
+    } finally { fake.stop(); other.stop(); }
+  });
+
   test("a URL that is not a sync server saves nothing", async () => {
     const before = await readSettings(), fake = fakeServer(false);
     try {
-      const done = await setup(fake.url, "laptop");
+      const done = await setup(fake.url, "laptop", false);
       expect(done.ok).toBe(false);
       expect(fake.registered).toEqual([]);
       expect(await readSettings()).toEqual(before);

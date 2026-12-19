@@ -18,6 +18,7 @@ type Ask = (question: string) => Promise<boolean>;
 
 export const SYNC_USAGE = `orca sync [--yes]                     push and pull every bubble with the sync server; lists only bubbles that changed
   orca sync setup [url] | logout       connect this device to your sync server (asks for the URL if not given) or forget its token
+  orca sync setup <url> --move         the same server moved to a new address: keep this device's token
   orca sync off|on <bubble|user>       stop or resume syncing one bubble (user = your system prompt)
   orca sync plugins off|on <name>      stop or resume syncing one plugin's code
   orca sync apps [revoke <id>]         list the apps (Claude, ChatGPT, Gemini) connected to your bubbles through the server, or cut one off
@@ -55,14 +56,14 @@ async function consent(pending: readonly PendingPlugin[], yes: boolean, out: Out
   return 1;
 }
 
-const SETUP_USAGE = "orca sync setup [url]";
+const SETUP_USAGE = "orca sync setup [url] [--move]";
 
-async function setUp(given: string | undefined, out: Out, err: Out, interactive: boolean): Promise<number> {
+async function setUp(given: string | undefined, move: boolean, out: Out, err: Out, interactive: boolean): Promise<number> {
   const url = (given ?? (interactive ? prompt("sync server URL (e.g. https://orca.<tailnet>.ts.net):") ?? "" : "")).trim();
   if (url === "") return misuse(err, "orca sync setup needs the server URL", SETUP_USAGE);
   const problem = serverProblem(url);
   if (problem !== null) return misuse(err, problem, SETUP_USAGE);
-  const done = await setup(url, deviceName(hostname()));
+  const done = await setup(url, deviceName(hostname()), move);
   if (!done.ok) { out(`setup failed: ${done.error.message}\n`); return 1; }
   const { settings, registered } = done.data;
   out(registered ? `registered this device as ${settings.name} (${settings.device}) on ${settings.server}; token saved in ${join(paths.root, "sync.json")}\n`
@@ -146,9 +147,12 @@ async function apps(args: string[], out: Out, err: Out): Promise<number> {
 }
 
 async function admin(args: string[], out: Out, err: Out, interactive: boolean): Promise<number | null> {
-  const [action, first] = args;
+  const [action] = args;
   if (action === "apps") return apps(args, out, err);
-  if (action === "setup") return args.length > 2 ? misuse(err, "sync setup takes one URL", SETUP_USAGE) : setUp(first, out, err, interactive);
+  if (action === "setup") {
+    const rest = args.slice(1).filter(arg => arg !== "--move");
+    return rest.length > 1 ? misuse(err, "sync setup takes one URL", SETUP_USAGE) : setUp(rest[0], args.includes("--move"), out, err, interactive);
+  }
   if (action === "login") return misuse(err, "orca sync login was replaced by orca sync setup (no pairing code needed)", SETUP_USAGE);
   if (action === "logout") { out(await logout() ? "token removed from this device; revoke it on the server with: bun server/main.ts device revoke <name>\n" : "not logged in\n"); return 0; }
   const toggled = await toggles(args, out, err);

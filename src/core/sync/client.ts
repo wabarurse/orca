@@ -21,15 +21,20 @@ export type SyncReport = { scopes: ScopeResult[]; plugins: PendingPlugin[]; uplo
 export type SetUp = { settings: Settings; registered: boolean };
 const Health = z.object({ ok: z.literal(true) });
 
-export async function setup(url: string, name: string): Promise<Result<SetUp, Problem>> {
+export async function setup(url: string, name: string, move: boolean): Promise<Result<SetUp, Problem>> {
   const server = url.trim().replace(/\/+$/, "");
   const health = await call(null, server, "GET", "/v1/health", null, Health, 10_000);
   if (!health.ok) return fail({ kind: health.error.kind, message: `${server} is not an orca sync server or is unreachable: ${health.error.message}` });
   const old = await readSettings();
-  if (old !== null && old.server === server) {
+  if (old !== null && (old.server === server || move)) {
     const known = await call(old, server, "GET", "/v1/device", null, Me, 10_000);
-    if (known.ok && known.data.device === old.device) return ok({ settings: old, registered: false });
+    if (known.ok && known.data.device === old.device) {
+      const moved = { ...old, server };
+      if (old.server !== server) await saveSettings(moved);
+      return ok({ settings: moved, registered: false });
+    }
   }
+  if (move) return fail({ kind: "setup", message: `${server} does not know this device's token; run orca sync setup ${server} without --move to register it` });
   const added = await call(null, server, "POST", "/v1/register", { name }, Registered, 15_000);
   if (!added.ok) return added;
   const settings: Settings = { server, device: added.data.device, name: added.data.name, token: added.data.token, off: old?.off ?? [], pluginsOff: old?.pluginsOff ?? [] };

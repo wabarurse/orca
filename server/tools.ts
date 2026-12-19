@@ -12,9 +12,7 @@ type Text = Result<string, string>;
 const BRANCHES = ["goals", "decisions", "how-it-works", "expected-behavior", "tried-and-rejected", "open-questions", "work-log"];
 const NODE_ID = new RegExp(`^(?:overview|(?:${BRANCHES.join("|")})(?:/[a-z0-9][a-z0-9-]{0,60}){1,3})$`);
 const LIMITS = { title: 80, summary: 200, entry: 700, keywords: 12, keyword: 40, sources: 8, source: 200, active: 40 };
-const NOTEBOOK = { title: 120, summary: 240, page: 8 * 1024 * 1024, read: 24_000, matches: 60 };
-const BEHAVIOR = { lines: 20, text: 200 };
-const BEHAVIOR_KEY = /^[a-zA-Z0-9._-]{1,100}$/;
+const NOTEBOOK = { pages: 200, bytes: 256 * 1024 * 1024, title: 120, summary: 240, page: 8 * 1024 * 1024, read: 24_000, matches: 60 };
 const PAGE_ID = /^page-[a-f0-9]{8}$/;
 
 const bubbleProp = { bubble: { type: "string", description: "Bubble name or id; default: misc." } };
@@ -35,7 +33,7 @@ export const TOOLS: ToolSpec[] = [
       retire: { type: "array", maxItems: 20, items: { type: "integer", minimum: 0 } },
       revision: { type: "integer", minimum: 1 },
     }, required: ["action"] } },
-  { name: "notebook", description: "A bubble's notebook of longer pages. list: titles and one-line summaries, newest first. read: a line range of a page. query: only the lines matching a pattern. put: save text with a title and a summary saying what it holds.",
+  { name: "notebook", description: "A bubble's notebook of longer pages. list: titles and one-line summaries, newest first. read: a line range of a page. query: only the lines containing a text. put: save text with a title and a summary saying what it holds.",
     inputSchema: { type: "object", properties: {
       ...bubbleProp,
       action: { type: "string", enum: ["list", "read", "put", "query"] },
@@ -44,16 +42,10 @@ export const TOOLS: ToolSpec[] = [
       summary: { type: "string", description: "put: one line, at most 240 characters." },
       content: { type: "string", description: "put: the text to save." },
       start_line: { type: "integer", minimum: 1 }, lines: { type: "integer", minimum: 1, maximum: 2000 },
-      pattern: { type: "string", description: "query: a regular expression (case-insensitive), else plain text." },
+      pattern: { type: "string", description: "query: plain text, case-insensitive." },
     }, required: ["action"] } },
-  { name: "behavior", description: "The user's standing rules for a bubble (behavior lines, at most 20 of 200 characters). explicit needs quote: the user's own words asking for it; tentative is for an inference.",
-    inputSchema: { type: "object", properties: {
-      ...bubbleProp,
-      action: { type: "string", enum: ["list", "save", "forget"] },
-      key: { type: "string" }, text: { type: "string" },
-      confidence: { type: "string", enum: ["explicit", "tentative"] },
-      quote: { type: "string", description: "explicit: the user's words, verbatim." },
-    }, required: ["action"] } },
+  { name: "behavior", description: "The user's standing rules for a bubble's orca chats (behavior lines), read-only here: the user changes them in orca.",
+    inputSchema: { type: "object", properties: { ...bubbleProp, action: { type: "string", enum: ["list"] } }, required: [] } },
 ];
 
 const line = (text: string): string => text.replace(/\s+/g, " ").replaceAll("<!--", "").replaceAll("-->", "").trim();
@@ -230,6 +222,9 @@ async function putPage(ctx: ToolCtx, bubble: Bubble, a: z.infer<typeof NotebookI
   if (summary === "" || summary.length > NOTEBOOK.summary) return fail(`a page needs a one-line summary of 1-${NOTEBOOK.summary} characters saying what it holds`);
   if (bytes === 0 || bytes > NOTEBOOK.page) return fail(`page content must be 1 byte to ${NOTEBOOK.page / 1024 / 1024} MiB`);
   const id = `page-${randomBytes(4).toString("hex")}`, meta = { title, summary, author: ctx.author, createdAt: new Date().toISOString() };
+  const pages = await pageRows(ctx.sql, bubble.id), total = pages.reduce((sum, p) => sum + p.bytes, 0);
+  if (pages.length >= NOTEBOOK.pages) return fail(`the notebook already holds ${pages.length} pages (limit ${NOTEBOOK.pages} over MCP); delete some in orca first`);
+  if (total + bytes > NOTEBOOK.bytes) return fail(`the notebook would hold more than ${NOTEBOOK.bytes / 1024 / 1024} MiB`);
   const written = await writeItems(ctx.sql, bubble, `page:${id}`, current => current.length > 0 ? fail("page id clash; try again")
     : ok([{ key: `page:${id}`, body: JSON.stringify({ ...meta, content }), hash: pageItemHash(id, hashText(content), meta) }]));
   return written.ok ? ok(`saved ${id} "${title}" (${bytes} bytes)`) : written;
@@ -251,9 +246,7 @@ function readLines(id: string, title: string, text: string, start: number, lines
 
 function queryLines(id: string, title: string, text: string, pattern: string): Text {
   if (pattern === "" || pattern.length > 300) return fail("query needs a pattern of 1-300 characters");
-  let test: (row: string) => boolean;
-  try { const re = new RegExp(pattern, "i"); test = row => re.test(row); }
-  catch { const plain = pattern.toLowerCase(); test = row => row.toLowerCase().includes(plain); }
+  const plain = pattern.toLowerCase(), test = (row: string): boolean => row.toLowerCase().includes(plain);
   const rows = text.split("\n"), found: string[] = [];
   let total = 0;
   rows.forEach((row, n) => { if (!test(row)) return; total++; if (found.length < NOTEBOOK.matches) found.push(`${n + 1}: ${row.slice(0, 400)}`); });
@@ -280,36 +273,17 @@ async function notebookTool(ctx: ToolCtx, bubble: Bubble, args: unknown): Promis
   }
 }
 
-const BehaviorInput = z.object({
-  action: z.enum(["list", "save", "forget"]), key: z.string().default(""), text: z.string().nullable().default(null),
-  confidence: z.enum(["explicit", "tentative"]).default("explicit"), quote: z.string().default(""),
-});
 const LineBody = z.object({ text: z.string(), confidence: z.enum(["explicit", "tentative"]), source: z.string(), quote: z.string(), at: z.string() });
 
-const liveLines = (items: readonly Stored[]): { key: string; line: z.infer<typeof LineBody> }[] =>
-  items.flatMap(item => { const parsedLine = item.deleted ? null : parsed(item.body, LineBody); return parsedLine === null ? [] : [{ key: item.key.slice(4), line: parsedLine }]; });
-
-function planLine(a: z.infer<typeof BehaviorInput>, author: string, current: readonly Stored[]): Result<Change[], string> {
-  const lines = liveLines(current), key = `beh:${a.key}`;
-  if (a.action === "forget") return lines.some(l => l.key === a.key) ? ok([{ key, body: null, hash: null }]) : fail(`no behavior line ${a.key}`);
-  const text = (a.text ?? "").replace(/\s+/g, " ").trim(), quote = a.quote.replace(/\s+/g, " ").trim().slice(0, 300);
-  if (text.length === 0 || text.length > BEHAVIOR.text) return fail(`a behavior line must be 1-${BEHAVIOR.text} characters`);
-  if (a.confidence === "explicit" && quote === "") return fail("an explicit line needs quote: the user's own words asking for it; or save it as tentative");
-  const others = lines.filter(l => l.key !== a.key);
-  if (others.length >= BEHAVIOR.lines) return fail(`already ${BEHAVIOR.lines} behavior lines: replace or forget one (keys: ${others.map(l => l.key).join(", ")})`);
-  const body = { text, confidence: a.confidence, source: a.confidence === "explicit" ? `mcp:${author}` : `inferred by ${author}`, quote: a.confidence === "explicit" ? quote : "", at: new Date().toISOString() };
-  return ok([{ key, body: JSON.stringify(body), hash: null }]);
-}
+const BehaviorInput = z.object({ action: z.literal("list").default("list") });
 
 async function behaviorTool(ctx: ToolCtx, bubble: Bubble, args: unknown): Promise<Text> {
-  const input = BehaviorInput.safeParse(args);
-  if (!input.success) return fail(`behavior: ${input.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
-  const a = input.data;
-  if (a.action === "list") return ok(JSON.stringify({ behavior: liveLines(await readItems(ctx.sql, bubble.id, "beh:")).map(l => ({ key: l.key, ...l.line })) }));
-  if (!BEHAVIOR_KEY.test(a.key)) return fail("invalid behavior key (letters, digits, . _ -; at most 100)");
-  const written = await writeItems(ctx.sql, bubble, "beh:", current => planLine(a, ctx.author, current));
-  if (!written.ok) return written;
-  return ok(a.action === "forget" ? `forgot behavior ${a.key}` : `saved behavior ${a.key} (${a.confidence})`);
+  if (!BehaviorInput.safeParse(args).success) return fail("behavior is read-only here: only list; the user changes behavior lines in orca");
+  const lines = (await readItems(ctx.sql, bubble.id, "beh:")).flatMap(item => {
+    const line = item.deleted ? null : parsed(item.body, LineBody);
+    return line === null ? [] : [{ key: item.key.slice(4), ...line }];
+  });
+  return ok(JSON.stringify({ behavior: lines }));
 }
 
 const BubbleArg = z.object({ bubble: z.string().nullable().default(null) });

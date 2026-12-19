@@ -6,7 +6,7 @@ side (`src/core/sync/`, `src/cli/sync.ts`), see the sync paragraph of the root `
 ## Storage
 
 ```
-orca (laptop, desktop) ──Tailscale──▶ tailscale serve ──▶ 127.0.0.1:8787 orca-sync ──dokploy-network──▶ infra-postgres:5432
+orca (laptop, desktop) ──Tailscale──▶ ts sidecar (serve) ──▶ 127.0.0.1:8787 orca-sync ──dokploy-network──▶ infra-postgres:5432
                                                                                                   infra-minio:9000 (bucket orca)
 ```
 
@@ -57,48 +57,65 @@ remove everything, drop the `orca` database and the `orca` bucket.
 
 ## MCP connector
 
-One process, two listeners (`main.ts`):
+One process, two listeners (`main.ts`), in one network namespace shared with a Tailscale sidecar (`docker-compose.yml`:
+service `ts`, `orca-sync` on `network_mode: service:ts`):
 
 ```
-claude / chatgpt / gemini ──internet──▶ cloudflared ──▶ 127.0.0.1:8788  public: /mcp, OAuth (public.ts)
-owner's browser ──tailnet──▶ tailscale serve ──▶ 127.0.0.1:8787  sync API + /mcp-auth/approve (main.ts)
+claude / chatgpt / gemini ──internet──▶ cloudflared ──▶ MCP_PUBLIC_HOST:8788 (0.0.0.0)  public: /mcp, OAuth (public.ts)
+devices, owner's browser ──tailnet──▶ ts sidecar (serve.json, https 443) ──▶ 127.0.0.1:8787  sync API + /mcp-auth/approve
 ```
+
+The tailnet listener binds `HOST=127.0.0.1` inside the shared namespace, so only the sidecar's `tailscale serve`
+reaches it; other containers on `dokploy-network` (which the sidecar joins, with the alias `orca-sync`, for
+`infra-postgres` and `infra-minio`) can reach only the public port. That is what makes `Tailscale-User-Login`
+trustworthy: serve sets it for tailnet users and drops a client-sent one. Never turn on Funnel for the sidecar.
+The sidecar publishes `127.0.0.1:8788` on the host for a host-side cloudflared.
 
 It starts only when `MCP_PUBLIC_PORT`, `MCP_PUBLIC_URL`, `MCP_TAILNET_URL` and `OWNER_LOGIN` are all set (half a
 config is a startup error). The public listener serves only `/mcp`, `/register`, `/authorize`, `/token`, `/revoke`
 and the two `/.well-known` documents (also with a `/mcp` suffix); everything else is 404, and every `Tailscale-*`
-header is dropped before routing (`withoutTailscale`), so the approve check never sees one from the internet.
+header is dropped before routing (`withoutTailscale`). Errors from either listener are a plain `internal error` 500;
+the message goes to the log only.
 
 OAuth 2.1 subset (`oauth.ts`, RFC 7591 / 7636 / 7009 / 8414 / 9728), no signing keys: every code and token is 32
-random bytes, only its sha256 is in Postgres (migration `0005_mcp_oauth.sql`).
+random bytes, only its sha256 is in Postgres (migration `0006_mcp_oauth.sql`; redirect URIs are a text column,
+see the Bun `::jsonb` note below).
 
 - `/register`: dynamic client registration; redirect URIs must be https (http only for loopback). A client asking for
   `client_secret_post`/`client_secret_basic` gets a secret (stored as sha256), others are public (`none`). `orca sync
   apps add` (`POST /v1/apps`, device token) makes a client with a secret by hand, for apps that ask for one.
 - `/authorize` checks client, redirect URI, `response_type=code`, PKCE S256 and `resource` (`<public>/mcp`), then
-  302s to `<tailnet>/mcp-auth/approve` with the same query. Errors before the redirect URI is known are a plain 400.
+  302s to `<tailnet>/mcp-auth/approve` with the same query. Every refusal is a plain 400: nothing redirects to a
+  client's URI before the owner acted, so the domain is no open redirect.
 - `/mcp-auth/approve` (tailnet only): GET and POST need `Tailscale-User-Login` equal to `OWNER_LOGIN`, else 403. GET
-  stores a pending request (10 min, sha256 of a random id) and renders allow/deny; the POST carries only that id
-  (single use, so it doubles as the CSRF token) and must come from the tailnet origin if it has an `Origin`. Allow
-  makes a code: 60 s, single use, bound to client, redirect URI and challenge; deny redirects with `access_denied`.
+  stores a pending request (10 min, sha256 of a random id) and renders allow/deny with the redirect host as the
+  headline and a warning when it is not claude.ai, chatgpt.com or gemini.google.com (the client name is the app's own
+  claim); the POST carries only that id (single use, so it doubles as the CSRF token) and must come from the tailnet
+  origin if it has an `Origin`. Allow makes a code: 60 s, single use, bound to client, redirect URI and challenge;
+  deny redirects with `access_denied`.
 - `/token`: `authorization_code` (verifier checked against the challenge) and `refresh_token`. Access tokens live 1 h,
-  refresh tokens 30 days and rotate on every use. A code used twice or a rotated refresh token presented again revokes
-  the whole grant (every token that approval produced).
+  refresh tokens 30 days and rotate on every use. A code used twice revokes the whole grant; a rotated refresh token
+  presented again within 10 s (a client's retry) gets a fresh pair, later it revokes the grant.
 - `/mcp` takes `Authorization: Bearer`; a missing, unknown, expired or revoked token (or a revoked client) gets 401
   with `WWW-Authenticate: Bearer resource_metadata=...`. Each request runs a fresh stateless SDK `Server` over
   `WebStandardStreamableHTTPServerTransport` with JSON replies (`mcp.ts`); GET/DELETE are 405.
-- Limits per address and in total per 10 min: register 10/40, authorize 30/200, token and revoke 60/600, approve
-  60/200. Behind a loopback/private proxy the address is Cloudflare's `Cf-Connecting-Ip` (the edge sets it, a client cannot), else the first `X-Forwarded-For` entry.
+- Limits per 10 min: register 10 per address / 40 total, authorize 30 / 500, token and revoke 60 / 3000 plus 60 per
+  client id, approve 60 / 200, `/mcp` 1200 per client and 60 refused bearer tokens per address. The address is
+  `Cf-Connecting-Ip` when the peer is a loopback/private proxy (cloudflared), else the first `X-Forwarded-For` entry;
+  a container on `dokploy-network` could still set either, so add a Cloudflare rate-limit rule for real flood
+  protection.
 - Cleanup (nightly, with the rest) drops expired requests, codes and tokens a day after they lapse, clients nobody
   approved after a day (not the hand-made ones) and revoked clients after 30 days.
 
-Tools (`tools.ts`, `store.ts`) mirror orca's `memory`, `notebook` and `behavior` tools on the server's items, with the
-same keys and bodies as `src/core/sync/local.ts` (`mem:<node>#head`, `mem:<node>#e:<memoryEntryKey>`, `page:<id>` with
-`pageItemHash`, `beh:<key>`), so a device applies them like any other device's push. A write takes the bubble row
+Tools (`tools.ts`, `store.ts`) mirror orca's `memory` and `notebook` tools on the server's items, with the same keys
+and bodies as `src/core/sync/local.ts` (`mem:<node>#head`, `mem:<node>#e:<memoryEntryKey>`, `page:<id>` with
+`pageItemHash`), so a device applies them like any other device's push. `behavior` is list-only: behavior lines go
+into the system prompt of shell-capable agents, so an app (or a stolen token, or a prompt-injected chat) must not
+write them. `bubbles` lists only `bubble-*` scopes (never `user`). Notebook `query` is plain text (no model-made
+regex on the server thread); a bubble takes at most 200 pages and 256 MiB over MCP. A write takes the bubble row
 lock, reads the items under its prefix, plans the change and stores it through `writeChanges` as device
 `SERVER_DEVICE` (`d-00000000`) with `editStamp(now, …, the item's stamp)`, so it is always later than what it read and
-the rev counter moves like a push. Node revision = highest item rev of the node. Entry author and behavior source
-are the app's client name (`mcp:<name>`); an explicit behavior line needs the user's words as `quote`.
+the rev counter moves like a push. Node revision = highest item rev of the node. Entry author is the app's client name.
 
 The misc bubble has the fixed id `MISC_ID` (`bubble-00000000`, `items.ts`) everywhere. The server creates it (with a
 `meta:name` item) on the first write and refuses to delete it. On a device, `miscBubble()` moves an older per-home
@@ -109,5 +126,5 @@ removes the copies other devices pulled, then does a first sync of the shared id
 server's are taken (local values backed up as usual), so two devices' old miscs end up merged.
 
 Bun's SQL sends a parameter cast to `jsonb` JSON-encoded again when statements are prepared (the default), so it
-lands as a jsonb string; the OAuth tables keep redirect URIs as text for that reason. The tests (`mcp.test.ts`) run on
+lands as a jsonb string; the OAuth tables avoid jsonb parameters for that reason. The tests (`mcp.test.ts`) run on
 PGlite over `@electric-sql/pglite-socket` with prepared statements on, like production.

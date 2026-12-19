@@ -7,10 +7,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { behavior, memoryNodes, MISC, miscBubble, pageIndex, pageContent, readBubble } from "../src/core/bubbles";
+import { memoryNodes, MISC, miscBubble, pageIndex, pageContent, readBubble } from "../src/core/bubbles";
 import { MISC_ID } from "../src/core/sync/items";
 import { setup, silent, syncAll } from "../src/core/sync/client";
 import type { BlobStore } from "./blobs";
+import { setBehavior } from "../src/core/bubbles/behavior";
 import { migrate } from "./db";
 import { handler, mcpConfig } from "./main";
 import { oauthLimits, type McpConfig } from "./oauth";
@@ -48,7 +49,7 @@ const tailnetCall = (path: string, init: RequestInit = {}): Promise<Response> =>
 const form = (body: Record<string, string>): RequestInit => ({ method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(body).toString() });
 const owner = (login = OWNER): Record<string, string> => ({ "tailscale-user-login": login });
 
-const Registered = z.object({ client_id: z.string(), client_secret: z.string().optional() });
+const Registered = z.object({ client_id: z.string(), client_secret: z.string().nullable().default(null) });
 const Tokens = z.object({ access_token: z.string(), refresh_token: z.string(), expires_in: z.number(), token_type: z.literal("Bearer") });
 
 async function registerApp(name = "Claude", method: string | null = null): Promise<{ id: string; secret: string | null }> {
@@ -56,7 +57,7 @@ async function registerApp(name = "Claude", method: string | null = null): Promi
   const res = await publicCall("/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [REDIRECT], client_name: name, ...(method === null ? {} : { token_endpoint_auth_method: method }) }) });
   expect(res.status).toBe(201);
   const body = Registered.parse(await res.json());
-  return { id: body.client_id, secret: body.client_secret ?? null };
+  return { id: body.client_id, secret: body.client_secret };
 }
 
 const pkce = (): { verifier: string; challenge: string } => {
@@ -97,12 +98,12 @@ async function mcp(token: string, method: string, params: object): Promise<Respo
   return publicCall("/mcp", { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }) });
 }
-const ToolReply = z.object({ result: z.object({ content: z.array(z.object({ type: z.literal("text"), text: z.string() })), isError: z.boolean().optional() }) });
+const ToolReply = z.object({ result: z.object({ content: z.array(z.object({ type: z.literal("text"), text: z.string() })), isError: z.boolean().default(false) }) });
 async function tool(token: string, name: string, args: object): Promise<{ text: string; error: boolean }> {
   const res = await mcp(token, "tools/call", { name, arguments: args });
   expect(res.status).toBe(200);
   const reply = ToolReply.parse(await res.json());
-  return { text: reply.result.content.map(c => c.text).join("\n"), error: reply.result.isError === true };
+  return { text: reply.result.content.map(c => c.text).join("\n"), error: reply.result.isError };
 }
 
 describe("the bubbles MCP connector: OAuth", () => {
@@ -145,13 +146,15 @@ describe("the bubbles MCP connector: OAuth", () => {
     expect(new URL(denied.headers.get("location") ?? "").searchParams.get("error")).toBe("access_denied");
   });
 
-  test("authorize refuses unknown apps, unregistered redirects and a missing PKCE challenge", async () => {
+  test("authorize refuses unknown apps, unregistered redirects and a missing PKCE challenge with a plain 400, never a redirect", async () => {
     const app = await registerApp(), { challenge } = pkce();
     const query = (extra: Record<string, string>): string => `/authorize?${new URLSearchParams({ response_type: "code", client_id: app.id, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256", ...extra }).toString()}`;
     expect((await publicCall(query({ client_id: "mcp-nope" }))).status).toBe(400);
     expect((await publicCall(query({ redirect_uri: "https://evil.example/cb" }))).status).toBe(400);
-    const plain = await publicCall(query({ code_challenge_method: "plain" }));
-    expect(new URL(plain.headers.get("location") ?? "").searchParams.get("error")).toBe("invalid_request");
+    for (const extra of [{ code_challenge_method: "plain" }, { response_type: "token" }, { resource: "https://evil.example/mcp" }]) {
+      const refused = await publicCall(query(extra));
+      expect([refused.status, refused.headers.get("location")]).toEqual([400, null]);
+    }
     const bad = await publicCall("/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["http://evil.example/cb"] }) });
     expect(bad.status).toBe(400);
   });
@@ -184,7 +187,7 @@ describe("the bubbles MCP connector: OAuth", () => {
     expect((await mcp(tokens.access_token, "tools/list", {})).status).toBe(401);
   });
 
-  test("tokens are stored only as sha256; refresh rotates, a reused refresh token revokes the grant, and expired or revoked tokens get 401", async () => {
+  test("tokens are stored only as sha256; refresh rotates (a retry within 10 s still works), a later reuse revokes the grant, and expired or revoked tokens get 401", async () => {
     const { client, tokens } = await connect();
     const stored = z.array(z.object({ token_sha256: z.string() })).parse(await sql`select token_sha256 from oauth_tokens where client_id = ${client}`).map(r => r.token_sha256);
     expect(stored).not.toContain(tokens.access_token);
@@ -193,6 +196,10 @@ describe("the bubbles MCP connector: OAuth", () => {
     const rotated = Tokens.parse(await (await refresh(tokens.refresh_token)).json());
     expect(rotated.refresh_token).not.toBe(tokens.refresh_token);
     expect((await mcp(rotated.access_token, "tools/list", {})).status).toBe(200);
+    const retry = await refresh(tokens.refresh_token);
+    expect(retry.status).toBe(200);
+    Tokens.parse(await retry.json());
+    await sql`update oauth_tokens set rotated_at = now() - interval '1 minute' where client_id = ${client} and rotated_at is not null`;
     expect((await refresh(tokens.refresh_token)).status).toBe(400);
     expect((await mcp(rotated.access_token, "tools/list", {})).status).toBe(401);
     expect((await refresh(rotated.refresh_token)).status).toBe(400);
@@ -224,22 +231,11 @@ describe("the bubbles MCP connector: OAuth", () => {
   });
 });
 
-describe("the bubbles MCP connector: tools and orca sync", () => {
-  const homes: string[] = [];
-  const previous = process.env.ORCA_HOME;
-  let server: ReturnType<typeof Bun.serve> | null = null, url = "";
-  beforeAll(() => {
-    server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req, srv) => tailnet(req, srv.requestIP(req)?.address ?? "unknown") });
-    url = `http://127.0.0.1:${server.port}`;
-  });
-  afterAll(async () => {
-    await server?.stop(true);
-    if (previous === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = previous;
-    for (const home of homes) rmSync(home, { recursive: true, force: true });
-  });
-  const useHome = (label: string): string => { const home = mkdtempSync(join(tmpdir(), `orca-mcp-${label}-`)); homes.push(home); process.env.ORCA_HOME = home; return home; };
+const homes: string[] = [];
+let syncUrl = "";
+const useHome = (label: string): string => { const home = mkdtempSync(join(tmpdir(), `orca-mcp-${label}-`)); homes.push(home); process.env.ORCA_HOME = home; return home; };
 
-  test("tools read and write misc by default and a named bubble when asked", async () => {
+async function toolsOnMisc(): Promise<void> {
     const { tokens } = await connect("Claude");
     const token = tokens.access_token;
     const listed = z.object({ result: z.object({ tools: z.array(z.object({ name: z.string() })) }) }).parse(await (await mcp(token, "tools/list", {})).json());
@@ -259,19 +255,20 @@ describe("the bubbles MCP connector: tools and orca sync", () => {
     const page = /saved (page-[a-f0-9]{8})/.exec(saved.text)?.[1] ?? "";
     expect((await tool(token, "notebook", { action: "read", id: page, start_line: 2, lines: 1 })).text).toBe(`${page} "recipes" lines 2-2 of 3 (continue with start_line 3)\ntwo`);
     expect((await tool(token, "notebook", { action: "query", id: page, pattern: "thr" })).text).toContain("3: three");
-    expect((await tool(token, "behavior", { action: "save", key: "short", text: "keep replies short" })).error).toBe(true);
-    expect((await tool(token, "behavior", { action: "save", key: "short", text: "keep replies short", quote: "keep it short pls" })).error).toBe(false);
-    expect((await tool(token, "behavior", { action: "save", key: "temp", text: "probably likes tables", confidence: "tentative" })).error).toBe(false);
-    expect((await tool(token, "behavior", { action: "forget", key: "temp" })).error).toBe(false);
-    expect((await tool(token, "behavior", { action: "list", bubble: "misc" })).text).toContain("keep replies short");
+    expect((await tool(token, "notebook", { action: "query", id: page, pattern: "(a+)+$" })).text).toContain("0 matching lines of 3");
+    for (const action of ["save", "forget"]) expect((await tool(token, "behavior", { action, key: "short", text: "keep replies short" })).error).toBe(true);
+    expect((await tool(token, "behavior", { action: "list", bubble: "misc" })).text).toBe('{"behavior":[]}');
     expect((await tool(token, "memory", { action: "list", branch: "decisions", bubble: "nope" })).error).toBe(true);
-  });
+    await sql`insert into bubbles (id) values ('user') on conflict (id) do nothing`;
+    expect((await tool(token, "bubbles", {})).text).not.toContain("user");
+    expect((await tool(token, "memory", { action: "write", node: "goals/x", title: "x", summary: "x", bubble: "user" })).error).toBe(true);
+}
 
-  test("what an app wrote reaches orca sync on a device, and the device's edits reach the app", async () => {
+async function appToDevice(): Promise<void> {
     const { tokens } = await connect("Claude");
     const token = tokens.access_token;
     useHome("device");
-    const set = await setup(url, "laptop");
+    const set = await setup(syncUrl, "laptop", false);
     expect(set.ok).toBe(true);
     if (!set.ok) return;
     const report = await syncAll(set.data.settings, 30_000, silent, 10_000);
@@ -279,7 +276,6 @@ describe("the bubbles MCP connector: tools and orca sync", () => {
     expect((await readBubble(MISC_ID))?.name).toBe(MISC);
     const node = (await memoryNodes(MISC_ID)).find(n => n.id === "decisions/coffee");
     expect(node?.entries.map(e => [e.text, e.retired === null])).toEqual([["oat milk, no sugar", false], ["now black coffee", true]]);
-    expect((await behavior({ kind: "bubble", bubble: MISC_ID })).map(l => [l.key, l.confidence, l.source])).toEqual([["short", "explicit", "mcp:Claude"]]);
     const pages = await pageIndex(MISC_ID);
     const recipes = pages.ok ? pages.data.find(p => p.title === "recipes") ?? null : null;
     expect(recipes === null ? null : await pageContent(MISC_ID, recipes)).toBe("one\ntwo\nthree");
@@ -289,11 +285,13 @@ describe("the bubbles MCP connector: tools and orca sync", () => {
 
     const { writeNode } = await import("../src/core/bubbles/nodes");
     expect((await writeNode(MISC_ID, { node: "decisions/tea", title: "Tea", summary: "green tea after 3pm", keywords: null, add: [{ text: "sencha", sources: [] }], retire: [], revision: null }, "orchestrator")).ok).toBe(true);
+    expect((await setBehavior({ kind: "bubble", bubble: MISC_ID }, { key: "short", text: "keep replies short", confidence: "explicit", source: "m-1", quote: "short pls", at: "2026-12-19" })).ok).toBe(true);
     expect((await syncAll(set.data.settings, 30_000, silent, 10_000)).ok).toBe(true);
     expect((await tool(token, "memory", { action: "read", ids: ["decisions/tea"] })).text).toContain("[0] sencha");
-  });
+    expect((await tool(token, "behavior", { action: "list" })).text).toContain('"key":"short","text":"keep replies short"');
+}
 
-  test("an old per-home misc is adopted as the shared misc on two devices, merged on the server, and its old id retired", async () => {
+async function miscAdoption(): Promise<void> {
     const legacy = async (label: string, id: string, fact: string): Promise<string> => {
       const home = useHome(label);
       const { adoptBubble } = await import("../src/core/bubbles");
@@ -305,10 +303,10 @@ describe("the bubbles MCP connector: tools and orca sync", () => {
       return home;
     };
     const homeA = await legacy("a", "bubble-aaaa0001", "fact from a");
-    const a = await setup(url, "home-a");
+    const a = await setup(syncUrl, "home-a", false);
     expect(a.ok).toBe(true);
     const homeB = await legacy("b", "bubble-bbbb0002", "fact from b");
-    const b = await setup(url, "home-b");
+    const b = await setup(syncUrl, "home-b", false);
     expect(b.ok).toBe(true);
     if (!a.ok || !b.ok) return;
 
@@ -335,12 +333,12 @@ describe("the bubbles MCP connector: tools and orca sync", () => {
     expect(fromApp.text).toContain("decisions/a");
     expect(fromApp.text).toContain("decisions/b");
     expect((await tailnetCall(`/v1/bubbles/${MISC_ID}`, { method: "DELETE", headers: { authorization: `Bearer ${a.data.settings.token}` } })).status).toBe(400);
-  });
+}
 
-  test("orca sync apps lists the connected apps and revoking one cuts its tokens off", async () => {
+async function appsCommand(): Promise<void> {
     const { client, tokens } = await connect("Revoke me");
     useHome("apps");
-    const set = await setup(url, "apps");
+    const set = await setup(syncUrl, "apps", false);
     expect(set.ok).toBe(true);
     if (!set.ok) return;
     const { connectedApps, revokeConnectedApp } = await import("../src/core/sync/client");
@@ -368,5 +366,27 @@ describe("the bubbles MCP connector: tools and orca sync", () => {
     expect(await runSync(["apps"], text => { lines.push(text); }, text => { lines.push(text); }, async () => false, false, null)).toBe(0);
     expect(lines.join("")).toContain(`${added.data.id}  Gemini`);
     expect(lines.join("")).not.toContain(client);
+}
+
+describe("the bubbles MCP connector: tools and orca sync", () => {
+  const previous = process.env.ORCA_HOME;
+  let server: ReturnType<typeof Bun.serve> | null = null;
+  beforeAll(() => {
+    server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req, srv) => tailnet(req, srv.requestIP(req)?.address ?? "unknown") });
+    syncUrl = `http://127.0.0.1:${server.port}`;
   });
+  afterAll(async () => {
+    await server?.stop(true);
+    if (previous === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = previous;
+    for (const home of homes) rmSync(home, { recursive: true, force: true });
+  });
+
+  test("tools read and write misc by default and a named bubble when asked", toolsOnMisc);
+
+  test("what an app wrote reaches orca sync on a device, and the device's edits reach the app", appToDevice);
+
+  test("an old per-home misc is adopted as the shared misc on two devices, merged on the server, and its old id retired", miscAdoption);
+
+  test("orca sync apps lists the connected apps and revoking one cuts its tokens off", appsCommand);
+
 });
