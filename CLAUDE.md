@@ -24,7 +24,8 @@ Rules:
   needs from the core is exported there.
 - Keep tool descriptions and role prompts stable (the prompt cache depends on them); plugin prompt lines too.
 - The system prompt is rebuilt on every request (`src/core/system-prompt.ts`): the built-in role prompt
-  (`src/core/prompt.ts`: environment only, no preferences; orchestrator and worker differ only in `<workflow>`), then
+  (`src/core/prompt.ts`: environment only, no preferences, except the reply tone in `<tone>`, which is for every agent
+  and the user asked to be built in; orchestrator and worker differ only in `<workflow>`), then
   `~/.orca/system-prompt.md` (created with one comment line on first run, never overwritten; `orca prompt
   show|path|add`), then the bubble's behavior lines (rules for that bubble only; rules for every agent go through
   `orca prompt add`), then plugin prompt lines. Working directory, git branch, platform and date go in the
