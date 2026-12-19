@@ -4,7 +4,7 @@ import { z } from "zod";
 import { fail, ok, parseJson, type Result } from "../src/config/result";
 import type { App } from "../src/core/sync/items";
 import { limiter, readBounded, type Limiter } from "./limits";
-import { originOk, tailnetOriginOf, type Tailnet } from "./origins";
+import { tailnetOriginOf, type Tailnet } from "./origins";
 
 export type McpConfig = { publicUrl: string | null; tailnet: Tailnet };
 export type Grant = { clientId: string; clientName: string };
@@ -148,18 +148,15 @@ export async function checkAuthorize(sql: Db, base: string, params: URLSearchPar
   return ok({ client, redirectUri, challenge, state: params.get("state") ?? "" });
 }
 
-export const ISSUER_PARAM = "orca_issuer";
-
 export async function authorizeRoute(sql: Db, base: string, tailnet: Tailnet, req: Request): Promise<Response> {
-  const params = new URL(req.url).searchParams;
-  const checked = await checkAuthorize(sql, base, params);
+  const checked = await checkAuthorize(sql, base, new URL(req.url).searchParams);
   if (!checked.ok) return text(checked.error, 400);
   const known = await tailnet.known();
   if (known === null) return page("<p>the approve page isn't reachable yet: the server learns its tailnet address from the first device that syncs. run <code>orca sync</code> on a device on your tailnet, then connect the app again.</p>", 503);
-  const target = new URL(`${known}/mcp-auth/approve`);
-  for (const [key, value] of params) if (key !== ISSUER_PARAM) target.searchParams.set(key, value);
-  target.searchParams.set(ISSUER_PARAM, base);
-  return Response.redirect(target.toString(), 302);
+  const { client, redirectUri, challenge, state } = checked.data, id = random();
+  await sql`insert into oauth_requests (id_sha256, client_id, redirect_uri, code_challenge, state, issuer, expires_at)
+    values (${sha256(id)}, ${client.id}, ${redirectUri}, ${challenge}, ${state}, ${base}, now() + ${`${REQUEST_SECONDS} seconds`}::interval)`;
+  return redirect(`${known}/mcp-auth/approve?request=${id}`, 302);
 }
 
 const PAGE_HEADERS = { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", "referrer-policy": "no-referrer", ...NO_STORE };
@@ -175,23 +172,24 @@ async function onTailnet(req: Request, tailnet: Tailnet): Promise<string | null>
 
 const OFF_TAILNET = "<p>open this page through the server's tailnet address (the one <code>orca sync setup</code> uses).</p>";
 
+const Pending = z.object({ client_id: z.string(), name: z.string(), redirect_uri: z.string() });
+const GONE = "<p>this request expired, was already answered or never existed; start again from the app.</p>";
+
 export async function approvePage(sql: Db, tailnet: Tailnet, req: Request): Promise<Response> {
   if (await onTailnet(req, tailnet) === null) return page(OFF_TAILNET, 403);
-  const params = new URL(req.url).searchParams, issuer = params.get(ISSUER_PARAM) ?? "";
-  if (!originOk(issuer)) return page("<p>this link lost where it came from; start again from the app.</p>", 400);
-  const checked = await checkAuthorize(sql, issuer, params);
-  if (!checked.ok) return page(`<p>${escape(checked.error)}</p>`, 400);
-  const { client, redirectUri, challenge, state } = checked.data, id = random();
-  await sql`insert into oauth_requests (id_sha256, client_id, redirect_uri, code_challenge, state, issuer, expires_at)
-    values (${sha256(id)}, ${client.id}, ${redirectUri}, ${challenge}, ${state}, ${issuer}, now() + ${`${REQUEST_SECONDS} seconds`}::interval)`;
-  const host = new URL(redirectUri).host, known = KNOWN_HOSTS.has(host);
+  const request = new URL(req.url).searchParams.get("request") ?? "", nonce = random();
+  const [found] = await rows(Pending, sql`update oauth_requests r set form_sha256 = ${sha256(nonce)} from oauth_clients c
+    where r.id_sha256 = ${sha256(request)} and r.expires_at > now() and c.id = r.client_id and c.revoked_at is null
+    returning r.client_id, c.name, r.redirect_uri`);
+  if (found === undefined) return page(GONE, 400);
+  const host = new URL(found.redirect_uri).host, known = KNOWN_HOSTS.has(host);
   return page(`<h2>connect an app that signs in through <code>${escape(host)}</code>?</h2>
 ${known ? "" : `<p class="warn">heads up: ${escape(host)} is not claude.ai, chatgpt.com or gemini.google.com. only allow it if you just added it yourself.</p>`}
-<p>it calls itself <b>${escape(client.name)}</b> (any app can pick that name). it gets to read and write your bubbles' memory and notebook, and read their behavior lines, until you revoke it with <code>orca sync apps revoke ${escape(client.id)}</code>.</p>
-<form method="post"><input type="hidden" name="request" value="${id}"><button class="allow" name="decision" value="allow">allow</button><button name="decision" value="deny">deny</button></form>`);
+<p>it calls itself <b>${escape(found.name)}</b> (any app can pick that name). it gets to read and write your bubbles' memory and notebook, and read their behavior lines, until you revoke it with <code>orca sync apps revoke ${escape(found.client_id)}</code>.</p>
+<form method="post"><input type="hidden" name="request" value="${escape(request)}"><input type="hidden" name="form" value="${nonce}"><button class="allow" name="decision" value="allow">allow</button><button name="decision" value="deny">deny</button></form>`);
 }
 
-const ApproveForm = z.object({ request: z.string().min(1).max(200), decision: z.enum(["allow", "deny"]) });
+const ApproveForm = z.object({ request: z.string().min(1).max(200), form: z.string().min(1).max(200), decision: z.enum(["allow", "deny"]) });
 
 export async function approveSubmit(sql: Db, tailnet: Tailnet, req: Request): Promise<Response> {
   const own = await onTailnet(req, tailnet);
@@ -202,8 +200,8 @@ export async function approveSubmit(sql: Db, tailnet: Tailnet, req: Request): Pr
   const form = raw.ok ? ApproveForm.safeParse(Object.fromEntries(new URLSearchParams(raw.data))) : null;
   if (form === null || !form.success) return page("<p>unexpected form.</p>", 400);
   const [found] = await rows(z.object({ client_id: z.string(), redirect_uri: z.string(), code_challenge: z.string(), state: z.string(), issuer: z.string() }),
-    sql`delete from oauth_requests where id_sha256 = ${sha256(form.data.request)} and expires_at > now() returning client_id, redirect_uri, code_challenge, state, issuer`);
-  if (found === undefined) return page("<p>this request expired or was already answered; start again from the app.</p>", 400);
+    sql`delete from oauth_requests where id_sha256 = ${sha256(form.data.request)} and form_sha256 = ${sha256(form.data.form)} and expires_at > now() returning client_id, redirect_uri, code_challenge, state, issuer`);
+  if (found === undefined) return page(GONE, 400);
   if (form.data.decision === "deny") return redirect(withParams(found.redirect_uri, { error: "access_denied", error_description: "the owner said no", state: found.state, iss: found.issuer }));
   const code = random(), grant = `g-${randomBytes(8).toString("hex")}`;
   await sql.begin(async tx => {
@@ -214,7 +212,7 @@ export async function approveSubmit(sql: Db, tailnet: Tailnet, req: Request): Pr
   return redirect(withParams(found.redirect_uri, { code, state: found.state, iss: found.issuer }));
 }
 
-const redirect = (location: string): Response => new Response(null, { status: 303, headers: { location, ...NO_STORE } });
+const redirect = (location: string, status = 303): Response => new Response(null, { status, headers: { location, ...NO_STORE } });
 
 type ClientAuth = { id: string; secret: string | null };
 

@@ -29,13 +29,6 @@ export function tailnetOriginOf(req: Request): string | null {
   return host !== null && nameOf(host).endsWith(".ts.net") ? new URL(`https://${host}`).origin : null;
 }
 
-export function originOk(value: string): boolean {
-  if (!URL.canParse(value)) return false;
-  const url = new URL(value);
-  if (url.origin !== value) return false;
-  return url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.has(url.hostname));
-}
-
 export type Tailnet = { known: () => Promise<string | null>; learn: (req: Request) => void };
 
 const Row = z.object({ origin: z.string() });

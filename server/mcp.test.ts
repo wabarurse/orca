@@ -78,7 +78,8 @@ async function approveUrl(client: string, challenge: string): Promise<string> {
   expect(res.status).toBe(302);
   const location = res.headers.get("location") ?? "";
   expect(location.startsWith(`${TAILNET}/mcp-auth/approve?`)).toBe(true);
-  expect(new URL(location).searchParams.get("orca_issuer")).toBe(PUBLIC);
+  expect([...new URL(location).searchParams.keys()]).toEqual(["request"]);
+  expect(res.headers.get("cache-control")).toBe("no-store");
   return location;
 }
 
@@ -86,8 +87,9 @@ async function approve(location: string, decision = "allow"): Promise<URL> {
   const url = new URL(location);
   const page = await tailnetCall(`${url.pathname}${url.search}`);
   expect(page.status).toBe(200);
-  const request = /name="request" value="([^"]+)"/.exec(await page.text())?.[1] ?? "";
-  const done = await tailnetCall("/mcp-auth/approve", { ...form({ request, decision }), headers: { "content-type": "application/x-www-form-urlencoded", origin: TAILNET } });
+  const html = await page.text();
+  const request = /name="request" value="([^"]+)"/.exec(html)?.[1] ?? "", nonce = /name="form" value="([^"]+)"/.exec(html)?.[1] ?? "";
+  const done = await tailnetCall("/mcp-auth/approve", { ...form({ request, form: nonce, decision }), headers: { "content-type": "application/x-www-form-urlencoded", origin: TAILNET } });
   expect(done.status).toBe(303);
   const back = new URL(done.headers.get("location") ?? "");
   expect(back.searchParams.get("iss")).toBe(PUBLIC);
@@ -168,28 +170,52 @@ describe("the bubbles MCP connector: OAuth", () => {
     expect(viaPublic.status).toBe(404);
   });
 
-  test("approving needs no login but only answers through the tailnet address, from its own page, with the issuer authorize gave", async () => {
+  test("approving needs no login but only answers through the tailnet address, from its own page, for a request /authorize made", async () => {
     const app = await registerApp(), { challenge } = pkce();
     const url = new URL(await approveUrl(app.id, challenge)), path = `${url.pathname}${url.search}`;
     const container = { host: "orca-sync:8787", "x-forwarded-host": "orca-sync:8787" };
     expect((await tailnetCall(path, { headers: container })).status).toBe(403);
-    const lost = new URLSearchParams(url.search);
-    lost.delete("orca_issuer");
-    expect((await tailnetCall(`${url.pathname}?${lost.toString()}`)).status).toBe(400);
-    lost.set("orca_issuer", "javascript:alert(1)");
-    expect((await tailnetCall(`${url.pathname}?${lost.toString()}`)).status).toBe(400);
+    expect((await tailnetCall("/mcp-auth/approve?request=made-up")).status).toBe(400);
     const page = await tailnetCall(path);
-    expect(page.status).toBe(200);
-    const request = /name="request" value="([^"]+)"/.exec(await page.text())?.[1] ?? "";
-    const send = (decision: string, headers: Record<string, string>): Promise<Response> => tailnetCall("/mcp-auth/approve", { ...form({ request, decision }), headers: { "content-type": "application/x-www-form-urlencoded", ...headers } });
+    expect([page.status, page.headers.get("cache-control")]).toEqual([200, "no-store"]);
+    const html = await page.text();
+    const request = /name="request" value="([^"]+)"/.exec(html)?.[1] ?? "", nonce = /name="form" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    const send = (decision: string, headers: Record<string, string>, token = nonce): Promise<Response> => tailnetCall("/mcp-auth/approve", { ...form({ request, form: token, decision }), headers: { "content-type": "application/x-www-form-urlencoded", ...headers } });
     const fromContainer = await send("allow", { ...container, origin: TAILNET });
     expect([fromContainer.status, fromContainer.headers.get("location")]).toEqual([403, null]);
     const crossSite = await send("allow", { origin: "https://evil.example" });
     expect([crossSite.status, crossSite.headers.get("location")]).toEqual([403, null]);
+    expect((await send("allow", { origin: TAILNET }, "guessed")).status).toBe(400);
     const denied = await send("deny", {});
+    expect(denied.headers.get("cache-control")).toBe("no-store");
     const back = new URL(denied.headers.get("location") ?? "");
     expect([back.searchParams.get("error"), back.searchParams.get("iss")]).toEqual(["access_denied", PUBLIC]);
     expect((await send("allow", { origin: TAILNET })).status).toBe(400);
+  });
+
+  test("a hand-built approve link cannot pick the issuer: only what /authorize stored counts, and iss is the origin /authorize saw", async () => {
+    const app = await registerApp(), { verifier, challenge } = pkce();
+    const forged = new URLSearchParams({ response_type: "code", client_id: app.id, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256", state: "s", resource: "https://attacker.example/mcp", orca_issuer: "https://attacker.example" });
+    const direct = await tailnetCall(`/mcp-auth/approve?${forged.toString()}`);
+    expect(direct.status).toBe(400);
+    expect(await direct.text()).not.toContain('name="form"');
+    const viaAuthorize = await publicCall(`/authorize?${forged.toString()}`);
+    expect([viaAuthorize.status, viaAuthorize.headers.get("location")]).toEqual([400, null]);
+    forged.delete("resource");
+    const other = await publicCall(`/authorize?${forged.toString()}`, { headers: { "x-forwarded-host": "other.example.com" } });
+    expect(other.status).toBe(302);
+    const location = new URL(other.headers.get("location") ?? "");
+    location.searchParams.set("orca_issuer", "https://attacker.example");
+    location.searchParams.set("redirect_uri", "https://attacker.example/cb");
+    const page = await tailnetCall(`${location.pathname}${location.search}`);
+    const html = await page.text();
+    expect(html).toContain("claude.ai");
+    const request = /name="request" value="([^"]+)"/.exec(html)?.[1] ?? "", nonce = /name="form" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    const done = await tailnetCall("/mcp-auth/approve", { ...form({ request, form: nonce, decision: "allow", iss: "https://attacker.example" }), headers: { "content-type": "application/x-www-form-urlencoded", origin: TAILNET } });
+    const back = new URL(done.headers.get("location") ?? "");
+    expect([back.origin + back.pathname, back.searchParams.get("iss"), back.searchParams.get("state")]).toEqual([REDIRECT, "https://other.example.com", "s"]);
+    const token = await publicCall("/token", form({ grant_type: "authorization_code", code: back.searchParams.get("code") ?? "", redirect_uri: REDIRECT, client_id: app.id, code_verifier: verifier }));
+    expect(token.status).toBe(200);
   });
 
   test("authorize refuses unknown apps, unregistered redirects and a missing PKCE challenge with a plain 400, never a redirect", async () => {
