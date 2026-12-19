@@ -69,7 +69,7 @@ describe("a bubble flattened into items and applied on another device", () => {
 
 const DEVICE = "d-0000000a", OTHER = "d-000000ff";
 const COMMIT = "a".repeat(40);
-const settings: Settings = { server: "", device: DEVICE, name: "test", token: "t", off: [], pluginsOff: [] };
+const settings: Settings = { server: "", serverId: null, device: DEVICE, name: "test", token: "t", off: [], pluginsOff: [] };
 const line = (text: string): string => JSON.stringify({ text, confidence: "explicit", source: "user", quote: "", at: "2026-12-01" });
 const stampAt = (ms: number, device = OTHER): string => `${String(ms).padStart(13, "0")}:000000:${device}`;
 const item = (key: string, ms: number, body: string | null): Item => ({ key, stamp: stampAt(ms), deleted: body === null, hash: hashText(body), body });

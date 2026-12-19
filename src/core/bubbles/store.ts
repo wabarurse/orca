@@ -1,8 +1,9 @@
-import { mkdir, readdir, rm } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import { mkdir, readdir, rename, rm } from "node:fs/promises";
+import { dirname, join, resolve, sep } from "node:path";
 import { z } from "zod";
 import { fail, ok, parseJson, paths, type Result } from "../../config";
-import { readConversation, saveConversation, writeAtomic } from "../conversations";
+import { listConversations, readConversation, saveConversation, writeAtomic } from "../conversations";
+import { MISC_ID, MISC_NAME } from "../sync/items";
 import { withStorageLock } from "../lock";
 import { ensureDataDirs } from "./data";
 
@@ -51,29 +52,74 @@ export async function peekBubble(conversation: string): Promise<string | null> {
 }
 
 export const NO_BUBBLE = "this chat has no bubble (chosen when it was created), so it keeps no shared memory, notebook or behavior";
-export const MISC = "misc";
-const MiscFile = z.object({ id: z.string() });
+export const MISC = MISC_NAME;
+const MiscFile = z.object({ id: z.string(), retired: z.array(z.string()).catch([]).default([]) });
+type MiscPointer = z.infer<typeof MiscFile>;
 const miscPointer = (): string => join(paths.bubbles, "misc.json");
+const miscLock = (): string => join(paths.runtime, "bubble-locks", "misc");
+
+async function readPointer(): Promise<MiscPointer | null> {
+  const pointer = await readJson(miscPointer());
+  const pointed = pointer.ok ? MiscFile.safeParse(pointer.data) : null;
+  return pointed !== null && pointed.success ? pointed.data : null;
+}
+
+async function savePointer(pointer: MiscPointer): Promise<void> {
+  await mkdir(paths.bubbles, { recursive: true });
+  await writeFileAtomic(miscPointer(), JSON.stringify(pointer));
+}
+
+async function repoint(from: string, into: string): Promise<void> {
+  for (const chat of (await listConversations()).filter(c => c.bubble === from)) {
+    await saveConversation({ ...chat, bubble: into, noBubble: false });
+    await ensureDataDirs(chat.id);
+  }
+}
+
+async function adoptLegacyMisc(legacy: Bubble): Promise<void> {
+  const fixed = bubbleDir(MISC_ID);
+  if (await readBubble(MISC_ID) !== null) {
+    const aside = join(paths.runtime, "replaced-misc", `${MISC_ID}-${Date.now()}`);
+    await mkdir(dirname(aside), { recursive: true });
+    await rename(fixed, aside);
+    await rm(join(paths.root, "sync", `${MISC_ID}.json`), { force: true });
+  }
+  await rename(bubbleDir(legacy.id), fixed);
+  await writeBubble({ ...legacy, id: MISC_ID, name: MISC });
+  await repoint(legacy.id, MISC_ID);
+}
 
 export async function miscBubble(): Promise<Bubble> {
-  return withStorageLock(join(paths.runtime, "bubble-locks", "misc"), async (): Promise<Bubble> => {
-    const pointer = await readJson(miscPointer());
-    const pointed = pointer.ok ? MiscFile.safeParse(pointer.data) : null;
-    const found = pointed !== null && pointed.success ? await readBubble(pointed.data.id) : null;
-    if (found !== null) return found;
-    const adopted = (await listBubbles()).find(b => b.name === MISC && b.directory === null) ?? null;
-    const bubble: Bubble = adopted ?? { id: `bubble-${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`, name: MISC, directory: null, createdAt: new Date().toISOString(), plugins: { on: [], off: [] } };
-    if (adopted === null) await writeBubble(bubble);
-    await mkdir(paths.bubbles, { recursive: true });
-    await writeFileAtomic(miscPointer(), JSON.stringify({ id: bubble.id }));
+  return withStorageLock(miscLock(), async (): Promise<Bubble> => {
+    const pointer = await readPointer(), retired = pointer?.retired ?? [];
+    const legacy = pointer !== null && pointer.id !== MISC_ID && ID.test(pointer.id) ? await readBubble(pointer.id) : null;
+    if (legacy !== null) {
+      await adoptLegacyMisc(legacy);
+      retired.push(legacy.id);
+    }
+    const found = await readBubble(MISC_ID);
+    const bubble: Bubble = found ?? { id: MISC_ID, name: MISC, directory: null, createdAt: new Date().toISOString(), plugins: { on: [], off: [] } };
+    if (found === null) await writeBubble(bubble);
+    if (pointer === null || pointer.id !== MISC_ID || legacy !== null) await savePointer({ id: MISC_ID, retired: [...new Set(retired)] });
     return bubble;
   });
 }
 
+export async function retiredMisc(): Promise<string[]> {
+  return (await readPointer())?.retired ?? [];
+}
+
+export async function forgetRetiredMisc(id: string): Promise<void> {
+  await withStorageLock(miscLock(), async () => {
+    const pointer = await readPointer();
+    if (pointer !== null) await savePointer({ ...pointer, retired: pointer.retired.filter(entry => entry !== id) });
+  });
+}
+
 export async function isMisc(id: string): Promise<boolean> {
-  const pointer = await readJson(miscPointer());
-  const pointed = pointer.ok ? MiscFile.safeParse(pointer.data) : null;
-  return pointed !== null && pointed.success && pointed.data.id === id;
+  if (id === MISC_ID) return true;
+  const pointer = await readPointer();
+  return pointer !== null && pointer.id === id;
 }
 
 export async function joinMisc(conversation: string): Promise<Result<Bubble>> {

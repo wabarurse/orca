@@ -13,7 +13,8 @@ import { ensureDataDirs, pluginData } from "./data";
 import { mergeBubbles, mergeNode, unionBehavior, unionEntries } from "./merge";
 import { type Entry, type MemoryNode, memoryNodes, writeNode } from "./nodes";
 import { listPages, putPage } from "./notebook";
-import { bubblesFor, ensureBubble, joinMisc, listBubbles, setBubbleDirectory, setBubblePlugin, settleBubble } from "./store";
+import { MISC_ID } from "../sync/items";
+import { bubblesFor, ensureBubble, forgetRetiredMisc, isMisc, joinMisc, listBubbles, miscBubble, retiredMisc, setBubbleDirectory, setBubblePlugin, settleBubble } from "./store";
 
 describe("bubble records and folders", () => {
   const home = tempHome("bubble-store");
@@ -54,6 +55,27 @@ describe("the misc bubble", () => {
     const moved = await readConversation(old.id);
     expect([moved?.noBubble, moved?.bubble === null]).toEqual([false, false]);
     expect((await settleBubble(old.id)).ok).toBe(true);
+  });
+
+  test("an older per-home misc (random id) becomes the shared misc id, keeps its memory and chats, and is listed for retiring on the server", async () => {
+    const legacy = "bubble-1e9ac701";
+    await rm(join(paths.bubbles, MISC_ID), { recursive: true, force: true });
+    mkdirSync(join(paths.bubbles, legacy), { recursive: true });
+    writeFileSync(join(paths.bubbles, legacy, "bubble.json"), JSON.stringify({ name: "misc", directory: null, createdAt: "2026-12-01", plugins: { on: ["rex"], off: [] } }));
+    writeFileSync(join(paths.bubbles, "misc.json"), JSON.stringify({ id: legacy }));
+    expect((await writeNode(legacy, { node: "goals/x", title: "X", summary: "kept", keywords: null, add: [{ text: "old fact", sources: [] }], retire: [], revision: null }, "orchestrator")).ok).toBe(true);
+    const chat = await createConversation("/work/legacy", null);
+    await saveConversation({ ...chat, bubble: legacy, noBubble: false });
+    const misc = await miscBubble();
+    expect([misc.id, misc.name, misc.plugins.on]).toEqual([MISC_ID, "misc", ["rex"]]);
+    expect(await readBubble(legacy)).toBeNull();
+    expect((await memoryNodes(MISC_ID)).map(n => n.summary)).toEqual(["kept"]);
+    expect((await readConversation(chat.id))?.bubble).toBe(MISC_ID);
+    expect(await retiredMisc()).toEqual([legacy]);
+    expect(await isMisc(MISC_ID)).toBe(true);
+    await forgetRetiredMisc(legacy);
+    expect(await retiredMisc()).toEqual([]);
+    expect((await miscBubble()).id).toBe(MISC_ID);
   });
 });
 

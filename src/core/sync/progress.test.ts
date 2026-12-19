@@ -10,7 +10,7 @@ import { SyncRequest, bundleHash, type BundleFile } from "./items";
 import { request, stallWatch, syncLock, type Settings } from "./transport";
 
 const DEVICE = "d-0000000a";
-const settingsFor = (server: string): Settings => ({ server, device: DEVICE, name: "laptop", token: "t", off: [], pluginsOff: [] });
+const settingsFor = (server: string): Settings => ({ server, serverId: null, device: DEVICE, name: "laptop", token: "t", off: [], pluginsOff: [] });
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 type Fake = { url: string; stop: () => void };
