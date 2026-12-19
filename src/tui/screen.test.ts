@@ -10,7 +10,8 @@ import { contextLine } from "./app";
 import type { Key, screens } from "./components";
 import { linkAt, linkSpanAt, underlineSpan } from "./components/links";
 import { autoChannel, isChannelSetting, notification, notifyChannel, passthrough, plainLine, programStatus, progress, reportsProgress } from "./components/notify";
-import { renderMarkdown } from "./components/markdown";
+import { codeBlocks, renderMarkdown } from "./components/markdown";
+import { codeStyle } from "./components/style";
 import { swimming, WAVE_MS } from "./components/shimmer";
 import { wordWrap } from "./components/text";
 import { Display } from "./otui/display";
@@ -142,6 +143,23 @@ describe("drawing the chat", () => {
     await setup.renderOnce();
     expect(actions.filter(a => a.kind === "copy")).toEqual([{ kind: "copy", text: `${long}\necho done` }]);
     await setup.dispose();
+  });
+
+  test("inline code and code blocks stand out from prose: an accent on a shaded background, and the copied block stays plain", () => {
+    const text = "Run `bun test` now.\n\n```sh\nbun install\nbun run check\n```";
+    const style = codeStyle();
+    if (style === null) throw new Error("colour is off in the test environment");
+    const rows = renderMarkdown(text, 80);
+    expect(rows.map(r => Bun.stripANSI(r))).toEqual(["Run bun test now.", "", "sh", "bun install", "bun run check"]);
+    expect(rows[0]).toBe(`Run ${style.inline}bun test\x1b[0m now.`);
+    expect(rows.slice(3)).toEqual([`${style.block}bun install\x1b[0m`, `${style.block}bun run check\x1b[0m`]);
+    expect(codeBlocks(text)).toEqual(["bun install\nbun run check"]);
+    const dark = codeStyle({ COLORTERM: "truecolor" }, { r: 0, g: 0, b: 0 });
+    const light = codeStyle({}, { r: 255, g: 255, b: 255 });
+    expect(dark).toEqual({ inline: "\x1b[1;38;5;216;48;2;51;51;51m", block: "\x1b[38;5;231;48;2;51;51;51m" });
+    expect(light?.inline.startsWith("\x1b[1;38;5;130;48;5;")).toBe(true);
+    expect(light?.block.startsWith("\x1b[38;5;235;48;5;")).toBe(true);
+    expect(codeStyle({ NO_COLOR: "1" })).toBeNull();
   });
 
   test("a link on the wrapped part of a long row is still found under the mouse", async () => {

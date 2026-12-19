@@ -1,4 +1,4 @@
-import { noColour } from "./style";
+import { codeStyle } from "./style";
 import { LINK_CLOSE, linkOpen, RESET, wordWrap } from "./text";
 
 const SGR = { bold: "\x1b[1m", dim: "\x1b[2m", italic: "\x1b[3m", underline: "\x1b[4m", strike: "\x1b[9m", code: "\x1b[1m" };
@@ -82,7 +82,7 @@ const codeSpan: Rule = (s, i, outer) => {
   if (end === -1) return { out: "`".repeat(r), next: i + r };
   let code = s.slice(i + r, end - r);
   if (/^ .*[^ ].* $/.test(code)) code = code.slice(1, -1);
-  return { out: `${SGR.code}${code}${RESET}${outer}`, next: end };
+  return { out: `${codeStyle()?.inline ?? SGR.code}${code}${RESET}${outer}`, next: end };
 };
 
 const PUNCTUATION = /[\p{P}\p{S}]/u;
@@ -287,12 +287,11 @@ function listItem(indent: number, mark: string, text: string, w: number, trace?:
   return hanging(Math.min(indent, Math.floor(w / 2)), marker, text, w, trace);
 }
 
-const CODE = "\x1b[38;5;152m";
-
 function codeBlock(lines: string[], trace?: RowTrace): string[] {
   const { lang, body } = fenced(lines);
   const label = lang !== "" ? traced([dim(lang)], trace, "block") : [];
-  const paint = (l: string) => (l === "" || noColour() ? l : `${CODE}${l}${RESET}`);
+  const style = codeStyle();
+  const paint = (l: string) => (l === "" || style === null ? l : `${style.block}${l}${RESET}`);
   return [...label, ...traced(body, trace, "literal").map(paint)];
 }
 
