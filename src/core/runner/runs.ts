@@ -84,9 +84,16 @@ export async function listRuns(conversation: string): Promise<RunRecord[]> {
 
 export const cleanedPath = (conversation: string): string => join(paths.runs(conversation), "cleaned.txt");
 
-function cleanedNames(conversation: string): string[] {
-  try { return readFileSync(cleanedPath(conversation), "utf8").split("\n").filter(name => name.length > 0); } catch { return []; }
+function cleanedLines(conversation: string): { agent: string; branch: string }[] {
+  let text: string;
+  try { text = readFileSync(cleanedPath(conversation), "utf8"); } catch { return []; }
+  return text.split("\n").filter(line => line.length > 0).map(line => {
+    const [agent = "", branch = ""] = line.split("\t");
+    return { agent, branch };
+  });
 }
+
+const cleanedNames = (conversation: string): string[] => cleanedLines(conversation).map(line => line.agent);
 
 export function agentNames(conversation: string): ReadonlySet<string> {
   let names: string[];
@@ -95,11 +102,19 @@ export function agentNames(conversation: string): ReadonlySet<string> {
   return new Set([...recorded, ...cleanedNames(conversation)].filter(name => name !== "orchestrator"));
 }
 
+export const cleanedBranch = (conversation: string, agent: string): string | null => cleanedLines(conversation).findLast(line => line.agent === agent)?.branch ?? null;
+
+export function withRunLocks<T>(conversation: string, agents: string[], action: () => Promise<T>): Promise<T> {
+  const [first, ...rest] = [...new Set(agents)].sort();
+  if (first === undefined) return action();
+  return serialized(conversation, first, () => withRunLocks(conversation, rest, action));
+}
+
 export function forgetRun(conversation: string, agent: string, still: (current: RunRecord) => Promise<boolean>, files: string[]): Promise<boolean> {
   return serialized(conversation, agent, async () => {
     const current = await readRun(conversation, agent);
     if (current === null || current.agent === "orchestrator" || !await still(current)) return false;
-    if (!cleanedNames(conversation).includes(agent)) await appendFile(cleanedPath(conversation), `${agent}\n`, { mode: 0o600 });
+    await appendFile(cleanedPath(conversation), `${agent}\t${current.branch}\n`, { mode: 0o600 });
     await Promise.all([file(conversation, agent), holderPath(conversation, agent), ...files].map(path => rm(path, { force: true })));
     return true;
   });

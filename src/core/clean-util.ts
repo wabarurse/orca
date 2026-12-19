@@ -49,20 +49,34 @@ export function mtimeOf(path: string): number {
   try { return lstatSync(path).mtimeMs; } catch { return 0; }
 }
 
-export type GitState = { readable: boolean; clean: boolean; head: string; branch: string; upstreamGone: boolean };
+export type GitState = { readable: boolean; clean: boolean; head: string; branch: string; upstreamGone: boolean; ignored: string[] };
 
 export async function gitState(tree: string): Promise<GitState> {
-  const status = await run(["git", "--no-optional-locks", "status", "--porcelain=v2", "--branch"], tree, process.env);
-  if (status.code !== 0) return { readable: false, clean: false, head: "", branch: "", upstreamGone: false };
+  const status = await run(["git", "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--ignored=matching"], tree, process.env);
+  if (status.code !== 0) return { readable: false, clean: false, head: "", branch: "", upstreamGone: false, ignored: [] };
   const lines = status.out.split("\n").filter(line => line.length > 0);
   const header = (name: string): string | null => lines.find(line => line.startsWith(`# branch.${name} `))?.slice(`# branch.${name} `.length) ?? null;
   const branch = header("head");
   return {
     readable: true,
-    clean: lines.every(line => line.startsWith("#")),
+    clean: lines.every(line => line.startsWith("#") || line.startsWith("! ")),
     head: header("oid") ?? "",
     branch: branch === null || branch === "(detached)" ? "" : branch,
     upstreamGone: header("upstream") !== null && header("ab") === null,
+    ignored: lines.filter(line => line.startsWith("! ")).map(line => line.slice(2)),
+  };
+}
+
+export type Sizes = (path: string) => Promise<number>;
+
+export function sizeMemo(): Sizes {
+  const known = new Map<string, Promise<number>>();
+  return path => {
+    const found = known.get(path);
+    if (found !== undefined) return found;
+    const size = sizeOf(path);
+    known.set(path, size);
+    return size;
   };
 }
 

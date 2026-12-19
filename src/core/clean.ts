@@ -6,7 +6,7 @@ import { ARCHIVE_DAYS, expiredPages, listBubbles, listPages, memoryNodes, purgeN
 import { agentItems, forgetAgents, removeAgentTrees } from "./clean-agents";
 import { disposition, newPlan, type Plan, type PlanItem } from "./clean-plan";
 import { suggestChats } from "./clean-suggest";
-import { base, changed, DAY_MS, failed, gitState, kept, LIMIT, mapLimit, readNames, removed, safeSegment, sizeOf, stamped, stampOf, verdict, worktreeRoot, type Outcome, type Step, type Verdict } from "./clean-util";
+import { base, changed, DAY_MS, failed, gitState, kept, LIMIT, mapLimit, readNames, removed, safeSegment, sizeMemo, stamped, stampOf, verdict, worktreeRoot, type Outcome, type Sizes, type Step, type Verdict } from "./clean-util";
 import { withPluginHashMemo } from "./plugins";
 import { enabledFrom } from "./plugins/enable";
 import { listConversations, readConversationSync, validId, type Conversation } from "./conversations";
@@ -29,9 +29,10 @@ export async function scanStorage(progress: CleanProgress = quietProgress, now: 
   const step: Step = (phase, done, total) => { progress.step(`scanning ${phase}`, done, total); };
   try {
     const { seen, orphans } = seeConversations();
-    const agents = await agentItems(seen.map(entry => entry.conversation), now, step);
-    const items = await collect(seen, orphans, agents.items, now, step);
-    const chats = await suggestChats(seen.map(entry => entry.conversation), agents.busy, now, step);
+    const sizes = sizeMemo();
+    const agents = await agentItems(seen.map(entry => entry.conversation), now, step, sizes);
+    const items = await collect(seen, orphans, agents.items, now, step, sizes);
+    const chats = await suggestChats(seen.map(entry => entry.conversation), agents.busy, now, step, sizes);
     return newPlan(items, now, [...chats, ...agents.dirty]);
   } finally { progress.end(); }
 }
@@ -49,7 +50,7 @@ function seeConversations(): { seen: Seen[]; orphans: string[] } {
   return { seen: seen.sort((a, b) => b.conversation.createdAt.localeCompare(a.conversation.createdAt)), orphans };
 }
 
-async function collect(seen: Seen[], orphans: string[], agents: PlanItem[], now: number, step: Step): Promise<PlanItem[]> {
+async function collect(seen: Seen[], orphans: string[], agents: PlanItem[], now: number, step: Step, sizes: Sizes): Promise<PlanItem[]> {
   const known = new Set(seen.map(entry => entry.conversation.id));
   const bubbles = await listBubbles();
   const items: PlanItem[] = [
@@ -61,7 +62,7 @@ async function collect(seen: Seen[], orphans: string[], agents: PlanItem[], now:
     ...await bubbleItems(seen, bubbles, now, step),
     ...await scratchItems(),
   ];
-  return measure(items, step);
+  return measure(items, step, sizes);
 }
 
 async function orphanFolders(folders: string[], step: Step): Promise<PlanItem[]> {
@@ -151,9 +152,9 @@ async function scratchItems(): Promise<PlanItem[]> {
   return out;
 }
 
-async function measure(items: PlanItem[], step: Step): Promise<PlanItem[]> {
+async function measure(items: PlanItem[], step: Step, sizes: Sizes): Promise<PlanItem[]> {
   const sized = items.filter(entry => ["folder", "worktree", "agent-tree", "purge", "bubble", "page"].includes(entry.action));
-  const bytes = new Map(await mapLimit(sized, LIMIT.sizes, async (entry): Promise<[PlanItem, number]> => [entry, await sizeOf(entry.path)], finished => { step("sizes", finished, sized.length); }));
+  const bytes = new Map(await mapLimit(sized, LIMIT.sizes, async (entry): Promise<[PlanItem, number]> => [entry, await sizes(entry.path)], finished => { step("sizes", finished, sized.length); }));
   return items.map(entry => ({ ...entry, bytes: bytes.get(entry) ?? entry.bytes }));
 }
 

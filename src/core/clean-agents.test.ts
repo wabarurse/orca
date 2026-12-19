@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths } from "../config";
 import { tempHome } from "../test/home";
 import { applyPlan, planRows, scanStorage } from "./clean";
 import { createConversation, type Conversation } from "./conversations";
+import { lockPath } from "./daemon/channel";
 import { put } from "./inbox";
+import { tryStorageLock } from "./lock";
 import { agentNames, newRun, readRun, writeRun, type RunRecord } from "./runner/runs";
 import { slug, workspaceFor } from "./runner/worktree";
 
@@ -46,15 +48,14 @@ const commitIn = (tree: string, name: string): void => { writeFileSync(join(tree
 const said = (rows: { path: string; disposition: string }[], end: string): string[] => rows.filter(row => row.path.endsWith(end)).map(row => row.disposition);
 
 describe("orca clean removes what finished workers leave in live chats", () => {
-  test("a finished worker's clean, merged worktree goes; dirty, unmerged and live ones stay with a reason; a respawn of the branch starts a fresh worktree", async () => {
-    await worker("feat/done", { live: false, days: 1, tree: true });
-    await worker("wip", { live: false, days: 1, tree: true });
-    await worker("open", { live: false, days: 1, tree: true });
-    await worker("busy", { live: true, days: 1, tree: true });
+  test("a finished worker's clean, merged worktree goes a week after it ended; dirty, unmerged, live and recent ones stay; a respawn of the branch starts a fresh worktree", async () => {
+    await worker("feat/done", { live: false, days: 10, tree: true });
+    await worker("wip", { live: false, days: 10, tree: true });
+    await worker("open", { live: false, days: 10, tree: true });
+    await worker("busy", { live: true, days: 10, tree: true });
+    await worker("recent", { live: false, days: 2, tree: true });
     writeFileSync(join(paths.worktree(chat.id, "wip"), "draft"), "unsaved");
     commitIn(paths.worktree(chat.id, "open"), "b");
-    writeFileSync(join(repo, ".git", "info", "exclude"), "*.log\n");
-    writeFileSync(join(paths.worktree(chat.id, "feat-done"), "build.log"), "ignored output");
 
     const plan = await scanStorage();
     const rows = planRows(plan, false);
@@ -62,6 +63,7 @@ describe("orca clean removes what finished workers leave in live chats", () => {
     expect(said(rows, "/wip")).toEqual(["kept: worktree wip of a finished worker has uncommitted changes"]);
     expect(said(rows, "/open")).toEqual(["kept: worktree open of a finished worker: branch not merged"]);
     expect(said(rows, "/busy")).toEqual([]);
+    expect(said(rows, "/recent")).toEqual([]);
     expect(plan.suggestions.filter(entry => entry.kind === "worktree").map(entry => entry.name)).toEqual(["wip"]);
 
     const applied = await applyPlan(plan);
@@ -69,11 +71,31 @@ describe("orca clean removes what finished workers leave in live chats", () => {
     expect(existsSync(paths.worktree(chat.id, "feat-done"))).toBe(false);
     expect(git(repo, "worktree", "list", "--porcelain")).not.toContain("feat-done");
     expect(git(repo, "branch", "--list", "feat/done")).toContain("feat/done");
-    for (const name of ["wip", "open", "busy"]) expect(existsSync(paths.worktree(chat.id, name))).toBe(true);
+    for (const name of ["wip", "open", "busy", "recent"]) expect(existsSync(paths.worktree(chat.id, name))).toBe(true);
     expect(existsSync(paths.transcript(chat.id, "worker-feat-done"))).toBe(true);
 
     expect((await workspaceFor(chat.id, repo, "feat/done")).ok).toBe(true);
     expect(git(paths.worktree(chat.id, "feat-done"), "branch", "--show-current")).toBe("feat/done");
+  });
+
+  test("a worktree with ignored files outside dependency and build folders is kept and suggested; one with only node_modules and dist ignored goes", async () => {
+    writeFileSync(join(repo, ".git", "info", "exclude"), ".env\nnode_modules/\ndist/\n*.log\n");
+    await worker("secrets", { live: false, days: 10, tree: true });
+    await worker("deps", { live: false, days: 10, tree: true });
+    writeFileSync(join(paths.worktree(chat.id, "secrets"), ".env"), "TOKEN=1");
+    for (const folder of ["node_modules/pkg", "dist", "packages/a/node_modules"]) mkdirSync(join(paths.worktree(chat.id, "deps"), folder), { recursive: true });
+    writeFileSync(join(paths.worktree(chat.id, "deps"), "node_modules", "pkg", "index.js"), "x");
+    writeFileSync(join(paths.worktree(chat.id, "deps"), "dist", "app.log"), "x");
+    writeFileSync(join(paths.worktree(chat.id, "deps"), "packages", "a", "node_modules", "b.js"), "x");
+
+    const plan = await scanStorage();
+    const rows = planRows(plan, false);
+    expect(said(rows, "/secrets")).toEqual(["kept: worktree secrets of a finished worker has ignored files: .env"]);
+    expect(said(rows, "/deps")).toEqual(["would remove: worktree deps of a finished worker, branch merged into main"]);
+    expect(plan.suggestions.filter(entry => entry.kind === "worktree").map(entry => entry.why)).toEqual(["worktree of a finished worker has ignored files: .env: keep what you need, then remove the worktree"]);
+    await applyPlan(plan);
+    expect(existsSync(join(paths.worktree(chat.id, "secrets"), ".env"))).toBe(true);
+    expect(existsSync(paths.worktree(chat.id, "deps"))).toBe(false);
   });
 
   test("a worktree whose upstream is gone goes even with commits main lacks (squash merge); one that changed after the preview is kept", async () => {
@@ -81,8 +103,8 @@ describe("orca clean removes what finished workers leave in live chats", () => {
     git(home.path(), "init", "-q", "--bare", remote);
     git(repo, "remote", "add", "origin", remote);
     git(repo, "push", "-q", "origin", "main");
-    await worker("squashed", { live: false, days: 1, tree: true });
-    await worker("later", { live: false, days: 1, tree: true });
+    await worker("squashed", { live: false, days: 10, tree: true });
+    await worker("later", { live: false, days: 10, tree: true });
     for (const name of ["squashed", "later"]) {
       const tree = paths.worktree(chat.id, name);
       commitIn(tree, `${name}.txt`);
@@ -105,6 +127,8 @@ describe("orca clean removes what finished workers leave in live chats", () => {
     age(paths.transcript(chat.id, "orchestrator"), 90);
     await worker("old-merged", { live: false, days: 40, tree: false });
     git(repo, "branch", "old-merged");
+    const rotated = join(paths.conversation(chat.id), "transcript", "worker-old-merged.1700000000000.jsonl");
+    writeFileSync(rotated, "{}\n");
     await worker("old-deleted", { live: false, days: 40, tree: false });
     await worker("young", { live: false, days: 5, tree: false });
     git(repo, "branch", "young");
@@ -128,13 +152,33 @@ describe("orca clean removes what finished workers leave in live chats", () => {
     await writeRun({ ...(await readRun(chat.id, "worker-old-deleted") ?? newRun({ conversation: chat.id, agent: "x", role: "worker", bundle: "worker", branch: "x", runner: "plain" })), run: "respawned" });
     const applied = await applyPlan(plan);
     expect(said(applied, "/worker-old-merged.jsonl")[0]).toStartWith("removed: ");
-    expect(said(applied, "/worker-old-deleted.jsonl")[0]).toStartWith("kept: changed since preview, kept; the agent ran or changed since");
-    for (const path of [paths.transcript(chat.id, "worker-old-merged"), join(paths.logs(chat.id), "worker-old-merged.log"), join(paths.runs(chat.id), "worker-old-merged.json")]) expect(existsSync(path)).toBe(false);
+    expect(said(applied, "/worker-old-deleted.jsonl")[0]).toStartWith("kept: changed since preview, kept; the agent ran, changed or its branch is not done now");
+    for (const path of [paths.transcript(chat.id, "worker-old-merged"), rotated, join(paths.logs(chat.id), "worker-old-merged.log"), join(paths.runs(chat.id), "worker-old-merged.json")]) expect(existsSync(path)).toBe(false);
     expect(existsSync(paths.transcript(chat.id, "worker-old-deleted"))).toBe(true);
     expect(existsSync(paths.transcript(chat.id, "orchestrator"))).toBe(true);
     expect(await readRun(chat.id, "worker-old-merged")).toBeNull();
     expect(agentNames(chat.id).has("worker-old-merged")).toBe(true);
     expect((await scanStorage()).items.filter(entry => entry.path.includes("worker-old-merged"))).toEqual([]);
+  });
+});
+
+describe("orca clean keeps a transcript when git cannot say the branch is done", () => {
+  test("a moved project folder or a git that fails keeps an unmerged worker's transcript with the reason; only a plain folder counts as no checkout", async () => {
+    await worker("unmerged", { live: false, days: 40, tree: false });
+    git(repo, "branch", "unmerged"); git(repo, "checkout", "-q", "unmerged"); commitIn(repo, "u"); git(repo, "checkout", "-q", "main");
+    const of = async (): Promise<string[]> => said(planRows(await scanStorage(), false), "/worker-unmerged.jsonl");
+    expect(await of()).toEqual(["kept: transcript of finished agent worker-unmerged: branch not merged"]);
+
+    const moved = `${repo}-moved`;
+    renameSync(repo, moved);
+    expect(await of()).toEqual([`kept: transcript of finished agent worker-unmerged: its folder ${repo} is missing`]);
+    writeFileSync(repo, "a file where the project was");
+    expect((await of())[0]).toStartWith("kept: transcript of finished agent worker-unmerged: git rev-parse failed (exit ");
+    rmSync(repo);
+    mkdirSync(repo);
+    expect(await of()).toEqual(["would remove: transcript, log and run record of finished agent worker-unmerged, idle over 30 days (not in a git checkout)"]);
+    rmSync(repo, { recursive: true });
+    renameSync(moved, repo);
   });
 });
 
@@ -148,7 +192,13 @@ describe("orca clean suggests chats worth deleting", () => {
     writeFileSync(join(paths.conversation(busy.id), "blob"), Buffer.alloc(12_000_000));
     await writeRun({ ...newRun({ conversation: busy.id, agent: "worker-x", role: "worker", bundle: "worker", branch: "x", runner: "plain" }), state: "running", pid: process.pid });
 
-    const plan = await scanStorage();
+    const open = await createConversation(repo, "open now");
+    writeFileSync(join(paths.conversation(open.id), "blob"), Buffer.alloc(12_000_000));
+    mkdirSync(paths.daemon(open.id), { recursive: true });
+    const release = await tryStorageLock(lockPath(open.id), open.id);
+    if (release === null) throw new Error("no daemon lock");
+
+    const plan = await scanStorage().finally(release);
     const chats = plan.suggestions.filter(entry => entry.kind === "chat");
     expect(chats.map(entry => entry.conversation)).toEqual([big.id, idle.id]);
     expect(chats[0]?.command).toBe(`orca delete --conversation ${big.id}`);
