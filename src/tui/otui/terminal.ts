@@ -1,6 +1,7 @@
 import { errorMessage, fail, ok, type Result } from "../../config";
 import { createCliRenderer, NativeSession, type CliRenderer, type CliRendererConfig, type KeyEvent, type PasteEvent } from "@opentui/core";
-import { BG_REPLY_MS, imageProtocol, keyLog, keyLogRedacted, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
+import { hostname } from "node:os";
+import { BG_REPLY_MS, directoryReport, imageProtocol, keyLog, keyLogRedacted, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
 import { Display, type ScrollBy } from "./display";
 import { keyFrom, pasteFrom } from "./keys";
 
@@ -68,6 +69,7 @@ class OpenTuiTerminal implements PaintingTerminal {
   private shut = false;
   private latest: screens.Screen | null = null;
   private title = "";
+  private directory = "";
   private readonly keyHandlers: ((key: Key) => void)[] = [];
   private readonly resizeHandlers: (() => void)[] = [];
   private readonly actionHandlers: ((action: screens.ScreenAction) => void)[] = [];
@@ -87,9 +89,16 @@ class OpenTuiTerminal implements PaintingTerminal {
   onKey(handler: (key: Key) => void): void { this.keyHandlers.push(handler); }
   onResize(handler: () => void): void { this.resizeHandlers.push(handler); }
 
-  setTitle(title: string): void {
+  setTitle(title: string, directory: string): void {
     this.title = plainText(title);
-    if (this.live !== null) this.live.renderer.setTerminalTitle(this.title);
+    this.directory = directory;
+    if (this.live !== null) this.applyTab(this.live, true);
+  }
+
+  private applyTab(live: Live, retitle: boolean): void {
+    if (retitle || this.title.length > 0) live.renderer.setTerminalTitle(this.title);
+    const report = directoryReport(this.directory, hostname());
+    if (report.length > 0) try { live.raw(new TextEncoder().encode(report)); } catch { return; }
   }
 
   onAction(handler: (action: screens.ScreenAction) => void): void { this.actionHandlers.push(handler); }
@@ -163,7 +172,7 @@ class OpenTuiTerminal implements PaintingTerminal {
     this.live = { renderer, display, raw };
     this.cols = renderer.width;
     this.rows = renderer.height;
-    if (this.title.length > 0) renderer.setTerminalTitle(this.title);
+    this.applyTab(this.live, false);
     if (this.latest !== null) display.show(this.latest);
     await this.detect(renderer);
   }

@@ -29,7 +29,7 @@ import { agentRows, type AgentRun, type Clock } from "./agents";
 import { App, type AppDeps } from "./app";
 import { groupHeading, isHeading } from "./archive";
 import { toolLabel } from "../core/toolview";
-import { keyLogRedacted, type Key, type screens, selectionMarks, tabTitle, type Terminal } from "./components";
+import { keyLogRedacted, type Key, type screens, selectionMarks, tabTitle, directoryReport, inRex, type Terminal } from "./components";
 import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
 import { paletteSelected } from "./orcs";
@@ -73,8 +73,9 @@ for await (const line of console) {
     const acts: ((action: screens.ScreenAction) => void)[] = [];
     const handed: string[][] = [];
     const titles: string[] = [];
+    const directories: string[] = [];
     const state: { screen: screens.Screen | null } = { screen: null };
-    const terminal: Terminal = { cols: 100, rows: 30, write() {}, setTitle: title => { titles.push(title); }, onKey: cb => { keys.push(cb); }, onResize() {}, open() {}, close() {}, eraseOnExit() {},
+    const terminal: Terminal = { cols: 100, rows: 30, write() {}, setTitle: (title, directory) => { titles.push(title); directories.push(directory); }, onKey: cb => { keys.push(cb); }, onResize() {}, open() {}, close() {}, eraseOnExit() {},
       show: screen => { state.screen = screen; }, scroll() {}, onAction: cb => { acts.push(cb); }, selection: () => "", signal: () => true, answersStatus: () => false, handOver: async argv => { handed.push(argv); return 0; } };
     const press = async (...list: Key[]): Promise<void> => { for (const key of list) { for (const cb of keys) cb(key); await Bun.sleep(20); } };
     const type = async (text: string): Promise<void> => { await press(...[...text].map(ch => ({ name: "char", text: ch }))); };
@@ -92,7 +93,7 @@ for await (const line of console) {
     const act = async (action: screens.ScreenAction): Promise<void> => { for (const cb of acts) cb(action); await Bun.sleep(20); };
     const header = (): string => state.screen?.kind === "chat" ? state.screen.header?.account ?? "" : "";
     const command = (line: string) => press({ name: "paste", text: line }, { name: "enter" });
-    return { terminal, press, type, text, shows, act, dismiss, header, command, titles, screen: (): screens.Screen | null => state.screen };
+    return { terminal, press, type, text, shows, act, dismiss, header, command, titles, directories, screen: (): screens.Screen | null => state.screen };
   }
 
   async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab) {
@@ -188,18 +189,25 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await saveConfig({ plugins: [], approved: [] });
     });
 
-    test("the tab title is )\\ with the chat's name and its folder, the folder once when they are equal, and follows a rename", async () => {
-      expect(tabTitle("my-chat", "/work/orca")).toBe(")\\ my-chat orca");
-      expect(tabTitle("orca", "/work/orca")).toBe(")\\ orca");
-      expect(tabTitle("", "/work/orca")).toBe(")\\ orca");
-      expect(tabTitle("my-chat", "/")).toBe(")\\ my-chat");
+    test("the tab title is )\\ with the chat's name and its folder, left to Rex's own name and gray folder for a chat named like its folder, and follows a rename", async () => {
+      expect(tabTitle("my-chat", "/work/orca", false)).toBe(")\\ my-chat orca");
+      expect(tabTitle("orca", "/work/orca", false)).toBe(")\\ orca");
+      expect(tabTitle("", "/work/orca", false)).toBe(")\\ orca");
+      expect(tabTitle("my-chat", "/", false)).toBe(")\\ my-chat");
+      expect(tabTitle("orca", "/work/orca", true)).toBe("");
+      expect(tabTitle("", "/work/orca", true)).toBe("");
+      expect(tabTitle("my-chat", "/work/orca", true)).toBe(")\\ my-chat orca");
+      expect(directoryReport("/work/my orca", "mac.lan")).toBe("\x1b]7;file://mac.lan/work/my%20orca\x07");
+      expect(directoryReport("relative", "mac.lan")).toBe("");
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-title-"));
       const t = await app(dir);
       const id = t.app["conversation"].id;
-      expect(t.titles.at(-1)).toBe(tabTitle(t.app["conversation"].name, dir));
+      expect(t.titles.at(-1)).toBe(tabTitle(t.app["conversation"].name, dir, inRex(process.env)));
+      expect(t.directories.at(-1)).toBe(dir);
       expect((await renameConversation(id, "my-chat")).ok).toBe(true);
       await t.app.refresh();
       expect(t.titles.at(-1)).toBe(`)\\ my-chat ${basename(dir)}`);
+      expect(t.directories.at(-1)).toBe(dir);
       t.app.stop();
     });
 

@@ -25,7 +25,7 @@ import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runt
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
-import { codeBlocks, dim, editor, fit, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { codeBlocks, dim, editor, fit, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
@@ -267,6 +267,10 @@ export class App {
 
   private shownTab(): string | null { return this.page === null ? null : this.tabs()[this.page.tab]?.id ?? null; }
 
+  private retitle(name: string, directory: string): void {
+    this.deps.terminal.setTitle?.(tabTitle(name, directory, inRex(process.env)), directory);
+  }
+
   private showTab(page: Page | null, id: string | null): void {
     if (page !== null && id !== null) page.tab = Math.max(0, this.tabs().findIndex(tab => tab.id === id));
   }
@@ -325,7 +329,7 @@ export class App {
     this.showTab(page, shown);
     this.page = page;
     this.render();
-    this.deps.terminal.setTitle?.(tabTitle(conversation.name, conversation.directory));
+    this.retitle(conversation.name, conversation.directory);
     this.alerts.focus({ id: conversation.id, name: conversation.name });
     this.deps.terminal.scroll("end");
     this.draw();
@@ -545,7 +549,7 @@ export class App {
     if (meta !== null) {
       const renamed = meta.name !== this.conversation.name;
       this.current = { conversation: meta, chat: this.opened };
-      if (renamed) this.deps.terminal.setTitle?.(tabTitle(meta.name, meta.directory));
+      if (renamed) this.retitle(meta.name, meta.directory);
     }
     this.alerts.configure(config.notifications, config.notificationChannel);
     this.model = subscription === null ? meta?.model ?? config.model : subscription.model ?? "Gemini default";
