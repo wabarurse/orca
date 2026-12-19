@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import { createInterface } from "node:readline";
 import { applyPlan, planRows, quietProgress, scanStorage, type CleanProgress, type Outcome } from "../../core/clean";
-import { discardPlan, loadPlan, PLAN_FRESH_MS, planFresh, savePlan, type Plan } from "../../core/clean-plan";
+import { discardPlan, loadPlan, PLAN_FRESH_MS, planFresh, savePlan, type Plan, type Suggestion } from "../../core/clean-plan";
 import { pastel } from "../../tui/components";
 
 export type CleanRow = { path: string; disposition: string; bytes: number };
@@ -52,6 +52,8 @@ export function askYes(question: string, input: NodeJS.ReadableStream, output: N
 function kind(disposition: string): string | null {
   if (/^(removed|would remove): archived /.test(disposition)) return "archived items";
   if (/conversation "/.test(disposition)) return "deleted conversations";
+  if (/of finished agent /.test(disposition)) return "finished agents' transcripts";
+  if (/worktree .* of a finished worker/.test(disposition)) return "finished workers' worktrees";
   if (/worktree/.test(disposition)) return "archived worktrees";
   if (/tool output/.test(disposition)) return "old tool outputs";
   if (/bubble "|notebook page/.test(disposition)) return "bubbles and notebook pages";
@@ -80,7 +82,25 @@ function removable(rows: CleanRow[]): Map<string, { items: number; bytes: number
   return groups;
 }
 
-export function cleanReport(rows: CleanRow[], mode: ReportMode, colour: boolean): string {
+function suggestionLines(suggestions: Suggestion[], now: number, dim: (text: string) => string, bold: (text: string) => string): string[] {
+  if (suggestions.length === 0) return [];
+  const lines = ["", `  ${bold("suggested")}${dim(" (orca clean never removes these; run the command to)")}`];
+  for (const entry of suggestions) {
+    const idle = Math.max(0, Math.floor((now - Date.parse(entry.lastActivity)) / 86_400_000));
+    if (entry.kind === "chat") lines.push(`  ${entry.conversation} ${JSON.stringify(entry.name)} ${dim(`${formatBytes(entry.bytes)}, last active ${String(idle)} days ago, ${entry.why}`)}`);
+    else lines.push(`  ${entry.path} ${dim(`(${entry.why})`)}`);
+    lines.push(`    ${entry.command}`);
+  }
+  return lines;
+}
+
+function keptLines(held: CleanRow[], dim: (text: string) => string, yellow: (text: string) => string): string[] {
+  if (held.length === 0) return [];
+  const shown = held.slice(0, 3).map(row => `${basename(row.path)} ${dim(`(${row.disposition.replace(/^(kept|partial):\s*/, "").split(";")[0] ?? ""})`)}`);
+  return ["", `  ${yellow("kept")} ${shown.join(dim(" · "))}${held.length > 3 ? dim(` · +${held.length - 3} more`) : ""}`];
+}
+
+export function cleanReport(rows: CleanRow[], mode: ReportMode, colour: boolean, suggestions: Suggestion[] = [], now: number = Date.now()): string {
   const apply = mode === "removed";
   const style = (code: string) => (text: string): string => colour ? `\x1b[${code}m${text}\x1b[0m` : text;
   const dim = style("2"), bold = style("1"), green = style(pastel.green), yellow = style(pastel.yellow);
@@ -98,11 +118,10 @@ export function cleanReport(rows: CleanRow[], mode: ReportMode, colour: boolean)
     lines.push(dim(`  ${"─".repeat(47)}`));
     lines.push(`  ${bold(`${pad(apply ? "freed" : "total", 30)}${right(count(total.items), 7)}${right(formatBytes(total.bytes), 10)}`)}`);
   }
-  if (held.length > 0) {
-    lines.push("");
-    const shown = held.slice(0, 3).map(row => `${basename(row.path)} ${dim(`(${row.disposition.replace(/^(kept|partial):\s*/, "").split(";")[0] ?? ""})`)}`);
-    lines.push(`  ${yellow("kept")} ${shown.join(dim(" · "))}${held.length > 3 ? dim(` · +${held.length - 3} more`) : ""}`);
-  }
+  lines.push(...keptLines(held, dim, yellow));
+  const suggested = suggestionLines(suggestions, now, dim, bold);
+  if (mode === "confirm" && suggested.length > 0) lines.unshift(...suggested.slice(1), "");
+  if (mode === "preview") lines.push(...suggested);
   if (mode === "preview" && groups.size > 0) lines.push("", `${dim("  ")}${bold("orca clean")}${dim(` will remove exactly these items (plan saved for ${String(PLAN_FRESH_MS / 60_000)} min)`)}`);
   return lines.join("\n");
 }
@@ -116,12 +135,12 @@ export async function cleanCommand(apply: boolean, io: CleanIO, ops: CleanOps = 
   if (!apply) {
     const plan = await ops.scan(io.progress);
     await ops.save(plan);
-    return cleanReport(planRows(plan, false), "preview", io.colour);
+    return cleanReport(planRows(plan, false), "preview", io.colour, plan.suggestions, ops.now());
   }
   const plan = await stagedPlan(ops, io.progress);
   const rows = planRows(plan, false);
-  if (removable(rows).size === 0) { await ops.discard(); return cleanReport(rows, "preview", io.colour); }
-  if (io.confirm !== null && !await io.confirm(cleanReport(rows, "confirm", io.colour))) return "nothing removed";
+  if (removable(rows).size === 0) { await ops.discard(); return cleanReport(rows, "preview", io.colour, plan.suggestions, ops.now()); }
+  if (io.confirm !== null && !await io.confirm(cleanReport(rows, "confirm", io.colour, plan.suggestions, ops.now()))) return "nothing removed";
   const done = await ops.apply(plan, io.progress);
   await ops.discard();
   return cleanReport(done, "removed", io.colour);
@@ -132,7 +151,8 @@ export async function cleanJson(apply: boolean, progress: CleanProgress, ops: Cl
     const plan = await ops.scan(progress);
     await ops.save(plan);
     const rows = planRows(plan, false);
-    return JSON.stringify(plan.items.map((entry, index) => ({ ...rows[index], action: entry.action })), null, 2);
+    const suggested = plan.suggestions.map(entry => ({ path: entry.path, disposition: `suggested: ${entry.why}`, bytes: entry.bytes, action: "suggested", command: entry.command }));
+    return JSON.stringify([...plan.items.map((entry, index) => ({ ...rows[index], action: entry.action })), ...suggested], null, 2);
   }
   const plan = await stagedPlan(ops, progress);
   const done = await ops.apply(plan, progress);

@@ -1,5 +1,5 @@
-import { existsSync, readdirSync } from "node:fs";
-import { mkdir, readdir } from "node:fs/promises";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { appendFile, mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { parseJson, paths } from "../../config";
 import { writeAtomic } from "../conversations";
@@ -82,10 +82,27 @@ export async function listRuns(conversation: string): Promise<RunRecord[]> {
   return runs.filter((r): r is RunRecord => r !== null).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
 }
 
+export const cleanedPath = (conversation: string): string => join(paths.runs(conversation), "cleaned.txt");
+
+function cleanedNames(conversation: string): string[] {
+  try { return readFileSync(cleanedPath(conversation), "utf8").split("\n").filter(name => name.length > 0); } catch { return []; }
+}
+
 export function agentNames(conversation: string): ReadonlySet<string> {
   let names: string[];
   try { names = readdirSync(paths.runs(conversation)); } catch { return new Set(); }
-  return new Set(names.filter(name => name.endsWith(".json")).map(name => name.slice(0, -5)).filter(name => name !== "orchestrator"));
+  const recorded = names.filter(name => name.endsWith(".json")).map(name => name.slice(0, -5));
+  return new Set([...recorded, ...cleanedNames(conversation)].filter(name => name !== "orchestrator"));
+}
+
+export function forgetRun(conversation: string, agent: string, still: (current: RunRecord) => Promise<boolean>, files: string[]): Promise<boolean> {
+  return serialized(conversation, agent, async () => {
+    const current = await readRun(conversation, agent);
+    if (current === null || current.agent === "orchestrator" || !await still(current)) return false;
+    if (!cleanedNames(conversation).includes(agent)) await appendFile(cleanedPath(conversation), `${agent}\n`, { mode: 0o600 });
+    await Promise.all([file(conversation, agent), holderPath(conversation, agent), ...files].map(path => rm(path, { force: true })));
+    return true;
+  });
 }
 
 const active = (record: RunRecord): boolean => record.state === "starting" || record.state === "running" || record.state === "reported";

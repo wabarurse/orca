@@ -1,56 +1,39 @@
-import { lstatSync, readdirSync, type Stats } from "node:fs";
-import { lstat, readdir, rm, stat } from "node:fs/promises";
+import { lstatSync, type Stats } from "node:fs";
+import { lstat, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { errorMessage, loadConfig, paths } from "../config";
 import { ARCHIVE_DAYS, expiredPages, listBubbles, listPages, memoryNodes, purgeNotebook, removeBubble, withReadOnlyData, type Bubble } from "./bubbles";
+import { agentItems, forgetAgents, removeAgentTrees } from "./clean-agents";
 import { disposition, newPlan, type Plan, type PlanItem } from "./clean-plan";
+import { suggestChats } from "./clean-suggest";
+import { base, changed, DAY_MS, failed, gitState, kept, LIMIT, mapLimit, readNames, removed, safeSegment, sizeOf, stamped, stampOf, verdict, worktreeRoot, type Outcome, type Step, type Verdict } from "./clean-util";
 import { withPluginHashMemo } from "./plugins";
 import { enabledFrom } from "./plugins/enable";
 import { listConversations, readConversationSync, validId, type Conversation } from "./conversations";
 import { daemonPid } from "./daemon/channel";
-import { isScratchName, run, scratchUnused, type Change } from "./install";
+import { isScratchName, run, scratchUnused } from "./install";
 import { listRuns, live } from "./runner/runs";
 import { purgePlanned, retentionNeeds, scanRetention, type SharedKeeps } from "./retention";
 import { archiveItems, shelfEntry } from "./shelf";
 
 export type CleanProgress = { step: (label: string, done: number, total: number) => void; end: () => void };
 export const quietProgress: CleanProgress = { step: () => {}, end: () => {} };
-export type Outcome = Change & { bytes: number };
+export type { Outcome } from "./clean-util";
+export { mapLimit, sizeOf } from "./clean-util";
 export const OUTPUT_DAYS = 7;
-const DAY_MS = 86_400_000;
-const LIMIT = { files: 16, git: 8, sizes: 8, retention: 8, removals: 4 };
 
-type Step = (phase: string, done: number, total: number) => void;
-type Verdict = { item: PlanItem; result: Outcome };
-
-export async function mapLimit<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>, onDone: ((done: number) => void) | null = null): Promise<R[]> {
-  const results: { value: R }[] = [];
-  let next = 0, finished = 0;
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      const index = next++;
-      const entry = items[index];
-      if (index >= items.length || entry === undefined) return;
-      results[index] = { value: await work(entry) };
-      finished++;
-      onDone?.(finished);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return results.map(result => result.value);
-}
-
-const safeSegment = (name: string): boolean => name.length > 0 && name !== "." && name !== ".." && !/[\\/\0]/.test(name);
-const stamped = (info: { mtimeMs: number; size: number }): string => `${String(info.mtimeMs)}:${String(info.size)}`;
-const stampOf = async (path: string): Promise<string> => { const info = await lstat(path).catch(() => null); return info === null ? "" : stamped(info); };
 const scratchDir = (): string => join(paths.runtime, "app");
-const worktreeRoot = (conversation: string): string => join(paths.root, "worktrees", conversation);
 const outputDir = (conversation: string): string => join(paths.conversation(conversation), "tool-outputs");
-const base = (path: string, what: string, stamp: string, bytes: number) => ({ path, what, stamp, bytes });
-const kept = (path: string, what: string): PlanItem => ({ action: "kept", ...base(path, what, "", 0) });
 
 export async function scanStorage(progress: CleanProgress = quietProgress, now: number = Date.now()): Promise<Plan> {
-  try { return newPlan(await collect(now, (phase, done, total) => { progress.step(`scanning ${phase}`, done, total); }), now); } finally { progress.end(); }
+  const step: Step = (phase, done, total) => { progress.step(`scanning ${phase}`, done, total); };
+  try {
+    const { seen, orphans } = seeConversations();
+    const agents = await agentItems(seen.map(entry => entry.conversation), now, step);
+    const items = await collect(seen, orphans, agents.items, now, step);
+    const chats = await suggestChats(seen.map(entry => entry.conversation), agents.busy, now, step);
+    return newPlan(items, now, [...chats, ...agents.dirty]);
+  } finally { progress.end(); }
 }
 
 type Seen = { conversation: Conversation; entries: string[] };
@@ -66,17 +49,13 @@ function seeConversations(): { seen: Seen[]; orphans: string[] } {
   return { seen: seen.sort((a, b) => b.conversation.createdAt.localeCompare(a.conversation.createdAt)), orphans };
 }
 
-function readNames(folder: string): string[] {
-  try { return readdirSync(folder); } catch { return []; }
-}
-
-async function collect(now: number, step: Step): Promise<PlanItem[]> {
-  const { seen, orphans } = seeConversations();
+async function collect(seen: Seen[], orphans: string[], agents: PlanItem[], now: number, step: Step): Promise<PlanItem[]> {
   const known = new Set(seen.map(entry => entry.conversation.id));
   const bubbles = await listBubbles();
   const items: PlanItem[] = [
     ...await orphanFolders(orphans, step),
     ...await orphanWorktrees(known, step),
+    ...agents,
     ...oldOutputs(seen, now, step),
     ...await withReadOnlyData(() => withPluginHashMemo(() => retentionItems(seen, bubbles, now, step))),
     ...await bubbleItems(seen, bubbles, now, step),
@@ -91,16 +70,6 @@ async function orphanFolders(folders: string[], step: Step): Promise<PlanItem[]>
     if (await daemonPid(id) !== null || (await listRuns(id)).some(live)) return kept(path, `conversation folder ${id} has no record but something still runs in it`);
     return { action: "folder", ...base(path, `conversation "${id}" folder left without its record`, await stampOf(path), 0), id };
   }, finished => { step("conversation folders", finished, folders.length); });
-}
-
-type GitState = { readable: boolean; clean: boolean; head: string };
-
-async function gitState(tree: string): Promise<GitState> {
-  const status = await run(["git", "--no-optional-locks", "status", "--porcelain=v2", "--branch"], tree, process.env);
-  if (status.code !== 0) return { readable: false, clean: false, head: "" };
-  const lines = status.out.split("\n").filter(line => line.length > 0);
-  const head = lines.find(line => line.startsWith("# branch.oid "))?.slice("# branch.oid ".length) ?? "";
-  return { readable: true, clean: lines.every(line => line.startsWith("#")), head };
 }
 
 async function orphanWorktrees(known: Set<string>, step: Step): Promise<PlanItem[]> {
@@ -183,18 +152,9 @@ async function scratchItems(): Promise<PlanItem[]> {
 }
 
 async function measure(items: PlanItem[], step: Step): Promise<PlanItem[]> {
-  const sized = items.filter(entry => ["folder", "worktree", "purge", "bubble", "page"].includes(entry.action));
+  const sized = items.filter(entry => ["folder", "worktree", "agent-tree", "purge", "bubble", "page"].includes(entry.action));
   const bytes = new Map(await mapLimit(sized, LIMIT.sizes, async (entry): Promise<[PlanItem, number]> => [entry, await sizeOf(entry.path)], finished => { step("sizes", finished, sized.length); }));
   return items.map(entry => ({ ...entry, bytes: bytes.get(entry) ?? entry.bytes }));
-}
-
-export async function sizeOf(path: string): Promise<number> {
-  const info = await lstat(path).catch(() => null);
-  if (info === null) return 0;
-  if (!info.isDirectory()) return info.size;
-  const du = await run(["du", "-sk", path], paths.root, process.env);
-  const kb = Number(du.out.trim().split(/\s+/)[0]);
-  return du.code === 0 && Number.isFinite(kb) ? kb * 1024 : (await stat(path)).size;
 }
 
 export const planRows = (plan: Plan, applied: boolean): Outcome[] => plan.items.map(entry => ({ path: entry.path, disposition: disposition(entry, applied), bytes: entry.bytes }));
@@ -203,17 +163,14 @@ type Of<A extends PlanItem["action"]> = Extract<PlanItem, { action: A }>;
 const isKept = (entry: PlanItem): entry is Of<"kept"> => entry.action === "kept";
 const isFolder = (entry: PlanItem): entry is Of<"folder"> => entry.action === "folder";
 const isWorktree = (entry: PlanItem): entry is Of<"worktree"> => entry.action === "worktree";
+const isAgentTree = (entry: PlanItem): entry is Of<"agent-tree"> => entry.action === "agent-tree";
+const isAgent = (entry: PlanItem): entry is Of<"agent"> => entry.action === "agent";
 const isOutput = (entry: PlanItem): entry is Of<"output"> => entry.action === "output";
 const isArchive = (entry: PlanItem): entry is Of<"archive"> => entry.action === "archive";
 const isPurge = (entry: PlanItem): entry is Of<"purge"> => entry.action === "purge";
 const isBubble = (entry: PlanItem): entry is Of<"bubble"> => entry.action === "bubble";
 const isPage = (entry: PlanItem): entry is Of<"page"> => entry.action === "page";
 const isScratch = (entry: PlanItem): entry is Of<"scratch"> => entry.action === "scratch";
-
-const changed = (entry: PlanItem, why: string): Outcome => ({ path: entry.path, disposition: `kept: changed since preview, kept; ${why}: ${entry.what}`, bytes: 0 });
-const removed = (entry: PlanItem): Outcome => ({ path: entry.path, disposition: disposition(entry, true), bytes: entry.bytes });
-const failed = (entry: PlanItem, what: string): Outcome => ({ path: entry.path, disposition: `kept: ${what}`, bytes: 0 });
-const verdict = (entry: PlanItem, result: Outcome): Verdict => ({ item: entry, result });
 
 export async function applyPlan(plan: Plan, progress: CleanProgress = quietProgress): Promise<Outcome[]> {
   const verdicts: Verdict[] = [];
@@ -225,6 +182,8 @@ export async function applyPlan(plan: Plan, progress: CleanProgress = quietProgr
     record(plan.items.filter(isKept).map(entry => verdict(entry, failed(entry, entry.what))));
     record(await mapLimit(plan.items.filter(isFolder), LIMIT.removals, removeFolder));
     record(await removeWorktrees(plan.items.filter(isWorktree)));
+    record(await removeAgentTrees(plan.items.filter(isAgentTree)));
+    record(await forgetAgents(plan.items.filter(isAgent)));
     record(await mapLimit(plan.items.filter(isOutput), LIMIT.files, removeOutput));
     record(await archivePlanned(plan.items.filter(isArchive)));
     record(await withPluginHashMemo(() => purgeGroups(plan.items.filter(isPurge))));
