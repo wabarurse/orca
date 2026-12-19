@@ -149,7 +149,14 @@ What the core is:
   symlinks, no nested or overlapping destinations, no `.git` path parts) before `installStaged` in `cli/plugin.ts`.
   Plugin data never syncs. `server/` (Bun; metadata in Postgres in the shared `infra-postgres`, file contents in the
   `infra-minio` bucket `orca` through Bun's S3 client; SQL migrations in `server/migrations/`; Dokploy compose, Tailscale
-  only) imports only `src/core/sync/items.ts` and `src/config/result.ts`; see `server/README.md`.
+  only) imports only `src/core/sync/items.ts` and `src/config/result.ts`; see `server/README.md` (deploy and use) and
+  `server/NOTES.md` (storage, limits, migrations, cleanup). The engine reports progress as `SyncEvent`s
+  (`events.ts`: connect, step, wait, scope start/plan/batch/done, plugin start/bytes/done, repo start/done) to a
+  `Progress` callback and holds no terminal code; `cli/sync-progress.ts` renders them (TTY: one redrawn status line on
+  stderr with finished lines kept above it; otherwise plain lines), changed scopes and the summary go to stdout, and
+  auto-sync passes `silent`. Errors name what was being done (`listing bubbles on <url>: timed out after 30s`);
+  listing has a 30 s deadline, sync batches 120 s, a plugin file transfer fails after 60 s without bytes, and a
+  scope lock held by another sync is waited for (said once) for 120 s.
 - Spans: model requests, tool calls, waits, launches and compactions go to the conversation's `spans.jsonl`
   (`orca spans`). The 12 tools: `bash`, `read`, `write`, `edit` (orchestrator: `read` only), `subagent`, `inbox`,
   `memory`, `notebook`, `behavior`, `skill`, `web_search`, `mcp`.

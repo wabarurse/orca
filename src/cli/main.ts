@@ -19,6 +19,7 @@ import { HEADLESS_FLAGS, MSG_FLAGS, textArgument } from "./text-argument";
 import { runPrompt } from "./prompt";
 import { listBubbles, mergeBubbles, renderMerge, setBubbleDirectory } from "../core/bubbles";
 import { runBubbleSync, runSync, syncsBubble } from "./sync";
+import { terminalScreen } from "./sync-progress";
 import { runClean } from "./scripts/clean";
 import { pull } from "./scripts/pull";
 import { reloadRunningDaemons } from "../core/install";
@@ -152,7 +153,7 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "list") { for (const c of await listConversations()) out(`${c.id}  ${c.name.padEnd(16)} ${c.directory}\n`); return 0; }
   if (command === "prompt") return runPrompt(args, out);
   if (command === "mcp") return runMcp(args, line => { out(`${line}\n`); });
-  if (command === "sync") return runSync(args, out, err, ask, process.stdin.isTTY === true);
+  if (command === "sync") return runSync(args, out, err, ask, process.stdin.isTTY === true, terminalScreen(out, err));
   if (command === "plugin") return runPlugin(args, out, err, ask, process.stdin.isTTY === true);
   if (command === "clean") return runClean(args, out);
   if (command === "pull") {

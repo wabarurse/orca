@@ -3,7 +3,7 @@ import { listConversations, readConversation } from "../conversations";
 import { daemonPid, readStatus } from "../daemon/channel";
 import { tryStorageLock, withStorageLock } from "../lock";
 import { listRuns, live } from "../runner/runs";
-import { describeCounts, listServerBubbles, observeScope, readManifest, readSettings, syncLock, syncOne, syncPluginsOnly, type Settings } from "./client";
+import { describeCounts, listServerBubbles, observeScope, readManifest, readSettings, silent, syncLock, syncOne, syncPluginsOnly, type Settings } from "./client";
 import { USER_SCOPE } from "./items";
 
 export const IDLE_MS = 5 * 60_000;
@@ -41,12 +41,12 @@ async function dueScopes(settings: Settings, conversation: string, bubble: strin
 
 async function syncDue(settings: Settings, conversation: string, due: readonly string[], log: (text: string) => void): Promise<Result<null, string>> {
   const rows = await listServerBubbles(settings, TIMEOUT_MS);
-  if (!rows.ok) return fail(rows.error.message);
+  if (!rows.ok) return fail(`listing bubbles on ${settings.server}: ${rows.error.message}`);
   for (const scope of due) {
     const release = await tryStorageLock(syncLock(scope), conversation);
     if (release === null) continue;
     try {
-      const result = await syncOne(settings, scope, rows.data, TIMEOUT_MS);
+      const result = await syncOne(settings, scope, rows.data, TIMEOUT_MS, silent);
       if (result.error !== null) return fail(result.error);
       if (result.outcome !== "unchanged") log(`sync ${result.name}: ${result.outcome} ↑ ${describeCounts(result.pushed)} ↓ ${describeCounts(result.pulled)}\n`);
       for (const warning of result.warnings) log(`sync: ${warning}\n`);
@@ -67,7 +67,7 @@ async function autoOnce(gate: Gate, conversation: string, log: (text: string) =>
   if (due.length === 0) return ok(null);
   const synced = await syncDue(settings, conversation, due, log);
   if (!synced.ok) return synced;
-  const staged = await withStorageLock(syncLock("plugins"), () => syncPluginsOnly(settings, TIMEOUT_MS));
+  const staged = await withStorageLock(syncLock("plugins"), () => syncPluginsOnly(settings, TIMEOUT_MS, silent));
   if (!staged.ok) return fail(staged.error.message);
   if (staged.data.length > 0) log(`sync: plugins staged, waiting for orca sync to approve: ${staged.data.join(", ")}\n`);
   return ok(null);
