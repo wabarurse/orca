@@ -6,8 +6,8 @@ side (`src/core/sync/`, `src/cli/sync.ts`), see the sync paragraph of the root `
 ## Storage
 
 ```
-orca (laptop, desktop) ──Tailscale──▶ ts sidecar (serve) ──▶ unix:/run/orca/sync.sock orca-sync ──dokploy-network──▶ infra-postgres:5432
-                                                                                                  infra-minio:9000 (bucket orca)
+orca (laptop, desktop) ──Tailscale──▶ host tailscale serve :8787 ──▶ 127.0.0.1:8787 orca-sync ──dokploy-network──▶ infra-postgres:5432
+                                                                                          infra-minio:9000 (bucket orca)
 ```
 
 `infra-postgres` (its own `orca` role and database) holds everything except plugin file contents, which go to
@@ -57,54 +57,43 @@ remove everything, drop the `orca` database and the `orca` bucket.
 
 ## MCP connector
 
-One process, two listeners (`main.ts`), in one network namespace shared with a Tailscale sidecar (`docker-compose.yml`:
-service `ts`, `orca-sync` on `network_mode: service:ts`):
+One process, two listeners (`main.ts`), on `dokploy-network`:
 
 ```
-claude / chatgpt / gemini ──internet──▶ cloudflared ──▶ MCP_PUBLIC_HOST:8788 (0.0.0.0)  public: /mcp, OAuth (public.ts)
-devices, owner's browser ──tailnet──▶ ts sidecar (serve.json, https 443) ──▶ unix:/run/orca/sync.sock  sync API + /mcp-auth/approve
+claude / chatgpt / gemini ──internet──▶ cloudflare tunnel ──▶ traefik (Dokploy domain) ──▶ orca-sync:8788  public: /mcp, OAuth (public.ts)
+devices, your browser ──tailnet──▶ host tailscale serve https :8787 ──▶ 127.0.0.1:8787  sync API + /mcp-auth/approve
 ```
 
-The tailnet listener has no TCP port in the compose: with `TAILNET_SOCKET` set it listens only on a unix socket in
-the `orca-sock` volume (a tmpfs owned by uid 1000, the image's `bun` user), which only the `ts` container mounts
-besides orca-sync. `serve.json` proxies https 443 to `unix:/run/orca/sync.sock` (Web handler `Proxy` with a `unix:`
-target, added in tailscale commit f4d34f38 "cmd/tailscale,ipn: add Unix socket support for serve",
-https://github.com/tailscale/tailscale/commit/f4d34f38bece35652ec0c4d73e2a9ffaf1fa6823; dialled in
-`ipn/ipnlocal/serve.go` `dialServeUnixSocket` in v1.106; the image is pinned to v1.106.6, past the serve unix-socket
-fixes in TS-2026-016 / 1.104.4, https://tailscale.com/security-bulletins). This matters because the sidecar runs
-tailscaled in userspace mode, whose netstack forwards inbound tailnet TCP to the same port on localhost: any TCP
-listener in the namespace is reachable by tailnet peers directly, past serve. The only TCP port there is the public
-8788 (public routes only, `Tailscale-*` dropped), so a peer that skips serve still cannot reach the approve page or
-forge `Tailscale-User-Login`; serve sets that header for tailnet users and drops a client-sent one. Never turn on
-Funnel for the sidecar. Without `TAILNET_SOCKET` (a plain run) the tailnet listener uses TCP on `HOST` (default
-`127.0.0.1`) and `PORT`; `server/main.test.ts` checks that with a socket no TCP port answers.
+The tailnet listener is `HOST:PORT` (compose: `0.0.0.0:8787`, published only as `127.0.0.1:8787` on the host). The
+public one is `MCP_PUBLIC_HOST:MCP_PUBLIC_PORT` (default `0.0.0.0:8788`), always on, not published; Traefik reaches it
+through the Dokploy domain. Accepted risk: any container on `dokploy-network` can reach `orca-sync:8787` (register a
+device, open the approve page with a forged `Host`), as it always could register a device. `TAILNET_SOCKET` (a unix
+socket instead of TCP) still works but the compose doesn't use it.
 
-Defense in depth, outside the repo: tag the node (auth key with `tag:orca-sync`, `TS_EXTRA_ARGS=--advertise-tags=tag:orca-sync`)
-and allow only 443 to it in the tailnet policy, e.g. `{"src": ["autogroup:member"], "dst": ["tag:orca-sync:443"]}`.
+Addresses, no config needed (`origins.ts`):
 
-`ts` joins `dokploy-network` (alias `orca-sync`) for `infra-postgres` and `infra-minio`, and publishes
-`127.0.0.1:8788` on the host for a host-side cloudflared. Dokploy adds `dokploy-network` only to services that have a
-Dokploy domain or extra service networks (it refuses that for a `network_mode` service) or with isolated deployments
-(`packages/server/src/utils/docker/domain.ts`), so give orca-sync no domain and keep isolated deployments off. If `ts`
-restarts alone, orca-sync is left in the old namespace: `depends_on` with `restart: true` covers compose operations,
-and for a crash the server checks the database every 30 s (5 s timeout) and exits after 4 failures, so its restart policy rejoins
-the new namespace. After a manual `docker restart` of `ts`, restart orca-sync too.
+- Public origin: from each public request, `X-Forwarded-Host` (Traefik sets it to the incoming `Host`) else `Host`,
+  checked against a hostname pattern (400 otherwise), always `https` except for `localhost`/`127.0.0.1`. Issuer,
+  endpoints, `resource` and the `WWW-Authenticate` metadata URL all use it, so each host gets one consistent set.
+  Tokens and codes are opaque rows, not bound to a host. `/authorize` stores it with the pending request and the
+  approve step sends exactly that back as `iss`; nothing in the approve link can change it. `MCP_PUBLIC_URL` pins it (then `orca sync apps add` can print the URL; without it, it prints a placeholder).
+- Tailnet origin: learned. Every tailnet request whose host (`X-Forwarded-Host`, else `Host`) is `*.ts.net` sets it
+  (`https://<host>`, port kept), cached in memory and saved in `server_origins` (migration 0007) when it changes.
+  serve sets those headers itself in https mode and drops client-sent ones; a container calling `orca-sync:8787` has
+  a non-`ts.net` host and teaches nothing. Until it is known, `/authorize` answers 503 with "run `orca sync` on a
+  device first". `MCP_TAILNET_URL` pins it.
 
 `orca sync setup <url> --move` never sends the device token to a URL that has not shown it holds it: the device posts
 its id and a random 32-byte nonce to `POST /v1/proof` (tailnet listener, no token, register limits), the server
 answers `HMAC-SHA256(key = the stored sha256 of the token, nonce)` (`tokenProof`, `items.ts`), the device computes the
 same from its own token and only then calls `GET /v1/device` with it and saves the new URL. A server that does not
-know the device (404) or answers wrong is refused with a hint to run plain `orca sync setup <url>`. The old URL is
-never contacted, so this works after the old address is gone. The unix listener passes the peer as `unix`, so rate
-limits there key on serve's `X-Forwarded-For` (serve sets it to the real tailnet source), never `Cf-Connecting-Ip`.
-Its requests get the same 255 s idle timeout as the TCP listener (`server.timeout` per request; Bun's default is 10 s).
-The database watchdog races each `select 1` against 5 s, keeps one check in flight, and counts a timeout as a failure.
+know the device (404) or answers wrong is refused with a hint to run plain `orca sync setup <url>`. The database
+watchdog races each `select 1` against 5 s every 30 s and exits after 4 failures, so the restart policy recovers.
 
-It starts only when `MCP_PUBLIC_PORT`, `MCP_PUBLIC_URL`, `MCP_TAILNET_URL` and `OWNER_LOGIN` are all set (half a
-config is a startup error). The public listener serves only `/mcp`, `/register`, `/authorize`, `/token`, `/revoke`
-and the two `/.well-known` documents (also with a `/mcp` suffix); everything else is 404, and every `Tailscale-*`
-header is dropped before routing (`withoutTailscale`). Errors from either listener are a plain `internal error` 500;
-the message goes to the log only.
+The public listener serves only `/mcp`, `/register`, `/authorize`, `/token`, `/revoke` and the two `/.well-known`
+documents (also with a `/mcp` suffix); everything else is 404, and every `Tailscale-*` header is dropped before
+routing (`withoutTailscale`). Errors from either listener are a plain `internal error` 500; the message goes to the
+log only.
 
 OAuth 2.1 subset (`oauth.ts`, RFC 7591 / 7636 / 7009 / 8414 / 9728), no signing keys: every code and token is 32
 random bytes, only its sha256 is in Postgres (migration `0006_mcp_oauth.sql`; redirect URIs are a text column,
@@ -114,13 +103,17 @@ see the Bun `::jsonb` note below).
   `client_secret_post`/`client_secret_basic` gets a secret (stored as sha256), others are public (`none`). `orca sync
   apps add` (`POST /v1/apps`, device token) makes a client with a secret by hand, for apps that ask for one.
 - `/authorize` checks client, redirect URI, `response_type=code`, PKCE S256 and `resource` (`<public>/mcp`), then
-  302s to `<tailnet>/mcp-auth/approve` with the same query. Every refusal is a plain 400: nothing redirects to a
-  client's URI before the owner acted, so the domain is no open redirect.
-- `/mcp-auth/approve` (tailnet only): GET and POST need `Tailscale-User-Login` equal to `OWNER_LOGIN`, else 403. GET
-  stores a pending request (10 min, sha256 of a random id) and renders allow/deny with the redirect host as the
-  headline and a warning when it is not claude.ai, chatgpt.com or gemini.google.com (the client name is the app's own
-  claim); the POST carries only that id (single use, so it doubles as the CSRF token) and must come from the tailnet
-  origin if it has an `Origin`. Allow makes a code: 60 s, single use, bound to client, redirect URI and challenge;
+  stores a pending request (10 min: sha256 of a random id, client, redirect URI, challenge, state, issuer) and 302s
+  (no-store) to `<tailnet>/mcp-auth/approve?request=<id>`, nothing else. Every refusal is a plain 400 (503
+  before the tailnet address is known): nothing redirects to a client's URI before the owner acted, so the domain is
+  no open redirect.
+- `/mcp-auth/approve` (tailnet only): no login check (the tailnet is the user's alone; friends' ACL allows only other
+  ports), but GET and POST must arrive with the learned tailnet host, else 403. Everything comes from the stored
+  request; other query params are ignored, an unknown id is a 400. GET sets a fresh form token on the request (sha256
+  stored; the id itself is known to whoever called `/authorize`, so it can't be the CSRF token) and renders allow/deny
+  with the redirect host as the headline and a warning when it is not claude.ai, chatgpt.com or gemini.google.com (the client name is the app's own
+  claim); the POST needs the id and that form token (single use) and must come from the learned
+  tailnet origin if it has an `Origin`. Allow makes a code: 60 s, single use, bound to client, redirect URI and challenge;
   deny redirects with `access_denied`.
 - `/token`: `authorization_code` (verifier checked against the challenge) and `refresh_token`. Access tokens live 1 h,
   refresh tokens 30 days and rotate on every use. A code used twice revokes the whole grant; a rotated refresh token
@@ -131,7 +124,7 @@ see the Bun `::jsonb` note below).
 - Limits per 10 min: register 10 per address / 40 total, authorize 30 / 500, token and revoke 60 / 3000 plus 60 per
   client id, approve 60 / 200, `/mcp` 1200 per client and 60 refused bearer tokens per address. The per-address key
   is `Cf-Connecting-Ip` when the peer is a loopback/private address (cloudflared reaches the public port from one),
-  else the first `X-Forwarded-For` entry. Anything else on `dokploy-network` or the tailnet that reaches 8788 directly
+  else the first `X-Forwarded-For` entry. Anything else on `dokploy-network` that reaches 8788 directly
   can set those headers and so pick its own key; that only weakens the per-address limits (the totals and per-client
   limits still hold), so add a Cloudflare rate-limit rule for real flood protection.
 - Cleanup (nightly, with the rest) drops expired requests, codes and tokens a day after they lapse, clients nobody

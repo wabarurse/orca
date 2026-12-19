@@ -10,13 +10,14 @@ Developer notes (storage, limits, migrations, cleanup) are in [NOTES.md](NOTES.m
 
 ## 📦 What it needs
 
-- A Dokploy **Compose** service, with isolated deployment off and no Dokploy domain on it (the compose wires its own
-  networks; Dokploy would otherwise add one to `orca-sync`, which can't have its own)
+- A Dokploy **Compose** service, isolated deployment off
 - The shared `infra-postgres`, with a database `orca`
 - The shared `infra-minio`, with a bucket `orca`
-- A Tailscale auth key (admin console → settings → keys; reusable off, pre-approved on, tag `tag:orca-sync`). The
-  compose runs its own tailscale container, so the server's own `tailscale serve` isn't used for it.
-- In the tailnet policy, allow only port 443 to that tag, e.g. `{"src": ["autogroup:member"], "dst": ["tag:orca-sync:443"]}`
+- `tailscale serve` on the host, already pointing at the sync server:
+
+  ```sh
+  sudo tailscale serve --bg --https 8787 http://127.0.0.1:8787
+  ```
 
 Make the database and the bucket once, from the `0x2e82a-infra` checkout on the server:
 
@@ -45,39 +46,24 @@ Each asks for a password or secret; keep them for the next step.
    S3_BUCKET=orca
    S3_ACCESS_KEY=orca
    S3_SECRET_KEY=<the bucket secret>
-   TS_AUTHKEY=tskey-auth-...
    ```
 
-   With a tagged key also `TS_EXTRA_ARGS=--advertise-tags=tag:orca-sync`. Optional: `TS_HOSTNAME` (default
-   `orca-sync`; if that name is taken tailscale makes it `orca-sync-1`), `PLUGIN_MAX_BYTES` (default 2 GiB per
-   plugin), `CLEANUP_HOUR` (default 4).
+   Optional: `PLUGIN_MAX_BYTES` (default 2 GiB per plugin), `CLEANUP_HOUR` (default 4).
 
-3. Deploy. The `ts` container joins your tailnet as `orca-sync` and serves `https://orca-sync.<tailnet>.ts.net`
-   (port 443) to the sync server over a unix socket the two containers share. The sync server has no TCP port, so
-   nothing on the server, on `dokploy-network` or on the tailnet reaches it except through that https address.
-   Tagged nodes don't expire; with an untagged key, turn off key expiry for `orca-sync` in the admin console.
+3. Deploy. The sync API is published as `127.0.0.1:8787` on the host, and `tailscale serve` makes it
+   `https://<server>.<tailnet>.ts.net:8787` on your tailnet.
 
-   If the `ts` container restarts on its own, the sync server notices within ~2-3 minutes and restarts too. After a
-   manual restart of `ts`, restart `orca-sync` as well (Dokploy: redeploy, or `docker compose restart`).
+### coming from the tailscale sidecar
 
-### moving from the old `tailscale serve --https 8787`
-
-the server keeps its data; only the address changes, and devices keep their tokens.
+if you ran the compose with its own `ts` container: turn the host's serve back on (above), redeploy, then on each
+device
 
 ```sh
-sudo tailscale serve --https=8787 off
+orca sync setup https://<server>.<tailnet>.ts.net:8787 --move
 ```
 
-then redeploy with the new compose and on each device:
-
-```sh
-orca sync setup https://orca-sync.<tailnet>.ts.net --move
-```
-
-`--move` keeps the device's token. It sends the token only after the new address proves it already holds it (it
-answers a random challenge with a key derived from the token), so a wrong URL never gets it, and the old address
-doesn't need to be up. If a device refuses to move, run `orca sync setup <new url>` without `--move`: it registers
-again, and you can revoke the old entry with `bun server/main.ts device revoke <name>`.
+`--move` keeps the device's token and sends it only after the new address proves it already holds it. then delete
+the old `orca-sync` node in the tailscale admin console.
 
 ---
 
@@ -86,7 +72,7 @@ again, and you can revoke the old entry with `bun server/main.ts device revoke <
 On each device:
 
 ```sh
-orca sync setup https://orca-sync.<tailnet>.ts.net
+orca sync setup https://<server>.<tailnet>.ts.net:8787
 orca sync
 ```
 
@@ -125,26 +111,17 @@ can read and write your bubbles' memory and notebook, and read their behavior li
 orca). no bubble picked = `misc`, the one misc bubble every device shares. what an app writes shows up on your
 devices on their next `orca sync`, and the other way round.
 
-it's off until you set these four in the Environment tab:
+it's always on, on port 8788 inside the container (not published on the host). to reach it from the internet:
 
-```
-MCP_PUBLIC_PORT=8788
-MCP_PUBLIC_URL=https://bubbles.example.com
-MCP_TAILNET_URL=https://orca-sync.<tailnet>.ts.net
-OWNER_LOGIN=<your tailscale login>
-```
+1. in Dokploy, on the `orca-sync` compose → Domains, add one: host e.g. `bubbles.example.com`, service `orca-sync`,
+   port `8788`, https off (cloudflare does TLS; the wildcard tunnel already sends `*.example.com` to traefik).
+2. redeploy.
+3. in cloudflare, add a rate-limit rule on that hostname. the server has its own limits, but its per-address ones key
+   on the `Cf-Connecting-Ip` header, which anything reaching 8788 without cloudflare could fake.
 
-`OWNER_LOGIN` is your login exactly as the tailscale admin console shows it (users page), e.g. `you@github`.
-
-then:
-
-1. redeploy. the connector listens on port 8788 of the `ts` container (`0.0.0.0` inside it), published on the host
-   as `127.0.0.1:8788` and on `dokploy-network` as `orca-sync:8788`.
-2. in your cloudflare tunnel, add a public hostname `bubbles.example.com` → `http://localhost:8788` (cloudflared on
-   the host) or `http://orca-sync:8788` (cloudflared as a container on `dokploy-network`). there's no other port it
-   could reach, the sync API has no TCP port at all.
-3. in cloudflare, add a rate-limit rule on that hostname. the server has its own limits, but its per-address ones
-   key on the `Cf-Connecting-Ip` header, which anything reaching 8788 without cloudflare could fake.
+the server takes its public address from each request's host (always https), so there's nothing to configure. it
+learns its tailnet address from the first device that syncs; until then, connecting an app shows a page saying to run
+`orca sync` on a device first. (`MCP_PUBLIC_URL` and `MCP_TAILNET_URL` pin either address if you ever need to.)
 
 connect an app with the URL `https://bubbles.example.com/mcp`:
 
@@ -155,8 +132,8 @@ connect an app with the URL `https://bubbles.example.com/mcp`:
 | gemini | settings → connectors → add a custom MCP server; if it asks for a client id and secret, run `orca sync apps add gemini <the redirect URI it shows>` and paste what it prints |
 
 the app opens a sign-in page. it sends you to the approve page on your tailnet, so the browser has to be on a device
-that's on your tailnet (phone with tailscale on works). only `OWNER_LOGIN` can press allow. the page shows where the
-app signs in (`claude.ai`, `chatgpt.com`, ...) and warns when it's something else; don't allow what you didn't just
+that's on your tailnet (phone with tailscale on works). anyone who can open that page can press allow, so keep the
+tailnet yours. the page shows where the app signs in (`claude.ai`, `chatgpt.com`, ...) and warns when it's something else; don't allow what you didn't just
 add.
 
 ```sh
@@ -168,6 +145,7 @@ lists what's connected (created, last used) and cuts one off.
 
 ---
 
-🔒 **Security:** only your tailnet can reach the sync server, and anyone on it can register a device. Keep the tailnet
-to your own devices and never turn on Funnel for `orca-sync`. The internet reaches only the connector port (8788), and
-an app gets in only after you allow it on the tailnet approve page.
+🔒 **Security:** only your tailnet reaches the sync API, and anyone on it can register a device or approve an app.
+Keep the tailnet to your own devices and never turn on Funnel for 8787. Containers on `dokploy-network` can reach
+`orca-sync:8787` too, same as before; that's the accepted risk. The internet reaches only the connector (8788), and an
+app gets in only after you allow it on the tailnet approve page.

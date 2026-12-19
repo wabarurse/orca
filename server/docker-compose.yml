@@ -1,57 +1,21 @@
 services:
-  ts:
-    image: tailscale/tailscale:v1.106.6
-    hostname: ${TS_HOSTNAME:-orca-sync}
-    restart: unless-stopped
-    environment:
-      TS_AUTHKEY: ${TS_AUTHKEY:?set TS_AUTHKEY, a tailscale auth key for this server}
-      TS_HOSTNAME: ${TS_HOSTNAME:-orca-sync}
-      TS_STATE_DIR: /var/lib/tailscale
-      TS_SERVE_CONFIG: /config/serve.json
-      TS_USERSPACE: "true"
-      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
-    volumes:
-      - ts-state:/var/lib/tailscale
-      - orca-sock:/run/orca
-      - ./tailscale/serve.json:/config/serve.json:ro
-    ports:
-      - "127.0.0.1:8788:8788"
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-    networks:
-      dokploy-network:
-        aliases:
-          - orca-sync
-
   orca-sync:
     build:
       context: ..
       dockerfile: server/Dockerfile
     restart: unless-stopped
-    network_mode: "service:ts"
-    depends_on:
-      ts:
-        condition: service_started
-        restart: true
-    volumes:
-      - orca-sock:/run/orca
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL, e.g. postgres://orca:<pw>@infra-postgres:5432/orca?sslmode=disable}
-      TAILNET_SOCKET: /run/orca/sync.sock
+      HOST: "0.0.0.0"
+      PORT: "8787"
       S3_ENDPOINT: ${S3_ENDPOINT:?set S3_ENDPOINT, e.g. http://infra-minio:9000}
       S3_BUCKET: ${S3_BUCKET:?set S3_BUCKET, e.g. orca}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY}
       S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY}
       PLUGIN_MAX_BYTES: ${PLUGIN_MAX_BYTES:-2147483648}
       CLEANUP_HOUR: ${CLEANUP_HOUR:-4}
-      MCP_PUBLIC_HOST: "0.0.0.0"
-      MCP_PUBLIC_PORT: ${MCP_PUBLIC_PORT:-}
-      MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
-      MCP_TAILNET_URL: ${MCP_TAILNET_URL:-}
-      OWNER_LOGIN: ${OWNER_LOGIN:-}
+    ports:
+      - "127.0.0.1:8787:8787"
     healthcheck:
       test: ["CMD", "bun", "server/health.ts"]
       interval: 10s
@@ -63,15 +27,8 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-volumes:
-  ts-state:
-  orca-sock:
-    driver: local
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: "uid=1000,gid=1000,mode=0750"
+    networks:
+      - dokploy-network
 
 networks:
   dokploy-network:

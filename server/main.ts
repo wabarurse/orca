@@ -12,6 +12,7 @@ import { clientAddress, limiter, readBounded, UNIX_PEER, type Limiter } from "./
 export { clientAddress };
 import { MCP_BODY_MAX } from "./mcp";
 import { AddApp, addApp, allowed, approvePage, approveSubmit, cleanupOauth, listApps, oauthLimits, revokeApp, type Limits, type McpConfig } from "./oauth";
+import { tailnetOrigin } from "./origins";
 import { publicHandler } from "./public";
 
 const unset = <T>(schema: z.ZodType<T>): z.ZodType<T | null> => z.preprocess(value => value === undefined || value === "" ? null : value, schema.nullable());
@@ -27,20 +28,18 @@ export const Env = z.object({
   S3_ACCESS_KEY: z.string().min(1, "set S3_ACCESS_KEY"),
   S3_SECRET_KEY: z.string().min(1, "set S3_SECRET_KEY"),
   PLUGIN_MAX_BYTES: z.coerce.number().int().positive().default(2 * 1024 ** 3),
-  MCP_PUBLIC_PORT: unset(z.coerce.number().int().positive()),
+  MCP_PUBLIC_PORT: z.coerce.number().int().positive().default(8788),
   MCP_PUBLIC_URL: unset(z.string()),
   MCP_TAILNET_URL: unset(z.string()),
-  OWNER_LOGIN: unset(z.string()),
 });
 type Env = z.infer<typeof Env>;
-const baseUrl = (url: string): string | null => URL.canParse(url) && new URL(url).protocol === "https:" ? url.replace(/\/+$/, "") : null;
+const baseUrl = (url: string): string | null => URL.canParse(url) && new URL(url).protocol === "https:" ? new URL(url).origin : null;
 
-export function mcpConfig(env: Pick<Env, "MCP_PUBLIC_PORT" | "MCP_PUBLIC_URL" | "MCP_TAILNET_URL" | "OWNER_LOGIN">): Result<McpConfig | null, string> {
-  const set = [env.MCP_PUBLIC_PORT, env.MCP_PUBLIC_URL, env.MCP_TAILNET_URL, env.OWNER_LOGIN].filter(value => value !== null && value !== "").length;
-  if (set === 0) return ok(null);
-  const publicUrl = baseUrl(env.MCP_PUBLIC_URL ?? ""), tailnetUrl = baseUrl(env.MCP_TAILNET_URL ?? ""), owner = (env.OWNER_LOGIN ?? "").trim();
-  if (set < 4 || publicUrl === null || tailnetUrl === null || owner === "") return fail("the MCP connector needs all four of MCP_PUBLIC_PORT, MCP_PUBLIC_URL (https), MCP_TAILNET_URL (https) and OWNER_LOGIN; unset all four to turn it off");
-  return ok({ publicUrl, tailnetUrl, owner });
+export function mcpOverrides(env: Pick<Env, "MCP_PUBLIC_URL" | "MCP_TAILNET_URL">): Result<{ publicUrl: string | null; tailnetUrl: string | null }, string> {
+  const publicUrl = env.MCP_PUBLIC_URL === null ? null : baseUrl(env.MCP_PUBLIC_URL), tailnetUrl = env.MCP_TAILNET_URL === null ? null : baseUrl(env.MCP_TAILNET_URL);
+  if (env.MCP_PUBLIC_URL !== null && publicUrl === null) return fail("MCP_PUBLIC_URL must be an https URL (or unset it: the public address comes from each request)");
+  if (env.MCP_TAILNET_URL !== null && tailnetUrl === null) return fail("MCP_TAILNET_URL must be an https URL (or unset it: the server learns it from tailnet requests)");
+  return ok({ publicUrl, tailnetUrl });
 }
 const DAY_MS = 86_400_000;
 const REGISTER_BODY_MAX = 4096, REGISTER_WINDOW_MS = 10 * 60_000;
@@ -48,7 +47,7 @@ const REGISTER_BODY_MAX = 4096, REGISTER_WINDOW_MS = 10 * 60_000;
 const json = (body: unknown, status = 200): Response => Response.json(body, { status });
 const problem = (status: number, message: string): Response => json({ error: message }, status);
 
-type Ctx = { sql: Db; blobs: BlobStore; max: number; registerIp: Limiter; registerAll: Limiter; mcp: McpConfig | null; limits: Limits };
+type Ctx = { sql: Db; blobs: BlobStore; max: number; registerIp: Limiter; registerAll: Limiter; mcp: McpConfig; limits: Limits };
 type Request3 = { req: Request; device: Device; id: string; hash: string; parts: string[] };
 type Route = (ctx: Ctx, call: Request3) => Promise<Response>;
 
@@ -115,11 +114,10 @@ const getBlobRoute: Route = async (ctx, { id }) => {
 const revokeAppRoute: Route = async (ctx, { id }) => json({ revoked: await revokeApp(ctx.sql, id) });
 
 const addAppRoute: Route = async (ctx, { req }) => {
-  if (ctx.mcp === null) return problem(404, "the MCP connector is off on this server");
   const input = await body(req, AddApp, REGISTER_BODY_MAX);
   if (!input.ok) return input.error;
   const made = await addApp(ctx.sql, input.data);
-  return made.ok ? json({ id: made.data.id, name: made.data.name, secret: made.data.secret, url: `${ctx.mcp.publicUrl}/mcp` }) : problem(400, made.error);
+  return made.ok ? json({ id: made.data.id, name: made.data.name, secret: made.data.secret, url: ctx.mcp.publicUrl === null ? null : `${ctx.mcp.publicUrl}/mcp` }) : problem(400, made.error);
 };
 
 const ROUTES = new Map<string, Route>([
@@ -140,9 +138,8 @@ async function proofRoute(ctx: Ctx, req: Request, peer: string): Promise<Respons
 }
 
 async function approveRoute(ctx: Ctx, req: Request, peer: string): Promise<Response> {
-  if (ctx.mcp === null) return problem(404, "the MCP connector is off on this server");
   if (!allowed(ctx.limits.approve, clientAddress(req, peer))) return problem(429, "too many tries; wait a few minutes");
-  return req.method === "POST" ? approveSubmit(ctx.sql, ctx.mcp, req) : approvePage(ctx.sql, ctx.mcp, req);
+  return req.method === "POST" ? approveSubmit(ctx.sql, ctx.mcp.tailnet, req) : approvePage(ctx.sql, ctx.mcp.tailnet, req);
 }
 
 const OPEN_ROUTES = new Map<string, (ctx: Ctx, req: Request, peer: string) => Promise<Response>>([
@@ -150,9 +147,10 @@ const OPEN_ROUTES = new Map<string, (ctx: Ctx, req: Request, peer: string) => Pr
   ["GET /mcp-auth/approve", approveRoute], ["POST /mcp-auth/approve", approveRoute],
 ]);
 
-export function handler(sql: Db, blobs: BlobStore, max: number, mcp: McpConfig | null = null, limits: Limits = oauthLimits()): (req: Request, peer: string) => Promise<Response> {
+export function handler(sql: Db, blobs: BlobStore, max: number, mcp: McpConfig = { publicUrl: null, tailnet: tailnetOrigin(sql, null) }, limits: Limits = oauthLimits()): (req: Request, peer: string) => Promise<Response> {
   const ctx: Ctx = { sql, blobs, max, registerIp: limiter(10, REGISTER_WINDOW_MS), registerAll: limiter(40, REGISTER_WINDOW_MS), mcp, limits };
   return async (req, peer) => {
+    mcp.tailnet.learn(req);
     const url = new URL(req.url), parts = url.pathname.split("/").filter(p => p !== "");
     const route = `${req.method} /${parts.map((p, n) => n >= 2 ? ":" : p).join("/")}`;
     const open = OPEN_ROUTES.get(route);
@@ -196,9 +194,9 @@ const internalError = (log: (text: string) => void) => (error: Error): Response 
 
 function servePublic(env: Env, mcp: McpConfig, sql: Db, limits: Limits, log: (text: string) => void): void {
   const handle = publicHandler(sql, mcp, limits);
-  const server = Bun.serve({ hostname: env.MCP_PUBLIC_HOST, port: env.MCP_PUBLIC_PORT ?? 0, idleTimeout: 120, maxRequestBodySize: MCP_BODY_MAX + 1024,
+  const server = Bun.serve({ hostname: env.MCP_PUBLIC_HOST, port: env.MCP_PUBLIC_PORT, idleTimeout: 120, maxRequestBodySize: MCP_BODY_MAX + 1024,
     fetch: (req, srv) => handle(req, srv.requestIP(req)?.address ?? "unknown"), error: internalError(log) });
-  log(`orca bubbles MCP connector on ${server.url.toString()} (public as ${mcp.publicUrl}/mcp)\n`);
+  log(`orca bubbles MCP connector on ${server.url.toString()} (public address ${mcp.publicUrl ?? "from each request's host"})\n`);
 }
 
 const WATCH_MS = 30_000, WATCH_FAILURES = 4, WATCH_TIMEOUT_MS = 5000, IDLE_SECONDS = 255;
@@ -242,11 +240,11 @@ export async function listenTailnet(env: TailnetListen, handle: Handle, log: (te
   return { stop: () => server.stop(true) };
 }
 
-async function serve(env: Env, mcp: McpConfig | null, sql: Db, blobs: BlobStore, log: (text: string) => void): Promise<number> {
+async function serve(env: Env, mcp: McpConfig, sql: Db, blobs: BlobStore, log: (text: string) => void): Promise<number> {
   const limits = oauthLimits();
   const handle = handler(sql, blobs, env.PLUGIN_MAX_BYTES, mcp, limits);
   await listenTailnet(env, handle, log);
-  if (mcp !== null) servePublic(env, mcp, sql, limits, log);
+  servePublic(env, mcp, sql, limits, log);
   watchDatabase(sql, log);
   let lastCleanup = 0;
   setInterval(() => {
@@ -261,13 +259,14 @@ async function main(argv: string[]): Promise<number> {
   const log = (text: string): void => { process.stdout.write(text); };
   const env = Env.safeParse(process.env);
   if (!env.success) { process.stderr.write(`${env.error.issues.map(i => i.message).join("\n")}\n`); return 2; }
-  const mcp = mcpConfig(env.data);
-  if (!mcp.ok) { process.stderr.write(`${mcp.error}\n`); return 2; }
+  const overrides = mcpOverrides(env.data);
+  if (!overrides.ok) { process.stderr.write(`${overrides.error}\n`); return 2; }
   const sql = new SQL(env.data.DATABASE_URL);
+  const mcp: McpConfig = { publicUrl: overrides.data.publicUrl, tailnet: tailnetOrigin(sql, overrides.data.tailnetUrl, log) };
   const blobs = s3Blobs({ endpoint: env.data.S3_ENDPOINT, bucket: env.data.S3_BUCKET, accessKeyId: env.data.S3_ACCESS_KEY, secretAccessKey: env.data.S3_SECRET_KEY });
   const migrated = await migrate(sql);
   if (migrated.length > 0) log(`migrations applied: ${migrated.join(", ")}\n`);
-  return await command(sql, blobs, argv, log) ?? serve(env.data, mcp.data, sql, blobs, log);
+  return await command(sql, blobs, argv, log) ?? serve(env.data, mcp, sql, blobs, log);
 }
 
 if (import.meta.main) {

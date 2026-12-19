@@ -120,7 +120,7 @@ const when = (iso: string | null): string => iso === null ? "never" : iso.slice(
 async function appsAdd(settings: Settings, name: string, redirect: string, out: Out): Promise<number> {
   const made = await addConnectedApp(settings, name, redirect);
   if (!made.ok) { out(`adding the app failed: ${made.error.message}\n`); return 1; }
-  out(`server url:     ${made.data.url}\nclient id:      ${made.data.id}\nclient secret:  ${made.data.secret}\n(the secret is shown only now; connecting still needs your ok on the tailnet approve page)\n`);
+  out(`server url:     ${made.data.url ?? "https://<your bubbles domain>/mcp"}\nclient id:      ${made.data.id}\nclient secret:  ${made.data.secret}\n(the secret is shown only now; connecting still needs your ok on the tailnet approve page)\n`);
   return 0;
 }
 
