@@ -172,9 +172,10 @@ What the core is:
   Plugin data never syncs. `server/` (Bun; metadata in Postgres in the shared `infra-postgres`, file contents in the
   `infra-minio` bucket `orca` through Bun's S3 client; SQL migrations in `server/migrations/`; Dokploy compose, Tailscale
   only) imports only `src/core/sync/items.ts` and `src/config/result.ts`; see `server/README.md` (deploy and use) and
-  `server/NOTES.md` (storage, limits, migrations, cleanup, MCP connector). With the four `MCP_*`/`OWNER_LOGIN` env vars the
-  server is also an MCP connector for the Claude/ChatGPT/Gemini apps (public `/mcp` + OAuth via Cloudflare tunnel, approval
-  only on the tailnet page for `OWNER_LOGIN`; the tailnet listener is a unix socket that only a tailscale sidecar's serve proxies to);
+  `server/NOTES.md` (storage, limits, migrations, cleanup, MCP connector). The server is also an MCP connector
+  for the Claude/ChatGPT/Gemini apps (public `/mcp` + OAuth on port 8788 via a Dokploy domain behind the Cloudflare tunnel,
+  public address from the request host; approval only on the tailnet page, whose address the server learns from tailnet
+  requests via the host's `tailscale serve --https 8787`; no extra env vars);
   its memory/notebook tools write items as device `d-00000000`, behavior is read-only; `orca sync apps` lists/revokes apps. The engine reports progress as `SyncEvent`s
   (`events.ts`: connect, step, wait, scope start/plan/batch/done, plugin start/bytes/done, repo start/done) to a
   `Progress` callback and holds no terminal code; `cli/sync-progress.ts` renders them (TTY: one redrawn status line on

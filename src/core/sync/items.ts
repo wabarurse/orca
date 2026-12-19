@@ -116,7 +116,7 @@ export const memoryEntryKey = (e: { text: string; at: string; author: string; so
 
 export const App = z.object({ id: z.string(), name: z.string(), created: z.string(), lastUsed: z.string().nullable() });
 export type App = z.infer<typeof App>;
-export const AddedApp = z.object({ id: z.string(), name: z.string(), secret: z.string(), url: z.string() });
+export const AddedApp = z.object({ id: z.string(), name: z.string(), secret: z.string(), url: z.string().nullable() });
 export type AddedApp = z.infer<typeof AddedApp>;
 export type PageMeta = { title: string; summary: string; author: string; createdAt: string };
 export const pageItemHash = (id: string, contentHash: string, meta: PageMeta): string =>
