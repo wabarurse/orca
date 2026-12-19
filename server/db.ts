@@ -181,7 +181,7 @@ export async function putPlugin(sql: Db, device: Device, name: string, hash: str
     const stored = new Map(held.map(b => [b.sha256, b.size])), missing = wanted.filter(sha => !stored.has(sha));
     if (missing.length > 0) return ok({ result: "missing", missing });
     if (files.some(file => stored.get(file.sha256) !== file.size)) return fail("a file's size does not match the stored content");
-    await tx`insert into plugin_versions (name, hash, size, device_id, stamp, files) values (${name}, ${hash}, ${size}, ${device.id}, ${stamp}, ${JSON.stringify(files)}::jsonb)
+    await tx`insert into plugin_versions (name, hash, size, device_id, stamp, files) values (${name}, ${hash}, ${size}, ${device.id}, ${stamp}, ${files}::jsonb)
       on conflict (name, hash) do nothing`;
     const swapped = await rows(z.object({ name: z.string() }), tx`insert into plugins (name, hash, stamp, device_id) values (${name}, ${hash}, ${stamp}, ${device.id})
       on conflict (name) do update set hash = excluded.hash, stamp = excluded.stamp, device_id = excluded.device_id where plugins.stamp < excluded.stamp returning name`);
@@ -199,7 +199,7 @@ const SnapshotVersion = z.object({ name: z.string(), hash: z.string(), size: num
 export type Cleaned = { snapshot: number; items: number; bubbles: number; versions: number; blobs: number };
 
 async function takeSnapshot(tx: Tx, payload: object): Promise<number> {
-  const [row] = await rows(z.object({ id: num }), tx`insert into snapshots (reason, payload) values ('cleanup', ${JSON.stringify(payload)}::jsonb) returning id`);
+  const [row] = await rows(z.object({ id: num }), tx`insert into snapshots (reason, payload) values ('cleanup', ${payload}::jsonb) returning id`);
   return row?.id ?? 0;
 }
 
