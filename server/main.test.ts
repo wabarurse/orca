@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { SQL } from "bun";
 import type { BlobStore } from "./blobs";
-import { clientAddress, handler } from "./main";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { UNIX_PEER } from "./limits";
+import { clientAddress, databaseAnswers, Env, handler, listenTailnet } from "./main";
 
 const blobs: BlobStore = { put: async () => { throw new Error("unused"); }, stream: () => new ReadableStream(), remove: async () => undefined };
 const unreachableDb = (): SQL => new SQL("postgres://orca:x@127.0.0.1:1/orca?sslmode=disable");
@@ -45,5 +49,55 @@ describe("register route", () => {
     expect((await handle(new Request("http://orca.test/v1/health"), "10.0.0.1")).status).toBe(200);
     const paired = await handle(new Request("http://orca.test/v1/pair", { method: "POST", body: "{}" }), "10.0.0.1");
     expect(paired.status).toBe(401);
+  });
+});
+
+describe("the tailnet listener on a unix socket", () => {
+  test("answers on the socket only: no TCP port takes the approve route, and the container healthcheck passes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "orca-sock-")), socket = join(dir, "sync.sock"), port = 40_000 + Math.floor(Math.random() * 20_000);
+    const handle = handler(unreachableDb(), blobs, 1024);
+    const listening = await listenTailnet({ HOST: "127.0.0.1", PORT: port, TAILNET_SOCKET: socket, PLUGIN_MAX_BYTES: 1024 }, handle, () => undefined);
+    try {
+      expect((await fetch("http://localhost/v1/health", { unix: socket })).status).toBe(200);
+      const tcp = await fetch(`http://127.0.0.1:${port}/mcp-auth/approve`, { headers: { "tailscale-user-login": "owner@github" } }).then(res => res.status, () => "refused");
+      expect(tcp).toBe("refused");
+      const health = Bun.spawn(["bun", join(import.meta.dir, "health.ts")], { env: { ...process.env, TAILNET_SOCKET: socket }, stdout: "ignore", stderr: "ignore" });
+      expect(await health.exited).toBe(0);
+      const down = Bun.spawn(["bun", join(import.meta.dir, "health.ts")], { env: { ...process.env, TAILNET_SOCKET: join(dir, "nope.sock") }, stdout: "ignore", stderr: "ignore" });
+      expect(await down.exited).toBe(1);
+    } finally {
+      await listening.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a request that stays silent for over 10 s still gets its answer over the socket", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "orca-sock-")), socket = join(dir, "slow.sock");
+    const slow = async (): Promise<Response> => { await Bun.sleep(10_500); return new Response("done"); };
+    const listening = await listenTailnet({ HOST: "127.0.0.1", PORT: 0, TAILNET_SOCKET: socket, PLUGIN_MAX_BYTES: 1024 }, slow, () => undefined);
+    try {
+      expect(await fetch("http://localhost/slow", { unix: socket }).then(res => res.text(), (error: unknown) => String(error))).toBe("done");
+    } finally {
+      await listening.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("on the socket the rate-limit address is serve's X-Forwarded-For, never a client-sent Cf-Connecting-Ip", () => {
+    const req = new Request("http://orca.test/", { headers: { "x-forwarded-for": "100.64.0.9", "cf-connecting-ip": "1.2.3.4" } });
+    expect(clientAddress(req, UNIX_PEER)).toBe("100.64.0.9");
+  });
+
+  test("the database check gives up after its timeout when the database never answers", async () => {
+    const silent = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: () => undefined } });
+    const sql = new SQL(`postgres://orca:x@127.0.0.1:${silent.port}/orca?sslmode=disable`);
+    const started = Date.now();
+    expect(await databaseAnswers(sql, 300)).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2000);
+    silent.stop(true);
+  });
+
+  test("the code default binds the TCP listener to loopback only", () => {
+    expect(Env.shape.HOST.parse(undefined)).toBe("127.0.0.1");
   });
 });

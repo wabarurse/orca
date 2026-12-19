@@ -63,7 +63,7 @@ describe("jsonb columns with prepared statements", () => {
     await sql`insert into snapshots (reason, payload) values ('cleanup', ${JSON.stringify({ items: [] })}::jsonb)`;
     expect(await kinds()).toEqual(["string"]);
     await expect(download("old", hash)).rejects.toThrow("expected array, received string");
-    expect(await migrate(sql)).toEqual(["0005_repair_jsonb_strings.sql"]);
+    expect((await migrate(sql)).filter(file => file.startsWith("0005"))).toEqual(["0005_repair_jsonb_strings.sql"]);
     expect(await kinds()).toEqual(["array"]);
     const snapshots = z.array(z.object({ kind: z.string() })).parse(await sql`select jsonb_typeof(payload) as kind from snapshots`);
     expect(snapshots.map(row => row.kind)).toEqual(["object"]);

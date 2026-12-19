@@ -3,7 +3,7 @@ import { listConversations, readConversation } from "../conversations";
 import { daemonPid, readStatus } from "../daemon/channel";
 import { tryStorageLock, withStorageLock } from "../lock";
 import { listRuns, live } from "../runner/runs";
-import { describeCounts, listServerBubbles, observeScope, readManifest, readSettings, silent, syncLock, syncOne, syncPluginsOnly, type Settings } from "./client";
+import { describeCounts, listServerBubbles, observeScope, readManifest, readSettings, retireOldMisc, silent, syncLock, syncOne, syncPluginsOnly, type Settings } from "./client";
 import { USER_SCOPE } from "./items";
 
 export const IDLE_MS = 5 * 60_000;
@@ -40,6 +40,8 @@ async function dueScopes(settings: Settings, conversation: string, bubble: strin
 }
 
 async function syncDue(settings: Settings, conversation: string, due: readonly string[], log: (text: string) => void): Promise<Result<null, string>> {
+  const retired = await retireOldMisc(settings, TIMEOUT_MS);
+  if (!retired.ok) return fail(retired.error.message);
   const rows = await listServerBubbles(settings, TIMEOUT_MS);
   if (!rows.ok) return fail(`listing bubbles on ${settings.server}: ${rows.error.message}`);
   for (const scope of due) {

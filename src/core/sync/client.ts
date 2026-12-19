@@ -2,14 +2,15 @@ import { z } from "zod";
 import { fail, ok, type Result } from "../../config";
 import { listConversations } from "../conversations";
 import { describeOwner, lockOwner, tryStorageLock } from "../lock";
-import { listBubbles, readBubble, removeBubbleShared } from "../bubbles";
+import { forgetRetiredMisc, listBubbles, miscBubble, readBubble, removeBubbleShared, retiredMisc } from "../bubbles";
 import { saveBackup, type Saved } from "./backup";
 import { scopeLabel, type Counts, type Progress, type ScopeResult } from "./events";
-import { BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Me, Registered, REQUEST_MAX_BYTES, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
+import { AddedApp, App, BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Me, Proof, Registered, REQUEST_MAX_BYTES, SCOPE, SyncResponse, tokenProof, tokenSha256, USER_SCOPE, wins, type Item } from "./items";
 import { applyItems, localItems, syncsKey, type LocalItem } from "./local";
 import { loadManifest, removeManifest, saveManifest, stampPending, type Known, type Manifest } from "./manifest";
 import { syncPlugins, type PendingPlugin } from "./plugins";
 import { call, formatDuration, readSettings, saveSettings, settingsFile, syncLock, type Problem, type Settings } from "./transport";
+import { randomBytes } from "node:crypto";
 import { rm } from "node:fs/promises";
 
 export { readSettings, saveSettings, serverProblem, syncLock, type Problem, type Settings } from "./transport";
@@ -21,14 +22,40 @@ export type SyncReport = { scopes: ScopeResult[]; plugins: PendingPlugin[]; uplo
 export type SetUp = { settings: Settings; registered: boolean };
 const Health = z.object({ ok: z.literal(true) });
 
-export async function setup(url: string, name: string): Promise<Result<SetUp, Problem>> {
+async function provesToken(old: Settings, server: string): Promise<Result<null, Problem>> {
+  const nonce = randomBytes(32).toString("hex");
+  const answer = await call(null, server, "POST", "/v1/proof", { device: old.device, nonce }, Proof, 10_000);
+  const fallback = `run orca sync setup ${server} without --move to register this device there`;
+  if (!answer.ok) return fail({ kind: "setup", message: `${server} could not show it knows this device (${answer.error.message}), so its token was not sent; ${fallback}` });
+  if (answer.data.proof !== tokenProof(tokenSha256(old.token), nonce)) return fail({ kind: "setup", message: `${server} does not hold this device's token, so it was not sent; ${fallback}` });
+  return ok(null);
+}
+
+async function keepToken(old: Settings, server: string, move: boolean): Promise<Result<Settings | null, Problem>> {
+  if (move) {
+    const proven = await provesToken(old, server);
+    if (!proven.ok) return proven;
+  }
+  const me = await call(old, server, "GET", "/v1/device", null, Me, 10_000);
+  if (me.ok && me.data.device === old.device) {
+    const kept = { ...old, server };
+    if (old.server !== server) await saveSettings(kept);
+    return ok(kept);
+  }
+  if (!move) return ok(null);
+  return fail({ kind: "setup", message: me.ok ? `${server} answers for another device; run orca sync setup ${server} without --move` : `checking this device's token at ${server}: ${me.error.message}` });
+}
+
+export async function setup(url: string, name: string, move: boolean): Promise<Result<SetUp, Problem>> {
   const server = url.trim().replace(/\/+$/, "");
   const health = await call(null, server, "GET", "/v1/health", null, Health, 10_000);
   if (!health.ok) return fail({ kind: health.error.kind, message: `${server} is not an orca sync server or is unreachable: ${health.error.message}` });
   const old = await readSettings();
-  if (old !== null && old.server === server) {
-    const known = await call(old, server, "GET", "/v1/device", null, Me, 10_000);
-    if (known.ok && known.data.device === old.device) return ok({ settings: old, registered: false });
+  if (move && old === null) return fail({ kind: "setup", message: "this device has no sync token to move; run orca sync setup without --move" });
+  if (old !== null && (old.server === server || move)) {
+    const kept = await keepToken(old, server, move);
+    if (!kept.ok) return kept;
+    if (kept.data !== null) return ok({ settings: kept.data, registered: false });
   }
   const added = await call(null, server, "POST", "/v1/register", { name }, Registered, 15_000);
   if (!added.ok) return added;
@@ -314,8 +341,21 @@ async function dropRemote(row: BubbleRow, progress: Progress, waitMs: number): P
   return result;
 }
 
+export async function retireOldMisc(settings: Settings, timeoutMs: number): Promise<Result<null, Problem>> {
+  await miscBubble();
+  for (const id of await retiredMisc()) {
+    const done = await call(settings, settings.server, "DELETE", `/v1/bubbles/${id}`, null, z.unknown(), timeoutMs);
+    if (!done.ok && done.error.kind !== "gone") return fail(during(`retiring the old misc bubble ${id}`, done.error));
+    await removeManifest(id);
+    await forgetRetiredMisc(id);
+  }
+  return ok(null);
+}
+
 export async function syncAll(settings: Settings, timeoutMs: number, progress: Progress, waitMs: number): Promise<Result<SyncReport, Problem>> {
   progress({ kind: "connect", server: settings.server, device: settings.name });
+  const retired = await retireOldMisc(settings, Math.min(timeoutMs, LIST_TIMEOUT_MS));
+  if (!retired.ok) return retired;
   const rows = await listServerBubbles(settings, Math.min(timeoutMs, LIST_TIMEOUT_MS));
   if (!rows.ok) return fail(during(`listing bubbles on ${settings.server}`, rows.error));
   const scopes = [...new Set([USER_SCOPE, ...(await listBubbles()).map(b => b.id), ...rows.data.filter(r => !r.deleted).map(r => r.id)])]
@@ -338,6 +378,19 @@ export async function deleteEverywhere(id: string): Promise<Result<null, Problem
   if (!done.ok && done.error.kind !== "gone") return done;
   await removeManifest(id);
   return ok(null);
+}
+
+export async function connectedApps(settings: Settings): Promise<Result<App[], Problem>> {
+  return call(settings, settings.server, "GET", "/v1/apps", null, z.array(App), 30_000);
+}
+
+export async function addConnectedApp(settings: Settings, name: string, redirectUri: string): Promise<Result<AddedApp, Problem>> {
+  return call(settings, settings.server, "POST", "/v1/apps", { name, redirectUri }, AddedApp, 30_000);
+}
+
+export async function revokeConnectedApp(settings: Settings, id: string): Promise<Result<boolean, Problem>> {
+  const done = await call(settings, settings.server, "DELETE", `/v1/apps/${encodeURIComponent(id)}`, null, z.object({ revoked: z.boolean() }), 30_000);
+  return done.ok ? ok(done.data.revoked) : done;
 }
 
 export function describeCounts(counts: Counts): string {
