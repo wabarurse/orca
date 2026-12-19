@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { basename } from "node:path";
-import { bubbleServes, listBubbles, memoryNodes, OVERVIEW, type Bubble } from "../core/bubbles";
+import { bubbleServes, isMisc, listBubbles, memoryNodes, OVERVIEW, type Bubble } from "../core/bubbles";
 import { listConversations, type Conversation } from "../core/conversations";
 import type { Row, Section } from "../core/plugins/types";
 
@@ -67,9 +67,11 @@ export function bubbleDetails(found: { entries: BubbleEntry[]; loose: Conversati
 export type BubbleChoice = { kind: "new" } | { kind: "join"; id: string } | { kind: "none" };
 
 export async function bubbleChoices(directory: string): Promise<{ options: string[]; choices: BubbleChoice[] }> {
-  const { entries } = await bubbleEntries(directory);
+  const all = (await bubbleEntries(directory)).entries;
+  const misc = await Promise.all(all.map(e => isMisc(e.bubble.id)));
+  const entries = all.filter((_, i) => misc[i] !== true);
   return {
-    options: ["No bubble (no shared memory)", "New bubble", ...entries.map(e => `${e.bubble.name} · ${e.nodes} nodes · ${e.conversations.length} chats${e.here ? "" : ` · ${bubbleFolder(e.bubble)}`}`)],
+    options: ["misc (no project)", "New bubble", ...entries.map(e => `${e.bubble.name} · ${e.nodes} nodes · ${e.conversations.length} chats${e.here ? "" : ` · ${bubbleFolder(e.bubble)}`}`)],
     choices: [{ kind: "none" }, { kind: "new" }, ...entries.map((e): BubbleChoice => ({ kind: "join", id: e.bubble.id }))],
   };
 }

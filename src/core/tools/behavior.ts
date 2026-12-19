@@ -1,9 +1,6 @@
 import { behavior, ensureBubble, peekBubble, setBehavior, type BehaviorScope } from "../bubbles";
-import { readConversation } from "../conversations";
 import { humanMessages, resolveSource, sourceChoices } from "../sources";
 import { settled, type Tool } from "./registry";
-
-const NO_BUBBLE_BEHAVIOR = "this chat has no bubble, so it keeps no behavior lines; for a rule every agent follows, run orca prompt add \"<line>\"";
 
 export const behaviorTool: Tool = {
   parallel: input => input.action === "list",
@@ -15,7 +12,6 @@ export const behaviorTool: Tool = {
       source: { type: "string", description: "explicit: the user message id or a verbatim quote of it in double quotes. Omitted: the newest user message." },
     }, required: ["action"] } },
   async run(input, ctx) {
-    if ((await readConversation(ctx.conversation))?.noBubble === true) throw new Error(NO_BUBBLE_BEHAVIOR);
     const existing = await peekBubble(ctx.conversation);
     if (input.action === "list") return JSON.stringify({ behavior: existing === null ? [] : await behavior({ kind: "bubble", bubble: existing }) });
     if (ctx.role !== "orchestrator") throw new Error("workers propose behavior lines to the orchestrator");

@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { main } from "../cli/main";
 import { loadConfig, paths, saveConfig, type Result } from "../config";
 import { drainEvents } from "../core/events";
-import { ensureBubble, readBubble } from "../core/bubbles";
+import { createBubble, ensureBubble, joinBubble, readBubble, setBubblePlugin } from "../core/bubbles";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
 import { createConversation, markDeleting, readConversation } from "../core/conversations";
@@ -981,13 +981,13 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       a.stop();
     });
 
-    test("a new chat offers No bubble first and selected (Enter takes it; memory cannot undo it), then New bubble (created at once, named after the folder, shown in the top bar) and this folder's bubbles", async () => {
+    test("a new chat offers misc first and selected (Enter takes it, one misc bubble for every such chat), then New bubble (created at once, named after the folder, shown in the top bar) and this folder's bubbles", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-newbubble-"));
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }),
         copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       await a.start();
-      expect(await t.shows("bubble for this chat")).toContain("No bubble (no shared memory)");
+      expect(await t.shows("bubble for this chat")).toContain("misc (no project)");
       await t.press({ name: "down" }, { name: "enter" });
       expect(t.text()).toContain(`name the new bubble: ${basename(dir)}`);
       await t.press({ name: "enter" });
@@ -1005,12 +1005,21 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.press({ name: "enter" });
       await Bun.sleep(50);
       const none = await readConversation(a.conversationId());
-      expect(none?.noBubble).toBe(true);
-      expect(none?.bubble).toBeNull();
+      expect(none?.noBubble).toBe(false);
+      const misc = none === null || none.bubble === null ? null : await readBubble(none.bubble);
+      expect(misc?.name).toBe("misc");
       await a.refresh();
-      expect(header()).toBe("no bubble");
+      expect(header()).toBe("bubble misc");
       const ensured = await ensureBubble(a.conversationId());
-      expect(ensured.ok ? "" : ensured.error).toContain("this chat has no bubble");
+      expect(ensured.ok ? ensured.data.id : ensured.error).toBe(misc?.id ?? "");
+
+      await t.press({ name: "n", ctrl: true });
+      expect(await t.shows("bubble for the new chat")).not.toContain("misc ·");
+      await t.press({ name: "enter" });
+      await Bun.sleep(50);
+      const again = await readConversation(a.conversationId());
+      expect(again?.id).not.toBe(none?.id);
+      expect(again?.bubble).toBe(misc?.id ?? "");
       a.stop();
     });
 
@@ -1198,6 +1207,8 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.press({ name: "escape" });
       const after = t.screen();
       expect(after?.kind === "chat" ? Bun.stripANSI(after.footer.join("\n")) : "").toContain("0 plugins · Ctrl+P");
+      const shared = (await readConversation(t.app.conversationId()))?.bubble ?? null;
+      if (shared !== null) await setBubblePlugin(shared, "example", null);
       await saveConfig({ plugins: [] });
       t.app.stop();
     });
@@ -1313,6 +1324,8 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const stuck = await createConversation(dir, "stuck");
       await Bun.sleep(5);
       const kept = await createConversation(dir, "kept");
+      const own = await createBubble(stuck.id, "stuck-bubble");
+      if (own.ok) await joinBubble(kept.id, own.data.id);
       const locked = join(paths.logs(stuck.id), "locked");
       mkdirSync(locked, { recursive: true });
       writeFileSync(join(locked, "agent.log"), "still open");

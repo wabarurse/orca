@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { warmProvider } from "../api";
 import { modelNameProblem } from "../api/model";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
+import { settleBubble } from "./bubbles";
 import { createConversation, deleting, readConversation, saveConversation, type Conversation } from "./conversations";
 import { lockPath } from "./daemon/channel";
 import { hostRegistry } from "./host/remote";
@@ -36,7 +37,10 @@ async function headlessChat(options: HeadlessOptions): Promise<Result<Conversati
   const existing = options.conversation === null ? null : await readConversation(options.conversation);
   if (options.conversation !== null && existing === null) return fail({ text: `no conversation ${options.conversation}\n`, code: 1 });
   if (existing !== null && await deleting(existing.id)) return fail({ text: `conversation ${existing.id} is being deleted\n`, code: 1 });
-  const conversation = existing ?? await createConversation(options.cwd, "headless");
+  const created = existing ?? await createConversation(options.cwd, "headless");
+  const settled = await settleBubble(created.id);
+  if (!settled.ok) return fail({ text: `${settled.error}\n`, code: 1 });
+  const conversation = await readConversation(created.id) ?? created;
   if (conversation.antigravity !== null && options.bundle !== "orchestrator")
     return fail({ text: "Google subscription chats run through Gemini. Choose an Orca-managed account to run an Orca worker bundle.\n", code: 1 });
   return ok(conversation);

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { tempHome } from "../test/home";
 import { runHeadless, type HeadlessOptions } from "./headless";
+import { readBubble } from "./bubbles";
 import { listConversations } from "./conversations";
 import { socketPathFile } from "./host/where";
 
@@ -28,5 +29,16 @@ describe("headless start-up", () => {
     process.env.ORCA_SCRIPTED = "/nonexistent";
     try { await runHeadless(options("claude-sonnet-5-5")); } finally { delete process.env.ORCA_SCRIPTED; }
     expect(urls).toEqual([]);
+  });
+
+  test("a headless chat with no bubble goes into the misc bubble", async () => {
+    process.env.ORCA_SCRIPTED = "/nonexistent";
+    try { await runHeadless(options("claude-sonnet-5-5")); } finally { delete process.env.ORCA_SCRIPTED; }
+    const chats = await listConversations();
+    expect(chats.length).toBeGreaterThan(0);
+    const bubbles = new Set(chats.map(c => c.bubble));
+    expect(bubbles.size).toBe(1);
+    const [id = null] = [...bubbles];
+    expect((id === null ? null : await readBubble(id))?.name).toBe("misc");
   });
 });

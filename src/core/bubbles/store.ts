@@ -51,17 +51,56 @@ export async function peekBubble(conversation: string): Promise<string | null> {
 }
 
 export const NO_BUBBLE = "this chat has no bubble (chosen when it was created), so it keeps no shared memory, notebook or behavior";
+export const MISC = "misc";
+const MiscFile = z.object({ id: z.string() });
+const miscPointer = (): string => join(paths.bubbles, "misc.json");
+
+export async function miscBubble(): Promise<Bubble> {
+  return withStorageLock(join(paths.runtime, "bubble-locks", "misc"), async (): Promise<Bubble> => {
+    const pointer = await readJson(miscPointer());
+    const pointed = pointer.ok ? MiscFile.safeParse(pointer.data) : null;
+    const found = pointed !== null && pointed.success ? await readBubble(pointed.data.id) : null;
+    if (found !== null) return found;
+    const adopted = (await listBubbles()).find(b => b.name === MISC && b.directory === null) ?? null;
+    const bubble: Bubble = adopted ?? { id: `bubble-${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`, name: MISC, directory: null, createdAt: new Date().toISOString(), plugins: { on: [], off: [] } };
+    if (adopted === null) await writeBubble(bubble);
+    await mkdir(paths.bubbles, { recursive: true });
+    await writeFileAtomic(miscPointer(), JSON.stringify({ id: bubble.id }));
+    return bubble;
+  });
+}
+
+export async function isMisc(id: string): Promise<boolean> {
+  const pointer = await readJson(miscPointer());
+  const pointed = pointer.ok ? MiscFile.safeParse(pointer.data) : null;
+  return pointed !== null && pointed.success && pointed.data.id === id;
+}
+
+export async function joinMisc(conversation: string): Promise<Result<Bubble>> {
+  const current = await readConversation(conversation);
+  if (current === null) return fail(`no conversation ${conversation}`);
+  const bubble = await miscBubble();
+  await saveConversation({ ...current, bubble: bubble.id, noBubble: false });
+  await ensureDataDirs(conversation);
+  return ok(bubble);
+}
+
+export async function settleBubble(conversation: string): Promise<Result<Bubble | null>> {
+  const current = await readConversation(conversation);
+  if (current === null) return fail(`no conversation ${conversation}`);
+  if (current.bubble !== null && !current.noBubble) return ok(null);
+  return joinMisc(conversation);
+}
 
 export async function ensureBubble(conversation: string): Promise<Result<Bubble>> {
   return withStorageLock(join(paths.runtime, "bubble-locks", conversation), async (): Promise<Result<Bubble>> => {
     const current = await readConversation(conversation);
     if (current === null) return fail(`no conversation ${conversation}`);
-    if (current.noBubble) return fail(NO_BUBBLE);
-    const existing = current.bubble === null ? null : await readBubble(current.bubble);
+    if (current.bubble === null || current.noBubble) return joinMisc(conversation);
+    const existing = await readBubble(current.bubble);
     if (existing !== null) return ok(existing);
-    const bubble: Bubble = { id: current.bubble ?? `bubble-${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`, name: current.name, directory: current.directory, createdAt: new Date().toISOString(), plugins: { on: [], off: [] } };
+    const bubble: Bubble = { id: current.bubble, name: current.name, directory: current.directory, createdAt: new Date().toISOString(), plugins: { on: [], off: [] } };
     await writeBubble(bubble);
-    await saveConversation({ ...current, bubble: bubble.id });
     await ensureDataDirs(conversation);
     return ok(bubble);
   });
@@ -77,13 +116,6 @@ export async function createBubble(conversation: string, name: string): Promise<
   await saveConversation({ ...current, bubble: bubble.id, noBubble: false });
   await ensureDataDirs(conversation);
   return ok(bubble);
-}
-
-export async function leaveBubbles(conversation: string): Promise<Result<null>> {
-  const current = await readConversation(conversation);
-  if (current === null) return fail(`no conversation ${conversation}`);
-  await saveConversation({ ...current, bubble: null, noBubble: true });
-  return ok(null);
 }
 
 export async function joinBubble(conversation: string, id: string): Promise<Result<Bubble>> {

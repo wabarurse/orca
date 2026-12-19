@@ -20,7 +20,7 @@ import type { PluginProblem } from "../core/plugins/loader";
 import type { RegistryPlugin } from "../core/host/plugin";
 import { hostRegistry, pluginCounts } from "../core/host/remote";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
-import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
+import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin, settleBubble } from "../core/bubbles";
 import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
@@ -530,7 +530,9 @@ export class App {
   private async refreshHeader(): Promise<void> {
     const id = this.conversation.id;
     const config = await loadConfig();
-    const meta = await readConversation(id);
+    const read = await readConversation(id);
+    const settled = read !== null && (read.bubble === null || read.noBubble) ? await settleBubble(id) : null;
+    const meta = settled !== null && settled.ok ? await readConversation(id) : read;
     const bubbleName = meta?.noBubble === true ? null : meta === null || meta.bubble === null ? null : (await readBubble(meta.bubble))?.name ?? meta.bubble;
     const subscription = meta?.antigravity ?? null;
     const profiles = subscription === null ? null : await readAntigravityProfiles();
@@ -899,7 +901,7 @@ export class App {
   }
 
   private async applyBubble(conversation: string, choice: BubbleChoice): Promise<boolean> {
-    if (choice.kind === "none") { const left = await leaveBubbles(conversation); if (!left.ok) this.flash(left.error, true); return left.ok; }
+    if (choice.kind === "none") { const misc = await joinMisc(conversation); if (!misc.ok) this.flash(misc.error, true); return misc.ok; }
     if (choice.kind === "join") { const joined = await joinBubble(conversation, choice.id); if (!joined.ok) this.flash(joined.error, true); return joined.ok; }
     const name = await this.ask({ kind: "input", prompt: "name the new bubble: ", initial: basename(this.folder()), secret: false });
     if (name === null) return false;
@@ -909,8 +911,7 @@ export class App {
   }
 
   private async offerBubble(): Promise<void> {
-    const choice = await this.chooseBubble("bubble for this chat");
-    if (choice === null) return;
+    const choice = await this.chooseBubble("bubble for this chat") ?? { kind: "none" as const };
     const id = this.conversation.id;
     if (!await this.applyBubble(id, choice)) return;
     const conversation = await readConversation(id);
