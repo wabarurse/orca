@@ -6,6 +6,7 @@
 !server/limits.ts
 !server/oauth.ts
 !server/public.ts
+!server/origins.ts
 !server/mcp.ts
 !server/tools.ts
 !server/store.ts
