@@ -981,14 +981,14 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       a.stop();
     });
 
-    test("a new chat offers New bubble (created at once, named after the folder, shown in the top bar), this folder's bubbles, and No bubble (which memory cannot undo)", async () => {
+    test("a new chat offers No bubble first and selected (Enter takes it; memory cannot undo it), then New bubble (created at once, named after the folder, shown in the top bar) and this folder's bubbles", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-newbubble-"));
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }),
         copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       await a.start();
       expect(await t.shows("bubble for this chat")).toContain("No bubble (no shared memory)");
-      await t.press({ name: "enter" });
+      await t.press({ name: "down" }, { name: "enter" });
       expect(t.text()).toContain(`name the new bubble: ${basename(dir)}`);
       await t.press({ name: "enter" });
       await Bun.sleep(50);
@@ -1002,7 +1002,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
 
       await t.press({ name: "n", ctrl: true });
       expect(await t.shows("bubble for the new chat")).toContain(basename(dir));
-      await t.press({ name: "down" }, { name: "down" }, { name: "enter" });
+      await t.press({ name: "enter" });
       await Bun.sleep(50);
       const none = await readConversation(a.conversationId());
       expect(none?.noBubble).toBe(true);

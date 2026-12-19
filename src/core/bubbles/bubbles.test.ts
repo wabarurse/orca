@@ -71,10 +71,12 @@ describe("the bubble picker", () => {
     const { entries } = await bubbleEntries(join(a, "sub"));
     expect(entries.map(e => [e.bubble.name, e.here])).toEqual([["yak", true], ["zebra", false]]);
     const { options, choices } = await bubbleChoices(a);
-    expect(options[1]?.startsWith("yak")).toBe(true);
-    expect(options[2]?.startsWith("zebra")).toBe(true);
-    expect(options[2]?.endsWith(b)).toBe(true);
-    expect(choices[2]).toEqual({ kind: "join", id: other.data.id });
+    expect(options.slice(0, 2)).toEqual(["No bubble (no shared memory)", "New bubble"]);
+    expect(choices.slice(0, 2)).toEqual([{ kind: "none" }, { kind: "new" }]);
+    expect(options[2]?.startsWith("yak")).toBe(true);
+    expect(options[3]?.startsWith("zebra")).toBe(true);
+    expect(options[3]?.endsWith(b)).toBe(true);
+    expect(choices[3]).toEqual({ kind: "join", id: other.data.id });
     const fresh = await createConversation(a, null);
     expect((await joinBubble(fresh.id, other.data.id)).ok).toBe(true);
     expect((await readConversation(fresh.id))?.bubble).toBe(other.data.id);
