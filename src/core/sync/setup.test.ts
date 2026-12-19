@@ -1,0 +1,88 @@
+import { describe, expect, test } from "bun:test";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
+import { paths } from "../../config";
+import { runSync } from "../../cli/sync";
+import { tempHome } from "../../test/home";
+import { setup } from "./client";
+import { deviceName } from "./items";
+import { readSettings } from "./transport";
+
+type Fake = { url: string; registered: string[]; stop: () => void };
+
+function fakeServer(healthy: boolean): Fake {
+  const registered: string[] = [], tokens = new Map<string, { device: string; name: string }>();
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async req => {
+    const path = new URL(req.url).pathname;
+    if (path === "/v1/health") return healthy ? Response.json({ ok: true }) : new Response("not found", { status: 404 });
+    if (path === "/v1/register" && req.method === "POST") {
+      const body: unknown = await req.json();
+      const name = typeof body === "object" && body !== null && "name" in body && typeof body.name === "string" ? body.name : "";
+      const device = `d-${String(registered.length + 1).padStart(8, "0")}`, token = `token-${device}`;
+      registered.push(name);
+      tokens.set(token, { device, name });
+      return Response.json({ device, name, token });
+    }
+    const known = tokens.get(/^Bearer (\S+)$/.exec(req.headers.get("authorization") ?? "")?.[1] ?? "");
+    if (path === "/v1/device" && known !== undefined) return Response.json(known);
+    return new Response("unauthorized", { status: 401 });
+  } });
+  return { url: `http://127.0.0.1:${server.port}`, registered, stop: () => { void server.stop(true); } };
+}
+
+describe("orca sync setup", () => {
+  tempHome("sync-setup");
+
+  test("registers this device with no code, saves the token 0600, and a second setup keeps it", async () => {
+    const fake = fakeServer(true);
+    try {
+      const first = await setup(`${fake.url}/`, "laptop");
+      expect(first.ok && first.data.registered).toBe(true);
+      const saved = await readSettings();
+      expect(saved).toMatchObject({ server: fake.url, device: "d-00000001", name: "laptop", token: "token-d-00000001" });
+      expect((await stat(join(paths.root, "sync.json"))).mode & 0o777).toBe(0o600);
+      const again = await setup(fake.url, "laptop");
+      expect(again.ok && !again.data.registered).toBe(true);
+      expect(fake.registered).toEqual(["laptop"]);
+    } finally { fake.stop(); }
+  });
+
+  test("registers again when the saved token no longer works", async () => {
+    const first = fakeServer(true), second = fakeServer(true);
+    try {
+      expect((await setup(first.url, "desk")).ok).toBe(true);
+      const moved = await setup(second.url, "desk");
+      expect(moved.ok && moved.data.registered).toBe(true);
+      expect((await readSettings())?.server).toBe(second.url);
+    } finally { first.stop(); second.stop(); }
+  });
+
+  test("a URL that is not a sync server saves nothing", async () => {
+    const before = await readSettings(), fake = fakeServer(false);
+    try {
+      const done = await setup(fake.url, "laptop");
+      expect(done.ok).toBe(false);
+      expect(fake.registered).toEqual([]);
+      expect(await readSettings()).toEqual(before);
+    } finally { fake.stop(); }
+  });
+
+  test("the CLI refuses plain http to a remote host, a missing URL and the old login", async () => {
+    const run = async (args: string[]): Promise<{ code: number; error: string }> => {
+      let error = "";
+      const code = await runSync(args, () => {}, text => { error += text; }, async () => false, false);
+      return { code, error };
+    };
+    const remote = await run(["setup", "http://sync.example.com"]), missing = await run(["setup"]), old = await run(["login", "https://sync.example.com"]);
+    expect([remote.code, missing.code, old.code]).toEqual([2, 2, 2]);
+    expect(remote.error).toContain("https://");
+    expect(missing.error).toContain("needs the server URL");
+    expect(old.error).toContain("orca sync setup");
+  });
+
+  test("the device name comes from the hostname, lowercased and safe", () => {
+    expect(deviceName("Richards-MacBook-Pro.local")).toBe("richards-macbook-pro");
+    expect(deviceName("my_box")).toBe("my-box");
+    expect(deviceName("...")).toBe("device");
+  });
+});

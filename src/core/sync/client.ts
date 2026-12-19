@@ -4,7 +4,7 @@ import { listConversations } from "../conversations";
 import { tryStorageLock, withStorageLock } from "../lock";
 import { listBubbles, readBubble, removeBubbleShared } from "../bubbles";
 import { saveBackup, type Saved } from "./backup";
-import { BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Paired, REQUEST_MAX_BYTES, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
+import { BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Me, Registered, REQUEST_MAX_BYTES, SCOPE, SyncResponse, USER_SCOPE, wins, type Item } from "./items";
 import { applyItems, localItems, syncsKey, type LocalItem } from "./local";
 import { loadManifest, removeManifest, saveManifest, stampPending, type Known, type Manifest } from "./manifest";
 import { syncPlugins, type PendingPlugin } from "./plugins";
@@ -21,13 +21,23 @@ export type ScopeResult = {
 };
 export type SyncReport = { scopes: ScopeResult[]; plugins: PendingPlugin[]; uploaded: string[]; warnings: string[] };
 
-export async function login(server: string, code: string, name: string): Promise<Result<Settings, Problem>> {
-  const paired = await call(null, server, "POST", "/v1/pair", { code: code.trim(), name }, Paired, 15_000);
-  if (!paired.ok) return paired;
+export type SetUp = { settings: Settings; registered: boolean };
+const Health = z.object({ ok: z.literal(true) });
+
+export async function setup(url: string, name: string): Promise<Result<SetUp, Problem>> {
+  const server = url.trim().replace(/\/+$/, "");
+  const health = await call(null, server, "GET", "/v1/health", null, Health, 10_000);
+  if (!health.ok) return fail({ kind: health.error.kind, message: `${server} is not an orca sync server or is unreachable: ${health.error.message}` });
   const old = await readSettings();
-  const settings: Settings = { server: server.replace(/\/$/, ""), device: paired.data.device, name: paired.data.name, token: paired.data.token, off: old?.off ?? [], pluginsOff: old?.pluginsOff ?? [] };
+  if (old !== null && old.server === server) {
+    const known = await call(old, server, "GET", "/v1/device", null, Me, 10_000);
+    if (known.ok && known.data.device === old.device) return ok({ settings: old, registered: false });
+  }
+  const added = await call(null, server, "POST", "/v1/register", { name }, Registered, 15_000);
+  if (!added.ok) return added;
+  const settings: Settings = { server, device: added.data.device, name: added.data.name, token: added.data.token, off: old?.off ?? [], pluginsOff: old?.pluginsOff ?? [] };
   await saveSettings(settings);
-  return ok(settings);
+  return ok({ settings, registered: true });
 }
 
 export async function logout(): Promise<boolean> {
@@ -277,7 +287,7 @@ export async function syncAll(settings: Settings, timeoutMs: number): Promise<Re
 
 export async function deleteEverywhere(id: string): Promise<Result<null, Problem>> {
   const settings = await readSettings();
-  if (settings === null) return fail({ kind: "setup", message: "not logged in to a sync server (orca sync login <url>)" });
+  if (settings === null) return fail({ kind: "setup", message: "sync is not set up on this device (orca sync setup <url>)" });
   const done = await call(settings, settings.server, "DELETE", `/v1/bubbles/${id}`, null, z.unknown(), 30_000);
   if (!done.ok && done.error.kind !== "gone") return done;
   await removeManifest(id);

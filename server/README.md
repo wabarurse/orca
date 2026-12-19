@@ -4,7 +4,7 @@ Keeps bubbles (memory, notebook pages, behavior lines, plugin switches, bubble n
 in sync between your devices, plus approved plugin code as `name@hash` bundles.
 Plugin data never leaves a device. Each item is merged on its own and the later write wins (a stamp taken when the
 item was edited or deleted on its device, not when it synced; deletes are tombstones). A device's first sync of an
-existing bubble takes the server's value for items that differ and first saves its own in `~/.orca/sync/backups/`. Client: `orca sync` (see `orca help`).
+existing bubble takes the server's value for items that differ and first saves its own in `~/.orca/sync/backups/`. Client: `orca sync setup <url>` once per device, then `orca sync` (see `orca help`).
 
 ```
 orca (laptop, desktop) ──Tailscale──▶ tailscale serve ──▶ 127.0.0.1:8787 orca-sync ──dokploy-network──▶ infra-postgres:5432
@@ -36,12 +36,18 @@ applied one.
    optionally `PLUGIN_MAX_BYTES`. No domain: it binds `127.0.0.1:8787` only and joins `dokploy-network`.
 4. Tailscale, on the server: `sudo tailscale serve --bg --https 8787 http://127.0.0.1:8787`. The URL for devices is
    `https://0x2e82a.tailc92ff8.ts.net:8787`. Nothing is exposed to the internet.
-5. Pair each device. On the server: `docker exec <orca-sync container> bun server/main.ts device add laptop` prints a
-   code valid for 10 minutes. On the device: `orca sync login https://0x2e82a.tailc92ff8.ts.net:8787` and type the
-   code. The token is saved in `~/.orca/sync.json` (mode 0600); the server keeps only its sha256.
+5. On each device: `orca sync setup https://0x2e82a.tailc92ff8.ts.net:8787` (or `orca sync setup`, which asks for the
+   URL). It checks `/v1/health`, registers the device under its hostname (`laptop`, then `laptop-2`, ... if taken) and
+   saves the token in `~/.orca/sync.json` (mode 0600); the server keeps only its sha256. Running it again on a device
+   that is already set up keeps its token. No pairing code.
 6. `orca sync` on each device. After that, a chat's daemon syncs its bubble by itself after 5 idle minutes.
 
 Other commands (inside the container): `bun server/main.ts device list`, `device revoke <name>`, `cleanup`.
+
+Trust model: anyone who can reach the server can register a device (`POST /v1/register`) and then read and write every
+bubble. The server is reachable only from your tailnet, so the tailnet is the boundary: keep it to your own devices (or
+restrict port 8787 to them in the tailnet ACLs), and `device revoke <name>` a device you do not recognise in
+`device list`.
 
 ## Backups and cleanup
 
@@ -55,9 +61,10 @@ first and removed only 15 days later, so a snapshot's plugin versions can still 
 
 ## Limits and safety
 
-JSON bodies are read with a cap (4 KiB for pairing, 18 MiB for a sync batch, 8 MiB for a plugin file list) while they
-stream in; file contents are capped by `PLUGIN_MAX_BYTES`. Pairing is limited to 10 attempts per address and 40 in
-total per 10 minutes. A sync reply holds at most 1000 items or 8 MiB, chosen from item sizes before any body is loaded.
+JSON bodies are read with a cap (4 KiB for registering, 18 MiB for a sync batch, 8 MiB for a plugin file list) while they
+stream in; file contents are capped by `PLUGIN_MAX_BYTES`. Registering is limited to 10 attempts per address and 40 in
+total per 10 minutes (behind a proxy on a loopback or private address, such as `tailscale serve` or Docker's port
+forward, the address is the first `X-Forwarded-For` entry). A sync reply holds at most 1000 items or 8 MiB, chosen from item sizes before any body is loaded.
 A file is uploaded under its own object name and only becomes the stored copy once its sha256 checked out, so a failed
 or racing upload cannot damage a good one. Devices refuse a server URL that is not `https://` (plain `http://` only
 for localhost). The image is built from an explicit file list (`server/Dockerfile.dockerignore` as a second guard), so
