@@ -70,7 +70,7 @@ describe("orca sync setup", () => {
   test("the CLI refuses plain http to a remote host, a missing URL and the old login", async () => {
     const run = async (args: string[]): Promise<{ code: number; error: string }> => {
       let error = "";
-      const code = await runSync(args, () => {}, text => { error += text; }, async () => false, false);
+      const code = await runSync(args, () => {}, text => { error += text; }, async () => false, false, null);
       return { code, error };
     };
     const remote = await run(["setup", "http://sync.example.com"]), missing = await run(["setup"]), old = await run(["login", "https://sync.example.com"]);
