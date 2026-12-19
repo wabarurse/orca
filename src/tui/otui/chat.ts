@@ -1,6 +1,6 @@
 import { BoxRenderable, RGBA, ScrollBoxRenderable, StyledText, TextAttributes, TextRenderable, type MouseEvent, type RenderContext, type TextChunk } from "@opentui/core";
 import { CollapsiblePanelRenderable, CollapsibleRootRenderable, CollapsibleTriggerRenderable } from "@tuiparts/core/collapsible";
-import { linkAt, linkSpanAt, type screens, underlineSpan, type LinkSpan } from "../components";
+import { CODE_ROW, linkAt, linkSpanAt, noColour, type screens, underlineSpan, type LinkSpan } from "../components";
 import { applySgr, styledRows } from "./ansi";
 
 export const COLOURS = {
@@ -44,6 +44,20 @@ export function sourceAt(text: TextRenderable, at: { x: number; y: number }): { 
   return { row, col };
 }
 
+export type Segment = { code: boolean; rows: string[] };
+
+export function segments(rows: readonly string[]): Segment[] {
+  const out: Segment[] = [];
+  for (const row of rows) {
+    const code = row.startsWith(CODE_ROW);
+    const text = code ? row.slice(CODE_ROW.length) : row;
+    const last = out.at(-1);
+    if (last !== undefined && last.code === code) last.rows.push(text);
+    else out.push({ code, rows: [text] });
+  }
+  return out;
+}
+
 type Built = { item: screens.ScreenItem; node: BoxRenderable };
 
 const sameRows = (a: string[], b: string[]): boolean => a === b || (a.length === b.length && a.every((row, i) => row === b[i]));
@@ -68,7 +82,7 @@ export class ChatView {
   private readonly side: TextRenderable;
   private readonly overlay: TextRenderable;
   private readonly body: ScrollBoxRenderable;
-  private readonly tail: TextRenderable;
+  private readonly tail: BoxRenderable;
   private readonly welcome: BoxRenderable;
   private readonly welcomeArt: TextRenderable;
   private readonly footer: TextRenderable;
@@ -102,7 +116,7 @@ export class ChatView {
       this.hold();
       if (event.scroll?.direction === "up") this.nearTop();
     };
-    this.tail = new TextRenderable(ctx, { content: "", wrapMode: "char", selectable: true });
+    this.tail = new BoxRenderable(ctx, { flexDirection: "column", flexShrink: 0 });
     this.welcome = new BoxRenderable(ctx, { flexGrow: 1, justifyContent: "center", alignItems: "center", visible: false });
     this.welcomeArt = new TextRenderable(ctx, { content: "", wrapMode: "none", fg: COLOURS.muted });
     this.welcome.add(this.welcomeArt);
@@ -212,8 +226,11 @@ export class ChatView {
       this.body.stickyScroll = true;
       this.body.scrollTo(Number.MAX_SAFE_INTEGER);
     }
+    if (tailSig !== this.tailSig || this.tail.getChildren().length === 0) {
+      for (const child of this.tail.getChildren()) child.destroyRecursively();
+      this.tail.add(this.rows(tail));
+    }
     this.tailSig = tailSig;
-    this.tail.content = styledRows(tail);
     this.tail.visible = tail.length > 0;
   }
 
@@ -228,7 +245,7 @@ export class ChatView {
     const first = after[0];
     const pushed = first !== undefined && next.findIndex(entry => entry.item === first) > this.built.findIndex(entry => entry.item === first);
     const release = pushed && this.anchors ? this.body.anchor(first.node) : () => {};
-    let following: BoxRenderable | TextRenderable = this.tail;
+    let following: BoxRenderable = this.tail;
     for (const entry of next.toReversed()) {
       if (!kept.has(entry.item)) this.body.insertBefore(entry.item.node, following);
       following = entry.item.node;
@@ -245,7 +262,28 @@ export class ChatView {
     return box;
   }
 
-  private rows(rows: string[]): TextRenderable {
+  private rows(rows: string[]): BoxRenderable | TextRenderable {
+    const parts = segments(rows);
+    const first = parts[0];
+    if (parts.length === 1 && first !== undefined && !first.code) return this.text(first.rows);
+    const box = new BoxRenderable(this.ctx, { flexDirection: "column", flexShrink: 0 });
+    for (const part of parts) box.add(part.code ? this.code(part.rows) : this.text(part.rows));
+    return box;
+  }
+
+  private code(rows: string[]): BoxRenderable {
+    const bar = new BoxRenderable(this.ctx, { border: ["left"], borderStyle: "single", borderColor: noColour() ? COLOURS.text : COLOURS.dark, paddingLeft: 1, flexShrink: 0 });
+    const text = this.text(rows);
+    bar.onMouseDown = (event: MouseEvent) => {
+      if (event.button !== 0 || event.target !== bar) return;
+      this.ctx.startSelection(text, text.x, event.y);
+      event.preventDefault();
+    };
+    bar.add(text);
+    return bar;
+  }
+
+  private text(rows: string[]): TextRenderable {
     const text = new TextRenderable(this.ctx, { content: styledRows(rows), wrapMode: "char", selectable: true });
     let hovered: { row: number; span: LinkSpan } | null = null;
     const hover = (next: { row: number; span: LinkSpan } | null): void => {

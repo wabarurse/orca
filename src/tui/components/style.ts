@@ -100,19 +100,6 @@ export function textRow(row: string, colour: string): string {
   return colour + row.replace(SGR, (m, p: string) => (resetsFill(p) ? m + colour : m));
 }
 
-export type CodeStyle = { inline: string; block: string };
-
-export function codeStyle(env: Env = process.env, background: Rgb | null = terminal): CodeStyle | null {
-  if (noColour(env)) return null;
-  const bg = background ?? { r: 0, g: 0, b: 0 };
-  const light = isLight(bg);
-  const c = shade(bg, 0.2);
-  const fill = truecolor(env) ? `48;2;${c.r};${c.g};${c.b}` : `48;5;${nearest256(c)}`;
-  const accent = light ? "38;5;130" : "38;5;216";
-  const text = light ? "38;5;235" : "38;5;231";
-  return { inline: `\x1b[1;${accent};${fill}m`, block: `\x1b[${text};${fill}m` };
-}
-
 export function selectionMarks(env: Env = process.env, background: Rgb | null = terminal): { on: string; off: string } {
   if (noColour(env)) return { on: "\x1b[7m", off: "\x1b[27m" };
   const light = background !== null && isLight(background);
