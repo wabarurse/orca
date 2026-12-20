@@ -159,7 +159,7 @@ export async function authorizeRoute(sql: Db, base: string, tailnet: Tailnet, re
   return redirect(`${known}/mcp-auth/approve?request=${id}`, 302);
 }
 
-const PAGE_HEADERS = { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", "referrer-policy": "no-referrer", ...NO_STORE };
+const PAGE_HEADERS = { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", "referrer-policy": "same-origin", ...NO_STORE };
 const page = (body: string, status = 200): Response => new Response(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>orca bubbles</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;color:#222}button{font:inherit;padding:.5rem 1.2rem;margin-right:.5rem;border-radius:.4rem;border:1px solid #888;background:#fff}button.allow{background:#222;color:#fff}code{background:#eee;padding:0 .2rem}.warn{background:#fee;border:1px solid #c33;padding:.5rem;border-radius:.4rem}</style></head><body>${body}</body></html>`, { status, headers: PAGE_HEADERS });
 
@@ -168,6 +168,13 @@ const KNOWN_HOSTS = new Set(["claude.ai", "chatgpt.com", "chat.openai.com", "gem
 async function onTailnet(req: Request, tailnet: Tailnet): Promise<string | null> {
   const known = await tailnet.known(), own = tailnetOriginOf(req);
   return known !== null && own === known ? known : null;
+}
+
+function fromOwnPage(origin: string | null, own: string): boolean {
+  if (origin === null || origin === "null") return true;
+  if (!URL.canParse(origin)) return false;
+  const sent = new URL(origin), mine = new URL(own);
+  return sent.protocol === "https:" && mine.protocol === "https:" && sent.hostname === mine.hostname && sent.hostname.endsWith(".ts.net");
 }
 
 const OFF_TAILNET = "<p>open this page through the server's tailnet address (the one <code>orca sync setup</code> uses).</p>";
@@ -194,8 +201,7 @@ const ApproveForm = z.object({ request: z.string().min(1).max(200), form: z.stri
 export async function approveSubmit(sql: Db, tailnet: Tailnet, req: Request): Promise<Response> {
   const own = await onTailnet(req, tailnet);
   if (own === null) return page(OFF_TAILNET, 403);
-  const origin = req.headers.get("origin");
-  if (origin !== null && origin !== own) return page("<p>this form must be sent from its own page.</p>", 403);
+  if (!fromOwnPage(req.headers.get("origin"), own)) return page("<p>this form must be sent from its own page.</p>", 403);
   const raw = await readBounded(req, FORM_MAX);
   const form = raw.ok ? ApproveForm.safeParse(Object.fromEntries(new URLSearchParams(raw.data))) : null;
   if (form === null || !form.success) return page("<p>unexpected form.</p>", 400);
