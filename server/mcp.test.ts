@@ -15,7 +15,7 @@ import { setBehavior } from "../src/core/bubbles/behavior";
 import { migrate } from "./db";
 import { handler, mcpOverrides } from "./main";
 import { oauthLimits, type McpConfig } from "./oauth";
-import { publicOrigin, tailnetOrigin } from "./origins";
+import { publicOrigin, tailnetOrigin, type Tailnet } from "./origins";
 import { publicHandler } from "./public";
 
 const PUBLIC = "https://bubbles.example.com", TAILNET = "https://box.tailnet.ts.net:8787";
@@ -185,12 +185,35 @@ describe("the bubbles MCP connector: OAuth", () => {
     expect([fromContainer.status, fromContainer.headers.get("location")]).toEqual([403, null]);
     const crossSite = await send("allow", { origin: "https://evil.example" });
     expect([crossSite.status, crossSite.headers.get("location")]).toEqual([403, null]);
+    for (const origin of ["https://box.tailnet.ts.net.evil.example", "http://box.tailnet.ts.net:8787", "https://other.tailnet.ts.net:8787", "not a url"]) expect((await send("allow", { origin })).status).toBe(403);
     expect((await send("allow", { origin: TAILNET }, "guessed")).status).toBe(400);
     const denied = await send("deny", {});
     expect(denied.headers.get("cache-control")).toBe("no-store");
     const back = new URL(denied.headers.get("location") ?? "");
     expect([back.searchParams.get("error"), back.searchParams.get("iss")]).toEqual(["access_denied", PUBLIC]);
     expect((await send("allow", { origin: TAILNET })).status).toBe(400);
+  });
+
+  test("a real browser's allow goes through: Origin null (no-referrer) or a port serve dropped from Host", async () => {
+    expect((await tailnetCall("/mcp-auth/approve?request=x")).headers.get("referrer-policy")).toBe("same-origin");
+    const submit = async (origin: string, headers: Record<string, string>, pinned: Tailnet | null = null): Promise<Response> => {
+      const app = await registerApp(), { challenge } = pkce();
+      const url = new URL(await approveUrl(app.id, challenge)), saved = config.tailnet;
+      if (pinned !== null) config.tailnet = pinned;
+      try {
+        const html = await (await tailnetCall(`${url.pathname}${url.search}`, { headers })).text();
+        const request = /name="request" value="([^"]+)"/.exec(html)?.[1] ?? "", nonce = /name="form" value="([^"]+)"/.exec(html)?.[1] ?? "";
+        return await tailnetCall("/mcp-auth/approve", { ...form({ request, form: nonce, decision: "allow" }), headers: { "content-type": "application/x-www-form-urlencoded", origin, ...headers } });
+      } finally {
+        config.tailnet = saved;
+      }
+    };
+    const code = (res: Response): [number, boolean] => [res.status, new URL(res.headers.get("location") ?? "https://x.invalid").searchParams.has("code")];
+    expect(code(await submit("null", {}))).toEqual([303, true]);
+    const portless = { host: "box.tailnet.ts.net", "x-forwarded-host": "box.tailnet.ts.net" }, noPort = tailnetOrigin(sql, "https://box.tailnet.ts.net");
+    expect(code(await submit(TAILNET, portless, noPort))).toEqual([303, true]);
+    expect(code(await submit("https://box.tailnet.ts.net", {}))).toEqual([303, true]);
+    expect(code(await submit("https://evil.example", portless, noPort))).toEqual([403, false]);
   });
 
   test("a hand-built approve link cannot pick the issuer: only what /authorize stored counts, and iss is the origin /authorize saw", async () => {
