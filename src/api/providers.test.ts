@@ -6,7 +6,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import type { Tool as ApiTool, MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import type { ResponseFunctionToolCall, ResponseOutputItem } from "openai/resources/responses/responses";
 import { z } from "zod";
-import { usageEvent } from "../config";
+import { ok, usageEvent } from "../config";
 import type { Result } from "../config/result";
 import { codexSSE, fakeCodexTokens } from "../test/codex";
 import { fakeProvider, text } from "../test/fake-provider";
@@ -22,6 +22,10 @@ import { CODEX_CLIENT_VERSION, codexRequestSettings, fromResponses, openai, open
 import { contextWarning, ollama, ollamaModels, ollamaToolSupport } from "./ollama";
 import { chatMessages, openrouter, readChatStream } from "./openrouter";
 import { closedPort, fakeOllama, ollamaToolReply } from "../test/ollama";
+import { external, externalContextWarning, externalModels } from "./external";
+import { fakeExternal, textReply } from "../test/external";
+import { providerFor } from "./model";
+import type { ProviderName } from "./auth";
 import type { CompleteRequest, Turn } from "./provider";
 import { metered, recordRetry, usageScope } from "./usage";
 
@@ -1110,6 +1114,65 @@ describe("Ollama models", () => {
     [{ name: "qwen3:8b", tools: null, context: 131072, maximum: 131072 }, null],
   ])("context warning for %p", (model, expected) => {
     expect(contextWarning(model)).toBe(expected);
+  });
+});
+
+describe("external server models", () => {
+  afterEach(() => { clearCatalogLimits(); });
+  const recovery = { enabled: true as const, account: "external:gpu" };
+  const noKey = (url: string) => ({ url: `${url}/v1`, apiKey: null });
+
+  test.each<[string, ProviderName]>([
+    ["external:qwen", "external"], ["external:Qwen/Qwen4-35B-A3B", "external"], ["ollama:qwen3:8b", "ollama"],
+    ["qwen/qwen3", "openrouter"], ["claude-sonnet-5-5", "anthropic"], ["gpt-6-sol", "openai"],
+  ])("providerFor(%p) routes to %p", (model, expected) => {
+    expect(providerFor(model)).toBe(expected);
+  });
+
+  test.each([
+    ["vLLM max_model_len", [{ id: "Qwen/Qwen4-35B-A3B", extra: { max_model_len: 131072 } }], null, 131072],
+    ["Strata meta.n_ctx", [{ id: "qwen4", extra: { meta: { n_ctx: 65536, n_ctx_train: 262144 } } }], null, 65536],
+    ["context_length", [{ id: "qwen4", extra: { context_length: 32768 } }], null, 32768],
+    ["llama-server /props per-slot n_ctx", [{ id: "qwen4.gguf", extra: { meta: { n_ctx_train: 262144 } } }], { default_generation_settings: { n_ctx: 40960 }, total_slots: 1 }, 40960],
+    ["top-level /props n_ctx", [{ id: "qwen4.gguf", extra: {} }], { n_ctx: 98304 }, 98304],
+    ["nothing reported", [{ id: "qwen4", extra: {} }], null, null],
+  ])("the context window comes from the server (%s)", async (_label, models, props, context) => {
+    const server = fakeExternal(models, { key: null, props, reply: [] });
+    try {
+      const id = models[0]?.id ?? "";
+      expect(await externalModels(noKey(server.url), AbortSignal.timeout(5000))).toEqual(ok([{ name: id, context }]));
+      expect(await external(noKey(server.url), { recovery, retry: null }).models()).toEqual([`external:${id}`]);
+      expect(contextWindow({}, `external:${id}`)).toEqual(context === null ? { limit: 128000, estimated: true } : { limit: context, estimated: false });
+    } finally { await server.stop(); }
+  });
+
+  test("a turn goes to {base}/chat/completions with the bare model id and the key as Bearer", async () => {
+    const server = fakeExternal([{ id: "Qwen/Qwen4-35B-A3B", extra: { max_model_len: 65536 } }], { key: "sk-local", props: null, reply: textReply("hi there") });
+    try {
+      const provider = external({ url: `${server.url}/v1`, apiKey: "sk-local" }, { recovery, retry: null });
+      expect(provider.name).toBe("external");
+      const turn = await provider.complete({ model: "external:Qwen/Qwen4-35B-A3B", system: "sys", messages: [{ role: "user", content: "hello" }], maxTokens: 2000, onText() {}, tools: [] });
+      expect(turn.stop).toBe("end");
+      expect(turn.content).toEqual([{ type: "text", text: "hi there", citations: null }]);
+      expect(turn.usage?.input).toBe(50);
+      const sent = server.requests.find(request => request.path === "/v1/chat/completions");
+      expect(sent?.authorization).toBe("Bearer sk-local");
+      expect(sent?.body).toMatchObject({ model: "Qwen/Qwen4-35B-A3B", stream: true, messages: [{ role: "system", content: "sys" }, { role: "user", content: "hello" }] });
+    } finally { await server.stop(); }
+  });
+
+  test("a server that is down fails model listing with its address", async () => {
+    const down = await closedPort();
+    await expect(external(noKey(down), { recovery, retry: null }).models()).rejects.toThrow(`the server at ${down}/v1 did not list its models`);
+  });
+
+  test.each([
+    [{ name: "qwen4", context: 32768 }, "the server runs qwen4 with a 32768-token context, too small for orca's prompt; start it with at least 64000 tokens (llama-server -c 64000, vLLM --max-model-len 64000, or the context length in LM Studio)."],
+    [{ name: "qwen4", context: null }, "the server does not say how much context qwen4 has; if it is under 64000 tokens orca's prompt does not fit, so start it with at least 64000 tokens (llama-server -c 64000, vLLM --max-model-len 64000, or the context length in LM Studio)."],
+    [{ name: "qwen4", context: 64000 }, null],
+    [{ name: "qwen4", context: 131072 }, null],
+  ])("context warning for %p", (model, expected) => {
+    expect(externalContextWarning(model)).toBe(expected);
   });
 });
 

@@ -11,16 +11,18 @@ const tagList = z.object({ models: z.array(z.object({ name: z.string() }).loose(
 
 export const startOllama = (): string => process.platform === "darwin" ? "start Ollama: open -a Ollama" : "start Ollama: ollama serve";
 
-export function parseOllamaUrl(raw: string): Result<string> {
-  const typed = raw.trim() === "" ? OLLAMA_DEFAULT_URL : raw.trim();
-  if (!URL.canParse(typed)) return fail(`not a web address: ${typed} (for example ${OLLAMA_DEFAULT_URL})`);
+export function serverAddress(typed: string, label: string, example: string): Result<string> {
+  if (!URL.canParse(typed)) return fail(`not a web address: ${typed} (for example ${example})`);
   const parsed = new URL(typed);
   const loopback = LOOPBACK.includes(parsed.hostname);
-  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) return fail("the Ollama address must be https (http is allowed for localhost, 127.0.0.1 and [::1])");
-  if (parsed.username !== "" || parsed.password !== "") return fail("the Ollama address must not contain a user name or password");
-  if (parsed.search !== "" || parsed.hash !== "") return fail("the Ollama address must not contain a query or fragment");
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) return fail(`the ${label} address must be https (http is allowed for localhost, 127.0.0.1 and [::1])`);
+  if (parsed.username !== "" || parsed.password !== "") return fail(`the ${label} address must not contain a user name or password`);
+  if (parsed.search !== "" || parsed.hash !== "") return fail(`the ${label} address must not contain a query or fragment`);
   return ok(`${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`);
 }
+
+export const parseOllamaUrl = (raw: string): Result<string> =>
+  serverAddress(raw.trim() === "" ? OLLAMA_DEFAULT_URL : raw.trim(), "Ollama", OLLAMA_DEFAULT_URL);
 
 export async function readOllamaUrl(profile: string): Promise<string | null> {
   const named = parseProfile(profile);
