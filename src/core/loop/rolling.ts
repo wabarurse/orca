@@ -1,5 +1,6 @@
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import type { Provider } from "../../api";
+import { EXTERNAL_LIMITS } from "../../api/external";
 import { providerFor, smallModel } from "../../api/model";
 import { archiveTranscript } from "../archive";
 import { paired, type Transcript } from "../transcript";
@@ -12,6 +13,7 @@ export const TRIGGER_FRACTION = 0.25;
 export const TAIL_TOKENS = 50_000;
 const RETRY_MS = 30_000;
 const PART_TIMEOUT_MS = 300_000;
+const partTimeout = (provider: Provider): number => provider.name === "external" ? EXTERNAL_LIMITS.totalMs : PART_TIMEOUT_MS;
 
 export type MemorySection = { title: string; text: () => Promise<string> };
 
@@ -109,7 +111,7 @@ export class RollingCompactor {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const arm = (): void => {
       clearTimeout(timer);
-      timer = setTimeout(() => { abort.abort(new Error("rolling summary timed out")); }, PART_TIMEOUT_MS);
+      timer = setTimeout(() => { abort.abort(new Error("rolling summary timed out")); }, partTimeout(b.provider));
       timer.unref();
     };
     arm();

@@ -174,7 +174,7 @@ const outputLimits = new Map<string, number>();
 
 type Options = { recovery: RecoveryPolicy; retry: Pick<RetryOptions, "backoffMs"> | null };
 export type ChatEndpoint = { name: ProviderName; baseURL: string; apiKey: string; wireModel: (model: string) => string; models: (client: OpenAI) => Promise<string[]>;
-  thinkTags: boolean; extraBody: Record<string, unknown> };
+  thinkTags: boolean; extraBody: (req: CompleteRequest) => Record<string, unknown> };
 
 export function chatCompletions(endpoint: ChatEndpoint, options: Options): Provider {
   const client = new OpenAI({ apiKey: endpoint.apiKey, baseURL: endpoint.baseURL, adminAPIKey: null, organization: null, project: null,
@@ -193,7 +193,7 @@ export function chatCompletions(endpoint: ChatEndpoint, options: Options): Provi
         model: endpoint.wireModel(req.model), messages: messages.data, stream: true, stream_options: { include_usage: true },
         max_tokens: cap !== undefined && cap > 0 ? Math.min(req.maxTokens, cap) : req.maxTokens,
         ...(tools.length > 0 ? { tools } : {}),
-        ...endpoint.extraBody,
+        ...endpoint.extraBody(req),
       };
       return providerRequest(options.recovery, async (started, scope) => {
         const active = scope === undefined ? client
@@ -207,7 +207,7 @@ export function chatCompletions(endpoint: ChatEndpoint, options: Options): Provi
 }
 
 export function openrouter(key: string, options: Options): Provider {
-  return chatCompletions({ name: "openrouter", baseURL: OPENROUTER_BASE_URL, apiKey: key, wireModel: model => model, thinkTags: false, extraBody: {}, async models(client) {
+  return chatCompletions({ name: "openrouter", baseURL: OPENROUTER_BASE_URL, apiKey: key, wireModel: model => model, thinkTags: false, extraBody: () => ({}), async models(client) {
     const response = await client.get<unknown>("/models", { query: { supported_parameters: "tools" }, signal: AbortSignal.timeout(15_000) });
     const listed = modelList.safeParse(response);
     if (!listed.success) throw new Error("openrouter returned an invalid model list.");

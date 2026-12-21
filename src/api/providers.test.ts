@@ -1136,6 +1136,10 @@ describe("external server models", () => {
     ["context_length", [{ id: "qwen4", extra: { context_length: 32768 } }], null, 32768],
     ["llama-server /props per-slot n_ctx", [{ id: "qwen4.gguf", extra: { meta: { n_ctx_train: 262144 } } }], { default_generation_settings: { n_ctx: 40960 }, total_slots: 1 }, 40960],
     ["top-level /props n_ctx", [{ id: "qwen4.gguf", extra: {} }], { n_ctx: 98304 }, 98304],
+    ["llama-server -c 98304 for a 1M-trained model, never n_ctx_train",
+      [{ id: "/workspace/models/q4/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", extra: { meta: { vocab_type: 2, n_vocab: 248320, n_ctx_train: 1048576, n_embd: 2048, n_params: 34660610688, size: 21307645952 } } }],
+      { default_generation_settings: { n_ctx: 98304 }, total_slots: 1 }, 98304],
+    ["meta.n_ctx beside a larger n_ctx_train", [{ id: "qwen4.gguf", extra: { meta: { n_ctx: 98304, n_ctx_train: 1048576 } } }], { default_generation_settings: { n_ctx: 98304 } }, 98304],
     ["nothing reported", [{ id: "qwen4", extra: {} }], null, null],
     ["a file path id on a single-model llama-server", [{ id: "/models/Qwen4-35B-A3B-UD-Q4_K_M.gguf", extra: {} }], { default_generation_settings: { n_ctx: 65536 } }, 65536],
   ])("the context window comes from the server (%s)", async (_label, models, props, context) => {
@@ -1247,6 +1251,20 @@ describe("external server turns", () => {
   test("an empty reasoning_content does not hide a reasoning field", async () => {
     const { turn } = await turnOf([stream(delta({ reasoning_content: "", reasoning: "let me think" }), delta({ content: "the answer" }), delta({}, "stop"))]);
     expect(turn.content[0]).toEqual({ type: "thinking", thinking: "let me think", signature: JSON.stringify({ provider: "external" }) });
+  });
+
+  test("structured replies and reasoning effort are sent only when asked; agent turns send neither", async () => {
+    const server = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: null, replies: [textReply("{}")] });
+    try {
+      const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, quick);
+      await provider.complete(request([{ role: "user", content: "go" }]));
+      await provider.complete({ ...request([{ role: "user", content: "go" }]), tools: [], format: { name: "memo", schema: null }, settings: { fast: false, effort: "low" } });
+      const sent = server.requests.filter(entry => entry.path === "/v1/chat/completions").map(entry => z.record(z.string(), z.unknown()).parse(entry.body));
+      expect(sent[0]).toMatchObject({ cache_prompt: true });
+      expect(Object.keys(sent[0] ?? {})).not.toContain("response_format");
+      expect(Object.keys(sent[0] ?? {})).not.toContain("chat_template_kwargs");
+      expect(sent[1]).toMatchObject({ cache_prompt: true, response_format: { type: "json_object" }, chat_template_kwargs: { reasoning_effort: "low" } });
+    } finally { await server.stop(); }
   });
 
   test("thinking from an external server is not resent to it and is dropped before a Claude request", async () => {

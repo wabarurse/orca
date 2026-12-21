@@ -1,9 +1,9 @@
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import type { Provider } from "../../api";
-import { effortUpTo, type RequestSettings } from "../../api/model";
+import { summaryEffort, type RequestSettings } from "../../api/model";
 import { historicalMessages } from "../images";
 import { paired, type Transcript } from "../transcript";
-import { budget, ContextBlocked, estimate, fits, inputRoom, limitOf, outputCap, replyCap, requireFits, type Window } from "./budget";
+import { budget, ContextBlocked, estimate, fits, inputRoom, limitOf, outputCap, requireFits, summaryReplyCap, type Window } from "./budget";
 import { errorMessage, fail, ok, type Result } from "../../config";
 
 export const COMPACT_AT = 0.9;
@@ -68,10 +68,10 @@ function summarySource(window: Window, messages: MessageParam[]): MessageParam[]
 async function summarize(c: Compactor, source: MessageParam[]): Promise<Result<string>> {
   const window = { ...c.window, system: instruction, tools: [], measured: null };
   requireFits(window, source, "summarization source");
-  const lowest = effortUpTo(window.model, "low");
+  const lowest = summaryEffort(window.model);
   const settings: RequestSettings = lowest === undefined ? { ...c.settings } : { ...c.settings, effort: lowest };
   const result = await c.provider.complete({ trace: { project: c.trace.conversation, agent: c.trace.agent, purpose: "compaction" }, signal: c.signal,
-    model: window.model, settings, system: instruction, tools: [], maxTokens: replyCap(window, source), onText: () => {}, messages: source });
+    model: window.model, settings, system: instruction, tools: [], maxTokens: summaryReplyCap(window, source), onText: () => {}, messages: source });
   if (result.stop !== "end") return fail(`summary did not complete (${result.completion ?? result.stop})`);
   const text = result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n").trim();
   if (text.length === 0) return fail("empty summary");

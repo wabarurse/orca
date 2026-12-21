@@ -99,7 +99,7 @@ export const ollamaToolSupport = (id: string): boolean | null => toolSupport.get
 
 export function ollama(base: string, options: { recovery: RecoveryPolicy; retry: Pick<RetryOptions, "backoffMs"> | null }): Provider {
   return chatCompletions({
-    name: "ollama", baseURL: `${base}/v1`, apiKey: "ollama", thinkTags: false, extraBody: {},
+    name: "ollama", baseURL: `${base}/v1`, apiKey: "ollama", thinkTags: false, extraBody: () => ({}),
     wireModel: model => model.startsWith(OLLAMA_PREFIX) ? model.slice(OLLAMA_PREFIX.length) : model,
     async models() {
       const listed = await ollamaModels(base, AbortSignal.timeout(15_000));
