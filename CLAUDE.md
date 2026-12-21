@@ -144,7 +144,9 @@ What the core is:
   normalised to end in `/v1` (same http rule), stored with an optional Bearer key, checked once with `GET {base}/models`;
   `src/api/external.ts` lists `{base}/models` live as `external:<id>` and reads the context from `max_model_len`
   (vLLM), `meta.n_ctx` or `context_length`, else llama-server's `/props` `n_ctx` (`--context` on login overrides it);
-  login and `/model` warn when it is unknown or under 64k. Requests add `cache_prompt: true`, split a leading (or
+  login and `/model` warn when it is unknown or under 64k. Requests add `cache_prompt: true` (summaries also `response_format` json_schema from `CompleteRequest.format`,
+  `chat_template_kwargs.reasoning_effort` from the effort, `low` via `summaryEffort`, and the whole remaining window as
+  `max_tokens`; a rolling part may take 30 min there; rejected summaries go to `logs/summary-rejected.jsonl`), split a leading (or
   template-opened) `<think>` block out of the answer (`src/api/think-tags.ts`; `reasoning_content`/`reasoning` deltas
   become thinking blocks for every Chat Completions provider, signed `{"provider": ...}` so the Anthropic client drops
   them and `estimate` in `src/core/loop/budget.ts` skips them, since they are never resent), allow 5 idle minutes and
