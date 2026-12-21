@@ -3,4 +3,4 @@ export { catalogReported, claudeCatalogEfforts, codexCatalogEfforts, codexCatalo
 export { catalogLimitEntries, catalogModels, contextWindow, modelContextLimit, prefetchContextLimits, rememberCatalogLimits, type ContextWindow } from "./context-window";
 export { listedForm, listedWithout, modelNameProblem, offersModel, someOf } from "./model-name";
 export { parseSettings, validateSettings, type RequestSettings } from "./settings";
-export { effortUpTo, smallModel } from "./summary-model";
+export { effortUpTo, smallModel, summaryEffort } from "./summary-model";

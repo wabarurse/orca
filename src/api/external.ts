@@ -7,7 +7,7 @@ import { mapImages } from "./images";
 import { EXTERNAL_PREFIX, rememberCatalogLimits } from "./model";
 import { AGENT_CONTEXT } from "./ollama";
 import { chatCompletions } from "./openrouter";
-import type { CompleteRequest, Provider, Turn } from "./provider";
+import type { CompleteRequest, Provider, ReplyFormat, Turn } from "./provider";
 
 export const EXTERNAL_LIMITS = { idleMs: 300_000, totalMs: 1_800_000, backoffMs: [2_000, 5_000, 10_000, 20_000, 30_000] };
 export const IMAGE_LEFT_OUT = "[image left out: this model on the external server does not take images]";
@@ -113,12 +113,23 @@ function withImageFallback(chat: Provider, vision: Map<string, boolean | null>):
 
 type Options = { recovery: RecoveryPolicy; retry: Pick<RetryOptions, "backoffMs"> | null };
 
+function replyFormat(format: ReplyFormat | null | undefined): Record<string, unknown> {
+  if (format === undefined || format === null) return {};
+  if (format.schema === null) return { response_format: { type: "json_object" } };
+  return { response_format: { type: "json_schema", json_schema: { name: format.name, strict: true, schema: format.schema } } };
+}
+
+function externalBody(req: CompleteRequest): Record<string, unknown> {
+  const effort = req.settings?.effort;
+  return { cache_prompt: true, ...replyFormat(req.format), ...(effort !== undefined ? { chat_template_kwargs: { reasoning_effort: effort } } : {}) };
+}
+
 export function external(server: ExternalServer, options: Options): Provider {
   const vision = new Map<string, boolean | null>();
   const chat = chatCompletions({
     name: "external", baseURL: server.url, apiKey: server.apiKey ?? "external",
     wireModel: model => model.startsWith(EXTERNAL_PREFIX) ? model.slice(EXTERNAL_PREFIX.length) : model,
-    thinkTags: true, extraBody: { cache_prompt: true },
+    thinkTags: true, extraBody: externalBody,
     async models() {
       const found = await externalModels(server, AbortSignal.timeout(15_000));
       if (!found.ok) throw new Error(found.error);

@@ -17,3 +17,7 @@ export function effortUpTo(model: string, wanted: Effort): Effort | undefined {
   const offered = modelCapabilities(model).effort;
   return offered.filter(level => effortRank(level) <= effortRank(wanted)).at(-1) ?? offered[0];
 }
+
+export function summaryEffort(model: string): Effort | undefined {
+  return effortUpTo(model, "low") ?? (providerFor(model) === "external" ? "low" : undefined);
+}
