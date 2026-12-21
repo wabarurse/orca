@@ -12,6 +12,7 @@ import { referenceSections } from "./knowledge";
 import { composeSystem, prepareUserPrompt } from "./system-prompt";
 import { abortable, createAgent, type Resolved, type RunResult } from "./loop/agent";
 import { RollingCompactor } from "./loop/rolling";
+import { compactionTrigger } from "./compaction-trigger";
 import { assemble, type Assembled } from "./plugins/assemble";
 import { memoryText } from "./host/remote";
 import type { Runtime } from "./tools/registry";
@@ -140,7 +141,7 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
       const memory = plugin.manifest.contributes.memory;
       return memory === null ? [] : [{ title: memory.title, text: () => memoryText(input.conversation, plugin.name) }];
     });
-    rolling = new RollingCompactor(input.conversation, transcript, { small: config.smallSummaries, triggerTokens: null, tailTokens: null, sections });
+    rolling = new RollingCompactor(input.conversation, transcript, { small: config.smallSummaries, triggerTokens: null, tailTokens: null, trigger: compactionTrigger, sections });
   }
   const resolved = await (resolving ?? resolveNow());
   await announce(input, assembled, transcript, resolved, meta.model ?? config.model);

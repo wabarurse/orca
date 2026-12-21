@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ContentBlock, MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
@@ -7,7 +7,7 @@ import type { Provider } from "../../api";
 import { ModelRequestError } from "../../api/errors";
 import { external } from "../../api/external";
 import { contextWindow, prefetchContextLimits, rememberCatalogLimits } from "../../api/model";
-import { fail, ok, paths, type Result } from "../../config";
+import { fail, loadCompactionConfig, ok, parseCompaction, paths, type Result } from "../../config";
 import { fakeExternal, type FakeReply } from "../../test/external";
 import { fakeProvider, text, toolUse } from "../../test/fake-provider";
 import { tempHome } from "../../test/home";
@@ -28,7 +28,8 @@ import type { AgentEvent, Span, SpanKind } from "../types";
 import { type AgentSetup, createAgent, type Resolved, type RunResult } from "./agent";
 import { budget, requireFits, type Window } from "./budget";
 import { emptyHooks, type LoopHooks } from "./hooks";
-import { RollingCompactor, rollingCut } from "./rolling";
+import { RollingCompactor, rollingCut, TRIGGER_FRACTION } from "./rolling";
+import { compactionTrigger, triggerOf } from "../compaction-trigger";
 import { parseMemory, rejectedSummaries } from "./summary";
 
 describe("an agent turn", () => {
@@ -217,7 +218,7 @@ describe("rolling compaction", () => {
     await transcript.append({ type: "message", inbox: [], message: { role: "user", content: "LATEST: also keep the audit log" } });
     const memory = JSON.stringify({ summary: ["User goal: migrate billing to Postgres.", "Decision: keep the old API."], pending: ["Plan the cutover."] });
     const provider = fakeProvider([[text(memory)]]);
-    const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, sections: [{ title: "Pins", text: async () => "- p1: ship on friday" }] });
+    const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, trigger: async () => 0.25, sections: [{ title: "Pins", text: async () => "- p1: ship on friday" }] });
     const window: Window = { model: "claude-sonnet-5-5", system: "", tools: [], contextLimit: 200_000, measured: null };
     const notices: string[] = [];
     await rolling.boundary({ window, provider, signal: new AbortController().signal, notice: t => { notices.push(t); } }, true);
@@ -235,6 +236,91 @@ describe("rolling compaction", () => {
   test("the cut always keeps the newest exchange, however large", () => {
     const big = "z".repeat(50_000);
     expect(rollingCut([{ role: "user", content: "a" }, { role: "assistant", content: "b" }, { role: "user", content: big }], 10)).toBe(2);
+  });
+
+  describe("per-model compaction triggers", () => {
+    const plain = { model: "claude-sonnet-5-5", account: null, trigger: 0.4 };
+    const scoped = { model: "claude-sonnet-5-5", account: "anthropic:work", trigger: 0.6 };
+
+    test("an exact model match resolves; nothing else does", () => {
+      expect(triggerOf([plain], "claude-sonnet-5-5", "anthropic:default")).toBe(0.4);
+      expect(triggerOf([plain], "claude-sonnet-5-6", "anthropic:default")).toBeNull();
+      expect(triggerOf([plain], "", "anthropic:default")).toBeNull();
+    });
+
+    test("an account-scoped entry beats the plain one for that account only", () => {
+      const overrides = [plain, scoped];
+      expect(triggerOf(overrides, "claude-sonnet-5-5", "anthropic:work")).toBe(0.6);
+      expect(triggerOf(overrides, "claude-sonnet-5-5", "anthropic:default")).toBe(0.4);
+    });
+
+    test("the section parses overrides and rejects a bad section whole", () => {
+      expect(parseCompaction({}).ok).toBe(true);
+      expect(parseCompaction({ compaction: {} }).ok).toBe(true);
+      const valid = parseCompaction({ compaction: { overrides: [{ model: "m1", trigger: 0.4 }, { model: "m2", account: "openai:work", trigger: 0.2 }] } });
+      expect(valid).toEqual({ ok: true, data: [
+        { model: "m2", account: "openai:work", trigger: 0.2 },
+        { model: "m1", account: null, trigger: 0.4 },
+      ] });
+      const bad = parseCompaction({ compaction: { overrides: [{ model: "m1", trigger: 0.95 }, { model: "m2", trigger: "x" }, { trigger: 0.3 }] } });
+      expect(bad.ok).toBe(false);
+      if (!bad.ok) {
+        expect(bad.error).toContain("trigger");
+        expect(bad.error).toContain("model");
+      }
+      const wrongType = parseCompaction({ compaction: { overrides: "nope" } });
+      expect(wrongType.ok).toBe(false);
+      if (!wrongType.ok) expect(wrongType.error).toContain("compaction");
+    });
+
+    test("a bad config is reported through the Result and falls back to 0.25", async () => {
+      writeFileSync(paths.config, "[[compaction.overrides]]\nmodel = \"m1\"\ntrigger = 0.95\n");
+      const loaded = await loadCompactionConfig();
+      expect(loaded.ok).toBe(false);
+      if (!loaded.ok) expect(loaded.error).toContain("compaction");
+      const errors: string[] = [];
+      const log = console.error;
+      console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+      try { expect(await compactionTrigger("m1")).toBe(TRIGGER_FRACTION); }
+      finally { console.error = log; }
+      expect(errors.join("\n")).toContain("compaction");
+      rmSync(paths.config);
+    });
+
+    test("the selected account picks the account-scoped override", async () => {
+      writeFileSync(paths.config, [
+        "model = \"claude-sonnet-5-5\"",
+        "account = \"work\"",
+        "",
+        "[[compaction.overrides]]",
+        "model = \"claude-sonnet-5-5\"",
+        "trigger = 0.4",
+        "",
+        "[[compaction.overrides]]",
+        "model = \"claude-sonnet-5-5\"",
+        "account = \"anthropic:work\"",
+        "trigger = 0.6",
+        "",
+      ].join("\n"));
+      expect(await compactionTrigger("claude-sonnet-5-5")).toBe(0.6);
+      expect(await compactionTrigger("gpt-5.2")).toBe(TRIGGER_FRACTION);
+      rmSync(paths.config);
+    });
+
+    test("a configured trigger changes when background compaction fires", async () => {
+      const filler = "f".repeat(5000);
+      const c = await createConversation(home.path(), "trigger");
+      const transcript = openTranscript(paths.transcript(c.id, "orchestrator"));
+      for (const message of [`q 0 ${filler}`, `a 0 ${filler}`, `q 1 ${filler}`])
+        await transcript.append({ type: "message", inbox: [], message: { role: "user", content: message } });
+      const window: Window = { model: "claude-sonnet-5-5", system: "", tools: [], contextLimit: 20_000, measured: null };
+      const provider = fakeProvider([[text(JSON.stringify({ summary: ["a summary"], pending: [] }))]]);
+      const b = { window, provider, signal: new AbortController().signal, notice: () => {} };
+      const early = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: null, tailTokens: null, trigger: async () => 0.25, sections: [] });
+      expect(await early.boundary(b, false)).toBe(true);
+      const late = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: null, tailTokens: null, trigger: async () => 0.5, sections: [] });
+      expect(await late.boundary(b, false)).toBe(false);
+    });
   });
 });
 
@@ -263,7 +349,7 @@ describe("rolling compaction on an external server", () => {
     const notices: string[] = [];
     try {
       const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, { recovery: { enabled: true, account: "external:vast" }, retry: { backoffMs: [] } });
-      const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, sections: [] });
+      const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, trigger: async () => 0.25, sections: [] });
       await rolling.boundary({ window: window(), provider, signal: new AbortController().signal, notice: t => { notices.push(t); } }, true);
     } finally { await server.stop(); }
     const first = transcript.branch()[0];

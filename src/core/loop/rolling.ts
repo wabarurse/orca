@@ -21,6 +21,7 @@ export type RollingOptions = {
   small: boolean;
   triggerTokens: number | null;
   tailTokens: number | null;
+  trigger: (model: string) => Promise<number>;
   sections: MemorySection[];
 };
 
@@ -62,9 +63,10 @@ export class RollingCompactor {
   busy(): boolean { return this.job !== null && !this.job.settled; }
   dispose(): void { this.job?.abort.abort(new Error("rolling compaction stopped")); this.job = null; }
 
-  private trigger(window: Window): number {
+  private async trigger(window: Window): Promise<number> {
     const limit = limitOf(window);
-    return Math.min(this.options.triggerTokens ?? limit * TRIGGER_FRACTION, inputRoom(limit, outputCap(window)));
+    const fraction = await this.options.trigger(window.model);
+    return Math.min(this.options.triggerTokens ?? limit * fraction, inputRoom(limit, outputCap(window)));
   }
 
   async boundary(b: Boundary, manual: boolean): Promise<boolean> {
@@ -72,7 +74,7 @@ export class RollingCompactor {
     try {
       if (this.job?.settled === true) { worked = true; await this.publish(b, this.job); }
       const messages = this.transcript.chain();
-      const trigger = this.trigger(b.window);
+      const trigger = await this.trigger(b.window);
       if (this.job === null && (manual || (budget(b.window, messages) >= trigger && Date.now() >= this.retryAfter))) {
         const tail = Math.min(this.options.tailTokens ?? TAIL_TOKENS, Math.floor(trigger / 2));
         worked = true;
