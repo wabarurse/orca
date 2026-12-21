@@ -88,7 +88,28 @@ const hasImages = (messages: MessageParam[]): boolean => messages.some(message =
 export const withoutImages = (messages: MessageParam[]): MessageParam[] =>
   mapImages(messages, () => ({ type: "text", text: IMAGE_LEFT_OUT }), () => true);
 
-const imageRefusal = (error: unknown): boolean => error instanceof ModelRequestError && (error.reason === "invalid-request" || error.reason === "image-limit");
+const IMAGE_WORDS = /image|vision|multimodal|mmproj/i;
+const imageRefusal = (error: unknown): boolean => error instanceof ModelRequestError && error.status === 400 && IMAGE_WORDS.test(errorMessage(error.cause));
+
+const located = (url: string) => (error: unknown): never => {
+  if (error instanceof ModelRequestError && error.reason === "connection")
+    throw new ModelRequestError(error.kind, error.status, error.reason, `The external server at ${url} could not be reached. Check that it is running and reachable (tunnel, port), then retry.`, undefined, error);
+  throw error;
+};
+
+function withImageFallback(chat: Provider, vision: Map<string, boolean | null>): Provider["complete"] {
+  return async req => {
+    if (!hasImages(req.messages)) return chat.complete(req);
+    if (vision.get(req.model) === false) return chat.complete({ ...req, messages: withoutImages(req.messages) });
+    try { return await chat.complete(req); }
+    catch (error) {
+      if (!imageRefusal(error) || req.signal?.aborted === true) throw error;
+      vision.set(req.model, false);
+      req.onNotice?.("the external server refused the request with images; asking again with the images left out");
+      return chat.complete({ ...req, messages: withoutImages(req.messages) });
+    }
+  };
+}
 
 type Options = { recovery: RecoveryPolicy; retry: Pick<RetryOptions, "backoffMs"> | null };
 
@@ -109,16 +130,6 @@ export function external(server: ExternalServer, options: Options): Provider {
     recovery: { idleMs: EXTERNAL_LIMITS.idleMs, totalMs: EXTERNAL_LIMITS.totalMs, ...options.recovery },
     retry: options.retry ?? { backoffMs: EXTERNAL_LIMITS.backoffMs },
   });
-  async function complete(req: CompleteRequest): Promise<Turn> {
-    if (!hasImages(req.messages)) return chat.complete(req);
-    if (vision.get(req.model) === false) return chat.complete({ ...req, messages: withoutImages(req.messages) });
-    try { return await chat.complete(req); }
-    catch (error) {
-      if (!imageRefusal(error) || req.signal?.aborted === true) throw error;
-      vision.set(req.model, false);
-      req.onNotice?.("the external server refused the request with images; asking again with the images left out");
-      return chat.complete({ ...req, messages: withoutImages(req.messages) });
-    }
-  }
-  return { ...chat, complete };
+  const complete = withImageFallback(chat, vision);
+  return { ...chat, complete: (req: CompleteRequest): Promise<Turn> => complete(req).catch(located(server.url)) };
 }

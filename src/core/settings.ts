@@ -262,6 +262,14 @@ async function keyModels(account: Account): Promise<string[] | null> {
   return loaded.ok ? loaded.data.models().catch(() => null) : null;
 }
 
+function missingWhere(provider: ProviderName): string {
+  switch (provider) {
+    case "ollama": return "is not installed in this Ollama";
+    case "external": return "is not served by this server";
+    case "anthropic": case "openai": case "openrouter": return "is not in this key's model list";
+  }
+}
+
 function noModels(account: Account, model: string): string {
   switch (account.provider) {
     case "ollama": return `Ollama (${account.id}) has no tool-capable models installed (ollama pull qwen3 installs one); this chat keeps ${model}`;
@@ -281,7 +289,7 @@ export async function useAccount(conversation: Conversation, account: Account): 
     if (conversation.antigravity !== null) await saveConversation(next);
     const listed = keyed ? await keyModels(account) : null;
     const missing = listed !== null && listed.length > 0 && !listed.includes(model);
-    const where = account.provider === "ollama" ? "is not installed in this Ollama" : account.provider === "external" ? "is not served by this server" : "is not in this key's model list";
+    const where = missingWhere(account.provider);
     return ok({ conversation: next, note: `using ${account.id} from the next request${missing ? `; ${model} ${where}, pick one with /model` : ""}${missing ? "" : await contextNote(model)}` });
   }
   const loaded = await provider(account.provider, { profile: account.profile });

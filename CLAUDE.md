@@ -144,12 +144,13 @@ What the core is:
   normalised to end in `/v1` (same http rule), stored with an optional Bearer key, checked once with `GET {base}/models`;
   `src/api/external.ts` lists `{base}/models` live as `external:<id>` and reads the context from `max_model_len`
   (vLLM), `meta.n_ctx` or `context_length`, else llama-server's `/props` `n_ctx` (`--context` on login overrides it);
-  login and `/model` warn when it is unknown or under 64k. Requests add `cache_prompt: true`, split `<think>` tags
-  out of the answer (`src/api/think-tags.ts`; `reasoning_content`/`reasoning` deltas become thinking blocks for every
-  Chat Completions provider, signed `{"provider": ...}` so the Anthropic client drops them), allow 5 idle minutes and
+  login and `/model` warn when it is unknown or under 64k. Requests add `cache_prompt: true`, split a leading (or
+  template-opened) `<think>` block out of the answer (`src/api/think-tags.ts`; `reasoning_content`/`reasoning` deltas
+  become thinking blocks for every Chat Completions provider, signed `{"provider": ...}` so the Anthropic client drops
+  them and `estimate` in `src/core/loop/budget.ts` skips them, since they are never resent), allow 5 idle minutes and
   30 total, and retry 5xx/connection failures with backoff up to 30 s. Images go only to a model whose server reports
   vision (`/props` `modalities.vision` or `capabilities`); unknown ones are tried and asked again without images
-  after a 400.
+  after a 400 that mentions images.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% (~50k verbatim tail). Everything compaction replaces is archived in `archive.sqlite`; `memory search`
   finds it. Bubbles share memory nodes, notebook pages, behavior lines and plugin switches.

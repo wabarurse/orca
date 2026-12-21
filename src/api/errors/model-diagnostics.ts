@@ -35,12 +35,12 @@ export type RequestStage = "setup" | "connection" | "response";
 
 export class ModelRequestError extends Error {
   readonly reason: Reason;
-  constructor(readonly kind: Kind, readonly status?: number, reason?: Reason, detail?: string, readonly oauthStatus?: number) {
+  constructor(readonly kind: Kind, readonly status?: number, reason?: Reason, detail?: string, readonly oauthStatus?: number, cause?: unknown) {
     const category = reason ?? (kind === "permanent" ? "setup" : kind === "interrupted" ? "response"
       : kind === "exhausted" ? status === 429 ? "rate-limit" : "connection" : kind);
     const http = status !== undefined && status !== 0 ? ` HTTP ${status}.` : oauthStatus !== undefined && oauthStatus !== 0 ? ` Sign-in HTTP ${oauthStatus}.` : "";
     const interrupted = kind === "interrupted" ? " The response already started." : "";
-    super(`${detail ?? guidance[category]}${http}${interrupted}`);
+    super(`${detail ?? guidance[category]}${http}${interrupted}`, { cause });
     this.name = "ModelRequestError";
     this.reason = category;
   }
@@ -93,5 +93,5 @@ export function diagnoseModelError(error: unknown, consumed = false, stage: Requ
   const transient = transientFailure(error);
   const isTransient = transient !== undefined && transient !== "";
   return new ModelRequestError(consumed ? "interrupted" : isTransient ? "exhausted" : "permanent",
-    status, reasonFor(error, status, consumed ? "response" : isTransient ? "connection" : stage));
+    status, reasonFor(error, status, consumed ? "response" : isTransient ? "connection" : stage), undefined, undefined, error);
 }

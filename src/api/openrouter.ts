@@ -136,7 +136,7 @@ export async function readChatStream(label: string, stream: AsyncIterable<unknow
     if (choice.finish_reason !== null && choice.finish_reason !== undefined) finish = choice.finish_reason;
     const delta = choice.delta;
     if (delta === null || delta === undefined) continue;
-    reasoning += delta.reasoning_content ?? delta.reasoning ?? "";
+    reasoning += [delta.reasoning_content, delta.reasoning].find(part => typeof part === "string" && part !== "") ?? "";
     if (typeof delta.content === "string" && delta.content !== "") answer.feed(delta.content);
     if (typeof delta.refusal === "string" && delta.refusal !== "") { refusal += delta.refusal; onText(delta.refusal); }
     addToolDeltas(calls, delta.tool_calls ?? []);

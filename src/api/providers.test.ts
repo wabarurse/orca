@@ -1234,9 +1234,19 @@ describe("external server turns", () => {
     if (!_label.startsWith("only")) expect(streamed).toBe(_label.startsWith("inline") ? "\n\nthe answer" : "the answer");
   });
 
-  test("a less-than sign or a partial tag in the answer is kept as text", async () => {
-    const { turn } = await turnOf([stream(delta({ content: "a <th" }), delta({ content: "ing> b < c" }), delta({}, "stop"))]);
-    expect(turn.content).toEqual([{ type: "text", text: "a <thing> b < c", citations: null }]);
+  test.each([
+    ["a less-than sign or a partial tag", [delta({ content: "a <th" }), delta({ content: "ing> b < c" })], "a <thing> b < c"],
+    ["a literal <think> in the middle of the answer", [delta({ content: "Use the <thi" }), delta({ content: "nk> tag like this: <think>x</think>" })], "Use the <think> tag like this: <think>x</think>"],
+    ["a <think> after the answer started in an earlier chunk", [delta({ content: "Use the " }), delta({ content: "<think> tag" })], "Use the <think> tag"],
+  ])("%s stays in the answer", async (_label, chunks, text) => {
+    const { turn, streamed } = await turnOf([stream(...chunks, delta({}, "stop"))]);
+    expect(turn.content).toEqual([{ type: "text", text, citations: null }]);
+    expect(streamed).toBe(text);
+  });
+
+  test("an empty reasoning_content does not hide a reasoning field", async () => {
+    const { turn } = await turnOf([stream(delta({ reasoning_content: "", reasoning: "let me think" }), delta({ content: "the answer" }), delta({}, "stop"))]);
+    expect(turn.content[0]).toEqual({ type: "thinking", thinking: "let me think", signature: JSON.stringify({ provider: "external" }) });
   });
 
   test("thinking from an external server is not resent to it and is dropped before a Claude request", async () => {
@@ -1281,8 +1291,7 @@ describe("external server turns", () => {
   test("a server that stays down fails with a connection error after the retries, and a stalled stream fails at the idle deadline", async () => {
     const down = await closedPort();
     const refused = external({ url: `${down}/v1`, apiKey: null, context: null }, quick).complete(request([{ role: "user", content: "go" }]));
-    expect(refused).rejects.toThrow("The model connection failed before a usable response");
-    await refused.catch(() => {});
+    await expect(refused).rejects.toThrow(`The external server at ${down}/v1 could not be reached.`);
     const server = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: null, replies: [{ kind: "stall", chunks: [delta({ content: "partial" })] }] });
     try {
       const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, { recovery: { ...recovery, idleMs: 300 }, retry: { backoffMs: [] } });
@@ -1314,6 +1323,22 @@ describe("external server turns", () => {
       await provider.complete(request(withImage));
       expect(JSON.stringify(seeing.requests.find(entry => entry.path === "/v1/chat/completions")?.body)).toContain("data:image/png;base64,");
     } finally { await seeing.stop(); }
+  });
+
+  test.each<[string, FakeReply]>([
+    ["a 400 about the context size", { kind: "status", status: 400, body: { error: { code: 400, message: "the request exceeds the available context size, try increasing it", type: "exceed_context_size_error" } } }],
+    ["a 404", { kind: "status", status: 404, body: { error: { message: "model not found" } } }],
+  ])("%s with images attached is not taken for an image refusal", async (_label, failure) => {
+    const image = { type: "image" as const, source: { type: "base64" as const, media_type: "image/png" as const, data: png().toString("base64") } };
+    const server = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: null, replies: [failure, textReply("ok")] });
+    try {
+      const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, quick);
+      const withImage = request([{ role: "user", content: [{ type: "text", text: "look" }, image] }]);
+      await expect(provider.complete(withImage)).rejects.toBeInstanceOf(RequestFailure);
+      await provider.complete(withImage);
+      const sent = server.requests.filter(entry => entry.path === "/v1/chat/completions").map(entry => JSON.stringify(entry.body));
+      expect(sent.every(body => body.includes("image_url"))).toBe(true);
+    } finally { await server.stop(); }
   });
 
   test("a server that refuses images with a 400 is asked again without them, with a notice", async () => {

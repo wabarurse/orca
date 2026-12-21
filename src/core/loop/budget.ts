@@ -1,5 +1,6 @@
 import type { MessageParam, Tool as ApiTool } from "@anthropic-ai/sdk/resources/messages";
 import { contextWindow } from "../../api/model";
+import { chatReasoning } from "../../api/think-tags";
 
 export type Measured = { input: number; estimated: number; model: string };
 
@@ -15,6 +16,7 @@ export const estimate = (value: unknown): number => {
   let images = 0;
   const serialized: unknown = JSON.stringify(value, (_key, item: unknown) => {
     if (typeof item === "object" && item !== null && "type" in item && item.type === "image") { images++; return { type: "image" }; }
+    if (chatReasoning(item)) return { type: "thinking" };
     return item;
   });
   const text = typeof serialized === "string" ? serialized : "";
