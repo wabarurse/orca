@@ -63,7 +63,7 @@ orca login openai <account name>             # ChatGPT subscription; add --key f
 orca login gemini <account name>             # Google subscription
 orca login openrouter <account name>         # in the browser; add --key for an API key
 orca login ollama [name] [--url <address>]   # Ollama on this device (default http://localhost:11434)
-orca login external [name] --url <address>   # OpenAI-compatible server (llama.cpp, vLLM, LM Studio); --key for an API key
+orca login external [name] --url <address>   # OpenAI-compatible server (llama.cpp, vLLM, LM Studio); --key, --context <tokens>
 ```
 
 For Google subscriptions, install [Google’s Antigravity CLI](https://antigravity.google/docs/install/) (`agy`). For Ollama, keep it running and give it a context window of at least 64k (`OLLAMA_CONTEXT_LENGTH=64000`).

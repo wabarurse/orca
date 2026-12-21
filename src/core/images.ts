@@ -1,23 +1,13 @@
-import type { ContentBlockParam, ImageBlockParam, MessageParam, TextBlockParam, ToolResultBlockParam } from "@anthropic-ai/sdk/resources/messages";
+import type { ImageBlockParam, MessageParam, TextBlockParam } from "@anthropic-ai/sdk/resources/messages";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { sniffImage, validateImage, type ImageMime } from "../api";
+import { mapImages, sniffImage, validateImage, type ImageMime } from "../api";
 import { fail, ok, paths, type Result } from "../config";
 
 const ID = /^img-[a-f0-9]{16}$/;
 const EXT: Record<ImageMime, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
 export const MAX_REQUEST_IMAGES = 20;
-type ResultItem = Exclude<ToolResultBlockParam["content"], string | undefined>[number];
 
-function mapImages(messages: MessageParam[], image: (block: ImageBlockParam) => ImageBlockParam | TextBlockParam, keep: (block: ContentBlockParam) => boolean): MessageParam[] {
-  const item = (part: ResultItem): ResultItem => part.type === "image" ? image(part) : part;
-  const block = (part: ContentBlockParam): ContentBlockParam => {
-    if (part.type === "image") return image(part);
-    if (part.type === "tool_result" && Array.isArray(part.content)) return { ...part, content: part.content.map(item) };
-    return part;
-  };
-  return messages.map(message => typeof message.content === "string" ? message : { ...message, content: message.content.filter(keep).map(block) });
-}
 
 export async function saveImage(conversation: string, bytes: Uint8Array): Promise<Result<string>> {
   const mime = sniffImage(bytes);

@@ -212,7 +212,7 @@ async function saveExternalServer(request: ExternalLogin, ctx: CommandContext): 
   const key = request.apiKey ? await ctx.secret(`API key for ${id}: `) : ok(null);
   if (!key.ok) return key;
   ctx.write(`Checking the server for ${id}…`);
-  const saved = await saveExternal(request.profile, typed.data, key.data, fetch, ctx.signal);
+  const saved = await saveExternal(request.profile, typed.data, { key: key.data, context: request.context }, fetch, ctx.signal);
   return saved.ok ? ok(`${saved.data.url}, ${String(saved.data.models)} model${saved.data.models === 1 ? "" : "s"}`) : saved;
 }
 
@@ -299,7 +299,7 @@ export const COMMANDS: CoreCommand[] = [
       if (listed.length === 0) return fail("no accounts; login signs in");
       return ok({ title: "accounts: enter selects an account", choices: listed });
     }) },
-  { name: "login", args: "gemini <name> | openai|anthropic [name] [--import|--key] | openrouter [name] [--key] | ollama [name] [--url <address>] | external [name] [--url <address>] [--key]", description: "sign in to Anthropic, OpenAI, Google or OpenRouter, save an Anthropic, OpenAI or OpenRouter API key, or add an Ollama or OpenAI-compatible server", scoped: true, run: loginCommand,
+  { name: "login", args: "gemini <name> | openai|anthropic [name] [--import|--key] | openrouter [name] [--key] | ollama [name] [--url <address>] | external [name] [--url <address>] [--key] [--context <tokens>]", description: "sign in to Anthropic, OpenAI, Google or OpenRouter, save an Anthropic, OpenAI or OpenRouter API key, or add an Ollama or OpenAI-compatible server", scoped: true, run: loginCommand,
     ask: pick(async () => ok({ title: "sign in   (/login <provider> [name])", choices: [
       { value: "anthropic", label: "anthropic ", detail: "claude subscription", current: false },
       { value: "openai", label: "openai    ", detail: "chatgpt / codex subscription", current: false },

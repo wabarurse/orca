@@ -735,7 +735,7 @@ describe("API-key accounts", () => {
     const server = fakeExternal([
       { id: "qwen4-35b-a3b", extra: { meta: { n_ctx: 32768 } } },
       { id: "Qwen/Qwen4-35B-A3B", extra: { max_model_len: 131072 } },
-    ], { key: "sk-local", props: null, reply: [] });
+    ], { key: "sk-local", props: null, replies: [] });
     const warning = "the server runs qwen4-35b-a3b with a 32768-token context, too small for orca's prompt; start it with at least 64000 tokens (llama-server -c 64000, vLLM --max-model-len 64000, or the context length in LM Studio).";
     try {
       const asked: string[] = [];

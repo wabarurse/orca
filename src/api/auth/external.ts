@@ -6,9 +6,10 @@ import { parseProfile, withCredentialLock, writeTokens, type Fetch } from "./oau
 
 export const EXTERNAL_EXAMPLE_URL = "http://localhost:8080/v1";
 
-export type ExternalServer = { url: string; apiKey: string | null };
+export type ExternalServer = { url: string; apiKey: string | null; context: number | null };
 
-const storedServer = z.object({ baseUrl: z.string(), apiKey: apiKey.nullable() });
+const contextSize = z.number().int().positive().max(100_000_000);
+const storedServer = z.object({ baseUrl: z.string(), apiKey: apiKey.nullable(), context: contextSize.nullish() });
 export const externalModelList = z.object({ data: z.array(z.object({ id: z.string() }).loose()) });
 
 export function parseExternalUrl(raw: string): Result<string> {
@@ -27,7 +28,7 @@ export async function readExternal(profile: string): Promise<ExternalServer | nu
   const parsed = storedServer.safeParse(await file.json().catch((): unknown => null));
   if (!parsed.success) return null;
   const url = parseExternalUrl(parsed.data.baseUrl);
-  return url.ok ? { url: url.data, apiKey: parsed.data.apiKey } : null;
+  return url.ok ? { url: url.data, apiKey: parsed.data.apiKey, context: parsed.data.context ?? null } : null;
 }
 
 export const externalHeaders = (server: ExternalServer): Record<string, string> =>
@@ -56,18 +57,25 @@ export async function checkExternal(server: ExternalServer, fetcher: Fetch, sign
   return ok(parsed.data.data.length);
 }
 
-export async function saveExternal(profile: string, raw: string, key: string | null, fetcher: Fetch, signal: AbortSignal | null): Promise<Result<{ url: string; models: number }>> {
+export function parseContext(raw: string): Result<number> {
+  const parsed = contextSize.safeParse(/^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
+  return parsed.success ? ok(parsed.data) : fail(`--context takes a token count, for example 65536 (got ${JSON.stringify(raw)})`);
+}
+
+export type ExternalSettings = { key: string | null; context: number | null };
+
+export async function saveExternal(profile: string, raw: string, settings: ExternalSettings, fetcher: Fetch, signal: AbortSignal | null): Promise<Result<{ url: string; models: number }>> {
   const named = parseProfile(profile);
   if (!named.ok) return named;
   const url = parseExternalUrl(raw);
   if (!url.ok) return fail(`${url.error}; nothing was saved.`);
-  const typedKey = key === null ? null : apiKey.safeParse(key);
+  const typedKey = settings.key === null ? null : apiKey.safeParse(settings.key);
   if (typedKey !== null && !typedKey.success) return fail("the API key must be one line of printable characters; nothing was saved.");
-  const server = { url: url.data, apiKey: typedKey === null ? null : typedKey.data };
+  const server = { url: url.data, apiKey: typedKey === null ? null : typedKey.data, context: settings.context };
   const checked = await checkExternal(server, fetcher, signal);
   if (!checked.ok) return fail(`${checked.error} Nothing was saved.`);
   if (signal?.aborted === true) return fail("login cancelled.");
   const path = apiKeyPath("external", named.data);
-  await withCredentialLock(path, () => writeTokens(path, { baseUrl: server.url, apiKey: server.apiKey }));
+  await withCredentialLock(path, () => writeTokens(path, { baseUrl: server.url, apiKey: server.apiKey, context: server.context }));
   return ok({ url: server.url, models: checked.data });
 }

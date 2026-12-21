@@ -49,10 +49,11 @@ describe("/login arguments", () => {
     [["ollama", "work"], { provider: "ollama", profile: "work", url: null }],
     [["ollama", "--url", "http://127.0.0.1:11500"], { provider: "ollama", profile: "default", url: "http://127.0.0.1:11500" }],
     [["ollama", "work", "--url", "https://gpu.example.com"], { provider: "ollama", profile: "work", url: "https://gpu.example.com" }],
-    [["external"], { provider: "external", profile: "default", url: null, apiKey: false }],
-    [["external", "gpu", "--url", "https://gpu.example.com"], { provider: "external", profile: "gpu", url: "https://gpu.example.com", apiKey: false }],
-    [["external", "gpu", "--key", "--url", "http://localhost:8080/v1"], { provider: "external", profile: "gpu", url: "http://localhost:8080/v1", apiKey: true }],
-    [["external", "--url", "http://localhost:8080", "--key"], { provider: "external", profile: "default", url: "http://localhost:8080", apiKey: true }],
+    [["external"], { provider: "external", profile: "default", url: null, apiKey: false, context: null }],
+    [["external", "gpu", "--url", "https://gpu.example.com"], { provider: "external", profile: "gpu", url: "https://gpu.example.com", apiKey: false, context: null }],
+    [["external", "gpu", "--key", "--url", "http://localhost:8080/v1"], { provider: "external", profile: "gpu", url: "http://localhost:8080/v1", apiKey: true, context: null }],
+    [["external", "--url", "http://localhost:8080", "--key"], { provider: "external", profile: "default", url: "http://localhost:8080", apiKey: true, context: null }],
+    [["external", "gpu", "--url", "http://localhost:8080", "--context", "65536"], { provider: "external", profile: "gpu", url: "http://localhost:8080", apiKey: false, context: 65536 }],
   ];
   const refused = [[], ["google", "work"],
     ["gemini"], ["gemini", "--key"], ["gemini", "work", "--import"], ["antigravity", "work"], ["claude", "work"], ["codex", "work"],
@@ -60,7 +61,8 @@ describe("/login arguments", () => {
     ["openrouter", "--import"], ["openrouter", "work", "--import"], ["gemini", "work", "--key"], ["openai", "work", "--key", "sk-x"], ["openrouter", "../work"], ["openai", "env"], ["anthropic", "../work", "--key"],
     ["ollama", "--key"], ["ollama", "work", "--import"], ["ollama", "work", "--url"], ["ollama", "--url", " "], ["ollama", "../work"], ["ollama", "work", "--url", "http://localhost:1", "extra"],
     ["external", "gpu", "--url"], ["external", "--url", " "], ["external", "gpu", "--import"], ["external", "gpu", "--key", "--key"],
-    ["external", "../gpu"], ["external", "gpu", "--url", "http://localhost:1", "--url", "http://localhost:2"], ["external", "gpu", "--url", "http://localhost:1", "extra"]];
+    ["external", "../gpu"], ["external", "gpu", "--url", "http://localhost:1", "--url", "http://localhost:2"], ["external", "gpu", "--url", "http://localhost:1", "extra"],
+    ["external", "gpu", "--context"], ["external", "gpu", "--context", "64k"], ["external", "gpu", "--context", "0"], ["external", "gpu", "--context", "1", "--context", "2"]];
 
   test.each(accepted)("parseLogin accepts a named or default account: %p", (args, data) => {
     expect(parseLogin(args)).toEqual({ ok: true, data });
@@ -1319,13 +1321,13 @@ describe("external server accounts", () => {
   });
 
   test("login checks GET {base}/models once, stores the base privately and lists it as external:<name>; logout removes it", async () => {
-    const server = fakeExternal([{ id: "qwen", extra: {} }], { key: null, props: null, reply: [] });
+    const server = fakeExternal([{ id: "qwen", extra: {} }], { key: null, props: null, replies: [] });
     try {
-      expect(await saveExternal("gpu", server.url, null, fetch, null)).toEqual(ok({ url: `${server.url}/v1`, models: 1 }));
+      expect(await saveExternal("gpu", server.url, { key: null, context: null }, fetch, null)).toEqual(ok({ url: `${server.url}/v1`, models: 1 }));
       expect(server.requests.map(request => `${request.method} ${request.path} ${String(request.authorization)}`)).toEqual(["GET /v1/models null"]);
       expect(statSync(apiKeyPath("external", "gpu")).mode & 0o777).toBe(0o600);
-      expect(JSON.parse(readFileSync(apiKeyPath("external", "gpu"), "utf8"))).toEqual({ baseUrl: `${server.url}/v1`, apiKey: null });
-      expect(await readExternal("gpu")).toEqual({ url: `${server.url}/v1`, apiKey: null });
+      expect(JSON.parse(readFileSync(apiKeyPath("external", "gpu"), "utf8"))).toEqual({ baseUrl: `${server.url}/v1`, apiKey: null, context: null });
+      expect(await readExternal("gpu")).toEqual({ url: `${server.url}/v1`, apiKey: null, context: null });
       expect((await accounts({ provider: "external", profile: "gpu" })).map(account => [account.id, account.ok, account.active, account.source]))
         .toEqual([["external:gpu", true, true, `external (${server.url}/v1)`]]);
       const loaded = await loadProvider("external", { profile: "gpu" });
@@ -1337,13 +1339,13 @@ describe("external server accounts", () => {
   });
 
   test("an optional API key is sent as Bearer: a server that wants one refuses the login without it and accepts it with it", async () => {
-    const server = fakeExternal([{ id: "qwen", extra: {} }], { key: "sk-local", props: null, reply: [] });
+    const server = fakeExternal([{ id: "qwen", extra: {} }], { key: "sk-local", props: null, replies: [] });
     try {
-      expect(await saveExternal("gpu", `${server.url}/v1`, null, fetch, null)).toEqual(fail(`${server.url}/v1 needs an API key (HTTP 401); add --key. Nothing was saved.`));
-      expect(await saveExternal("gpu", `${server.url}/v1`, "sk-wrong", fetch, null)).toEqual(fail(`${server.url}/v1 rejected the API key (HTTP 401). Nothing was saved.`));
+      expect(await saveExternal("gpu", `${server.url}/v1`, { key: null, context: null }, fetch, null)).toEqual(fail(`${server.url}/v1 needs an API key (HTTP 401); add --key. Nothing was saved.`));
+      expect(await saveExternal("gpu", `${server.url}/v1`, { key: "sk-wrong", context: null }, fetch, null)).toEqual(fail(`${server.url}/v1 rejected the API key (HTTP 401). Nothing was saved.`));
       expect(existsSync(apiKeyPath("external", "gpu"))).toBe(false);
-      expect(await saveExternal("gpu", `${server.url}/v1`, "sk-local", fetch, null)).toEqual(ok({ url: `${server.url}/v1`, models: 1 }));
-      expect(await readExternal("gpu")).toEqual({ url: `${server.url}/v1`, apiKey: "sk-local" });
+      expect(await saveExternal("gpu", `${server.url}/v1`, { key: "sk-local", context: null }, fetch, null)).toEqual(ok({ url: `${server.url}/v1`, models: 1 }));
+      expect(await readExternal("gpu")).toEqual({ url: `${server.url}/v1`, apiKey: "sk-local", context: null });
       expect(server.requests.map(request => request.authorization)).toEqual([null, "Bearer sk-wrong", "Bearer sk-local"]);
     } finally {
       await server.stop();
@@ -1351,20 +1353,32 @@ describe("external server accounts", () => {
     }
   });
 
+  test("--context is stored with the server and read back", async () => {
+    const server = fakeExternal([{ id: "qwen", extra: {} }], { key: null, props: null, replies: [] });
+    try {
+      expect((await saveExternal("ctx", server.url, { key: null, context: 131072 }, fetch, null)).ok).toBe(true);
+      expect(JSON.parse(readFileSync(apiKeyPath("external", "ctx"), "utf8"))).toEqual({ baseUrl: `${server.url}/v1`, apiKey: null, context: 131072 });
+      expect(await readExternal("ctx")).toEqual({ url: `${server.url}/v1`, apiKey: null, context: 131072 });
+    } finally {
+      await server.stop();
+      await forgetApiKey("external", "ctx");
+    }
+  });
+
   test("login refuses, saving nothing, when no server answers, it is not OpenAI-compatible or plain http leaves this device", async () => {
     const down = await closedPort();
-    const refused = await saveExternal("gpu", down, null, fetch, null);
+    const refused = await saveExternal("gpu", down, { key: null, context: null }, fetch, null);
     expect(refused.ok).toBe(false);
     if (!refused.ok) {
       expect(refused.error).toStartWith(`no server answered at ${down}/v1`);
       expect(refused.error).toEndWith("Nothing was saved.");
     }
     const notOpenAI = async (): Promise<Response> => Response.json({ models: [] });
-    expect(await saveExternal("gpu", "http://localhost:8080", null, notOpenAI, null))
+    expect(await saveExternal("gpu", "http://localhost:8080", { key: null, context: null }, notOpenAI, null))
       .toEqual(fail("http://localhost:8080/v1/models did not answer like an OpenAI-compatible server; check the address. Nothing was saved."));
     let asked = false;
     const never = async (): Promise<Response> => { asked = true; return Response.json({ data: [] }); };
-    expect(await saveExternal("gpu", "http://gpu.example.com:8080/v1", null, never, null)).toEqual(fail(`${remoteHttp}; nothing was saved.`));
+    expect(await saveExternal("gpu", "http://gpu.example.com:8080/v1", { key: null, context: null }, never, null)).toEqual(fail(`${remoteHttp}; nothing was saved.`));
     expect(asked).toBe(false);
     expect(existsSync(apiKeyPath("external", "gpu"))).toBe(false);
     expect(await accounts()).toEqual([]);

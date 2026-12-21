@@ -2,15 +2,16 @@ import { fail, ok, type Result } from "../../config";
 import { importClaudeCode, loginClaude } from "./claude";
 import { importCodex, loginCodex } from "./codex";
 import { loginOpenRouter } from "./api-keys";
+import { parseContext } from "./external";
 import { parseProfile, type LoginOptions } from "./oauth";
 
-export const LOGIN_USAGE = "usage: login gemini <name> | login openai|anthropic [name] [--import|--key] | login openrouter [name] [--key] | login ollama [name] [--url <address>] | login external [name] [--url <address>] [--key]";
+export const LOGIN_USAGE = "usage: login gemini <name> | login openai|anthropic [name] [--import|--key] | login openrouter [name] [--key] | login ollama [name] [--url <address>] | login external [name] [--url <address>] [--key] [--context <tokens>]";
 export const DEFAULT_PROFILE = "default";
 
 type ProfileLogin = { provider: "anthropic" | "openai" | "openrouter"; profile: string; imported: boolean };
 export type KeyLogin = { provider: "anthropic" | "openai" | "openrouter"; profile: string; apiKey: true };
 export type OllamaLogin = { provider: "ollama"; profile: string; url: string | null };
-export type ExternalLogin = { provider: "external"; profile: string; url: string | null; apiKey: boolean };
+export type ExternalLogin = { provider: "external"; profile: string; url: string | null; apiKey: boolean; context: number | null };
 export type LoginRequest = ProfileLogin | KeyLogin | OllamaLogin | ExternalLogin | { provider: "gemini"; profile: string };
 
 function parseOllamaLogin(args: string[]): Result<OllamaLogin> {
@@ -31,16 +32,20 @@ function parseExternalLogin(args: string[]): Result<ExternalLogin> {
   const profile = parseProfile(named ? first : DEFAULT_PROFILE);
   if (!profile.ok) return profile;
   const flags = named ? after : args;
-  let url: string | null = null, apiKey = false;
+  const given = new Map<string, string>();
+  let apiKey = false;
   for (let at = 0; at < flags.length; at++) {
-    const flag = flags[at];
+    const flag = flags[at] ?? "";
     if (flag === "--key" && !apiKey) { apiKey = true; continue; }
     const value = flags[at + 1];
-    if (flag !== "--url" || url !== null || value === undefined || value.trim() === "") return fail(LOGIN_USAGE);
-    url = value;
+    if (!["--url", "--context"].includes(flag) || given.has(flag) || value === undefined || value.trim() === "") return fail(LOGIN_USAGE);
+    given.set(flag, value);
     at++;
   }
-  return ok({ provider: "external", profile: profile.data, url, apiKey });
+  const typed = given.get("--context");
+  const context = typed === undefined ? ok(null) : parseContext(typed);
+  if (!context.ok) return context;
+  return ok({ provider: "external", profile: profile.data, url: given.get("--url") ?? null, apiKey, context: context.data });
 }
 
 function parseFlag(provider: LoginRequest["provider"], flag: string | undefined): "browser" | "import" | "key" | null {
