@@ -149,6 +149,40 @@ for await (const line of console) {
       t.app.stop();
     });
 
+    test("Ctrl+V attaches clipboard images, Ctrl+X removes the last one, and sending clears them; take back keeps both sides' images", async () => {
+      const gif = (width: number): string => { const b = Buffer.alloc(14); b.write("GIF89a", 0, "latin1"); b.writeUInt16LE(width, 6); b.writeUInt16LE(1, 8); return b.toString("base64"); };
+      let bytes = "";
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-images-")));
+      t.app["deps"].clipboard = async () => bytes.length === 0 ? { ok: false, error: "clipboard is empty." } : { ok: true, data: Buffer.from(bytes, "base64") };
+      await t.press({ name: "x", ctrl: true });
+      expect(await t.shows("no image attached")).toContain("no image attached");
+      bytes = gif(1);
+      await t.press({ name: "v", ctrl: true });
+      expect(await t.shows("image attached (1)")).toContain("image attached (1)");
+      expect(t.text()).toContain("1 image attached · ctrl+x remove");
+      bytes = gif(2);
+      await t.press({ name: "v", ctrl: true });
+      expect(await t.shows("image attached (2)")).toContain("image attached (2)");
+      expect(t.text()).toContain("2 images attached · ctrl+x remove");
+      await t.press({ name: "x", ctrl: true });
+      expect(await t.shows("image removed (1 left)")).toContain("image removed (1 left)");
+      const kept = t.app["images"];
+      expect(kept.length).toBe(1);
+      await t.type("hi");
+      await t.press({ name: "enter" });
+      const id = t.app.conversationId();
+      const queued = await pending(id, "orchestrator");
+      expect(queued.map(item => item.message.text)).toEqual(["hi"]);
+      expect(queued.map(item => item.message.images)).toEqual([kept]);
+      expect(t.app["images"]).toEqual([]);
+      expect(t.text()).not.toContain("attached");
+      await t.press({ name: "escape" });
+      expect(t.app["images"]).toEqual(kept);
+      expect(t.text()).toContain("› hi");
+      expect((await pending(id, "orchestrator")).map(item => item.message.text)).toEqual([]);
+      t.app.stop();
+    });
+
     test("when the daemon's plugin set changes (orca reload after a plugin update), the open TUI reloads that plugin's commands and tabs by itself", async () => {
       registerBuiltins([]);
       const dir = join(paths.plugins, "glow");
