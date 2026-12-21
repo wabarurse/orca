@@ -24,7 +24,7 @@ import { openTranscript, type Transcript } from "../transcript";
 import { paired, pairResults } from "../transcript/pairs";
 import type { AgentEvent, Span, SpanKind } from "../types";
 import { type AgentSetup, createAgent, type Resolved, type RunResult } from "./agent";
-import { requireFits, type Window } from "./budget";
+import { budget, requireFits, type Window } from "./budget";
 import { emptyHooks, type LoopHooks } from "./hooks";
 import { RollingCompactor, rollingCut } from "./rolling";
 
@@ -440,5 +440,24 @@ describe("preparing a request", () => {
   test("a context that does not fit an assumed window says no window is known for the model, and a known window says nothing about it", () => {
     expect(blocked("acme/unsized")).toEndWith("The transcript is unchanged. No context window is known for the model \"acme/unsized\", so 128000 tokens were assumed.");
     expect(blocked("claude-opus-4-6")).toEndWith("choose a larger model or compact. The transcript is unchanged.");
+  });
+});
+
+describe("the context estimate", () => {
+  const window: Window = { model: "external:qwen", system: "sys", tools: [], contextLimit: 64000, measured: null };
+  const withThinking = (provider: string): MessageParam[] => [
+    { role: "user", content: "go" },
+    { role: "assistant", content: [{ type: "thinking", thinking: "x".repeat(300_000), signature: JSON.stringify({ provider }) }, { type: "text", text: "done" }] },
+  ];
+  const plain: MessageParam[] = [{ role: "user", content: "go" }, { role: "assistant", content: [{ type: "text", text: "done" }] }];
+
+  test.each(["external", "ollama", "openrouter"])("reasoning from %s is never resent, so it adds nothing to the estimate", provider => {
+    expect(budget(window, withThinking(provider)) - budget(window, plain)).toBeLessThan(20);
+    expect(() => { requireFits(window, withThinking(provider), "model request"); }).not.toThrow();
+  });
+
+  test.each([JSON.stringify({ provider: "codex", id: "rs_1", encrypted_content: "e" }), "EqQBCkgIARABGAIiQL"])("resent reasoning (codex or Anthropic signature %p) still counts", signature => {
+    const messages: MessageParam[] = [{ role: "user", content: "go" }, { role: "assistant", content: [{ type: "thinking", thinking: "x".repeat(300_000), signature }] }];
+    expect(budget(window, messages) - budget(window, plain)).toBeGreaterThan(90_000);
   });
 });

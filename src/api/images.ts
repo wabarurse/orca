@@ -1,6 +1,18 @@
 import { inflateSync } from "node:zlib";
-import type { ImageBlockParam } from "@anthropic-ai/sdk/resources/messages";
+import type { ContentBlockParam, ImageBlockParam, MessageParam, TextBlockParam, ToolResultBlockParam } from "@anthropic-ai/sdk/resources/messages";
 import { errorMessage, fail, ok, type Result } from "../config";
+
+type ResultItem = Exclude<ToolResultBlockParam["content"], string | undefined>[number];
+
+export function mapImages(messages: MessageParam[], image: (block: ImageBlockParam) => ImageBlockParam | TextBlockParam, keep: (block: ContentBlockParam) => boolean): MessageParam[] {
+  const item = (part: ResultItem): ResultItem => part.type === "image" ? image(part) : part;
+  const block = (part: ContentBlockParam): ContentBlockParam => {
+    if (part.type === "image") return image(part);
+    if (part.type === "tool_result" && Array.isArray(part.content)) return { ...part, content: part.content.map(item) };
+    return part;
+  };
+  return messages.map(message => typeof message.content === "string" ? message : { ...message, content: message.content.filter(keep).map(block) });
+}
 
 export const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
 const MAX_PIXELS = 4096 * 4096;

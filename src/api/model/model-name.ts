@@ -19,7 +19,7 @@ export function listedForm(model: string): string {
     case "openrouter": return model.replace(ROUTING_SUFFIX, "");
     case "ollama": return model.slice(OLLAMA_PREFIX.length).includes(":") ? model : `${model}:latest`;
     case "openai": return FINE_TUNE.exec(model)?.[1] ?? model;
-    case "anthropic": return model;
+    case "anthropic": case "external": return model;
   }
 }
 

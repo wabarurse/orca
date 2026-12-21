@@ -131,15 +131,26 @@ What the core is:
   `.runtime/auth/api-keys/<provider>/`, checked once on save). `orca login openrouter <name>` gets that key through
   OpenRouter's OAuth PKCE flow (`loginOpenRouter`, sharing `loginOAuth`'s callback server; it overwrites the same
   file). All share `/accounts`, `/model` and the
-  per-provider selection in config.toml (`account`, `openaiAccount`, `openrouterAccount`, `ollamaAccount`). The model
-  picks the provider (`providerFor`): `ollama:*` Ollama, `claude*` Anthropic, ids with a `/` OpenRouter, the rest
-  OpenAI. Anthropic keys use the native Messages client, OpenAI keys the Responses API on api.openai.com, OpenRouter
-  and Ollama the one Chat Completions client (`chatCompletions` in `src/api/openrouter.ts`, given a base URL).
+  per-provider selection in config.toml (`account`, `openaiAccount`, `openrouterAccount`, `ollamaAccount`, `externalAccount`). The model
+  picks the provider (`providerFor`): `ollama:*` Ollama, `external:*` the external server, `claude*` Anthropic, ids with a `/` OpenRouter, the rest
+  OpenAI. Anthropic keys use the native Messages client, OpenAI keys the Responses API on api.openai.com, OpenRouter,
+  Ollama and external servers the one Chat Completions client (`chatCompletions` in `src/api/openrouter.ts`, given a base URL).
   `orca login ollama <name> [--url]` (`src/api/auth/ollama.ts`) stores only the server address (same folder, 0600,
   http only for loopback hosts), checked once with `/api/tags`; `/model` lists the server's models live
   (`src/api/ollama.ts`: `/api/tags`, `/api/show` capabilities, tool-less models hidden). Ollama's OpenAI endpoint
   cannot set `num_ctx`, so login and `/model` warn when `/api/ps` or the model's `num_ctx` shows (or cannot show) a
-  context under 64k and suggest `OLLAMA_CONTEXT_LENGTH`.
+  context under 64k and suggest `OLLAMA_CONTEXT_LENGTH`. `orca login external <name> --url <base> [--key]`
+  (`src/api/auth/external.ts`) adds any OpenAI-compatible server (llama-server, vLLM, LM Studio): the base is
+  normalised to end in `/v1` (same http rule), stored with an optional Bearer key, checked once with `GET {base}/models`;
+  `src/api/external.ts` lists `{base}/models` live as `external:<id>` and reads the context from `max_model_len`
+  (vLLM), `meta.n_ctx` or `context_length`, else llama-server's `/props` `n_ctx` (`--context` on login overrides it);
+  login and `/model` warn when it is unknown or under 64k. Requests add `cache_prompt: true`, split a leading (or
+  template-opened) `<think>` block out of the answer (`src/api/think-tags.ts`; `reasoning_content`/`reasoning` deltas
+  become thinking blocks for every Chat Completions provider, signed `{"provider": ...}` so the Anthropic client drops
+  them and `estimate` in `src/core/loop/budget.ts` skips them, since they are never resent), allow 5 idle minutes and
+  30 total, and retry 5xx/connection failures with backoff up to 30 s. Images go only to a model whose server reports
+  vision (`/props` `modalities.vision` or `capabilities`); unknown ones are tried and asked again without images
+  after a 400 that mentions images.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% (~50k verbatim tail). Everything compaction replaces is archived in `archive.sqlite`; `memory search`
   finds it. Bubbles share memory nodes, notebook pages, behavior lines and plugin switches.

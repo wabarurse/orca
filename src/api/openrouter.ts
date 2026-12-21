@@ -8,6 +8,7 @@ import { OPENROUTER_BASE_URL } from "./auth/api-keys";
 import { providerRequest, type RecoveryPolicy, type RetryOptions } from "./errors";
 import { validatedBase64 } from "./images";
 import { rememberCatalogLimits } from "./model";
+import { thinkSplit } from "./think-tags";
 import type { CompleteRequest, Provider, Turn } from "./provider";
 
 function imagePart(block: ImageBlockParam): Result<ChatCompletionContentPart> {
@@ -65,7 +66,8 @@ const toolDelta = z.object({
 });
 const chunkShape = z.object({
   choices: z.array(z.object({
-    delta: z.object({ content: z.string().nullish(), refusal: z.string().nullish(), tool_calls: z.array(toolDelta).nullish() }).nullish(),
+    delta: z.object({ content: z.string().nullish(), refusal: z.string().nullish(), reasoning_content: z.string().nullish(), reasoning: z.string().nullish(),
+      tool_calls: z.array(toolDelta).nullish() }).nullish(),
     finish_reason: z.string().nullish(),
   })).nullish(),
   usage: z.object({
@@ -73,7 +75,7 @@ const chunkShape = z.object({
     completion_tokens: z.number().int().nonnegative(),
     prompt_tokens_details: z.object({ cached_tokens: z.number().int().nonnegative().nullish() }).nullish(),
     completion_tokens_details: z.object({ reasoning_tokens: z.number().int().nonnegative().nullish() }).nullish(),
-  }).nullish(),
+  }).nullish().catch(null),
   error: z.object({ message: z.string() }).nullish(),
 });
 const toolInput = z.record(z.string(), z.unknown());
@@ -99,9 +101,24 @@ function toolUses(label: string, calls: Map<number, Call>): Result<Turn["content
   return ok(blocks);
 }
 
-export async function readChatStream(label: string, stream: AsyncIterable<unknown>, onText: (text: string) => void, started: () => void): Promise<Turn> {
+type ToolDelta = z.infer<typeof toolDelta>;
+
+function addToolDeltas(calls: Map<number, Call>, updates: ToolDelta[]): void {
+  for (const [position, update] of updates.entries()) {
+    const index = update.index ?? position;
+    const call = calls.get(index) ?? { id: "", name: "", args: "" };
+    const id = update.id ?? "", name = update.function?.name ?? "";
+    if (call.id === "" && id !== "") call.id = id;
+    if (call.name === "" && name !== "") call.name = name;
+    call.args += update.function?.arguments ?? "";
+    calls.set(index, call);
+  }
+}
+
+export async function readChatStream(label: string, stream: AsyncIterable<unknown>, onText: (text: string) => void, started: () => void, thinkTags = false): Promise<Turn> {
   const calls = new Map<number, Call>();
-  let text = "", refusal = "", finish: string | null = null, problem: string | null = null;
+  const answer = thinkSplit(thinkTags, onText);
+  let reasoning = "", refusal = "", finish: string | null = null, problem: string | null = null;
   let usage: Turn["usage"];
   for await (const raw of stream) {
     started();
@@ -119,19 +136,16 @@ export async function readChatStream(label: string, stream: AsyncIterable<unknow
     if (choice.finish_reason !== null && choice.finish_reason !== undefined) finish = choice.finish_reason;
     const delta = choice.delta;
     if (delta === null || delta === undefined) continue;
-    if (typeof delta.content === "string" && delta.content !== "") { text += delta.content; onText(delta.content); }
+    reasoning += [delta.reasoning_content, delta.reasoning].find(part => typeof part === "string" && part !== "") ?? "";
+    if (typeof delta.content === "string" && delta.content !== "") answer.feed(delta.content);
     if (typeof delta.refusal === "string" && delta.refusal !== "") { refusal += delta.refusal; onText(delta.refusal); }
-    for (const [position, update] of (delta.tool_calls ?? []).entries()) {
-      const index = update.index ?? position;
-      const call = calls.get(index) ?? { id: "", name: "", args: "" };
-      const id = update.id ?? "", name = update.function?.name ?? "";
-      if (call.id === "" && id !== "") call.id = id;
-      if (call.name === "" && name !== "") call.name = name;
-      call.args += update.function?.arguments ?? "";
-      calls.set(index, call);
-    }
+    addToolDeltas(calls, delta.tool_calls ?? []);
   }
+  answer.end();
+  const thinking = [reasoning.trim(), answer.thinking()].filter(part => part !== "").join("\n\n");
+  const text = answer.text();
   const content: Turn["content"] = [];
+  if (thinking !== "") content.push({ type: "thinking", thinking, signature: JSON.stringify({ provider: label }) });
   if (text !== "") content.push({ type: "text", text, citations: null });
   if (refusal !== "") content.push({ type: "text", text: refusal, citations: null });
   if (problem !== null) return failed(content, problem, usage);
@@ -159,7 +173,8 @@ const modelList = z.object({
 const outputLimits = new Map<string, number>();
 
 type Options = { recovery: RecoveryPolicy; retry: Pick<RetryOptions, "backoffMs"> | null };
-export type ChatEndpoint = { name: ProviderName; baseURL: string; apiKey: string; wireModel: (model: string) => string; models: (client: OpenAI) => Promise<string[]> };
+export type ChatEndpoint = { name: ProviderName; baseURL: string; apiKey: string; wireModel: (model: string) => string; models: (client: OpenAI) => Promise<string[]>;
+  thinkTags: boolean; extraBody: Record<string, unknown> };
 
 export function chatCompletions(endpoint: ChatEndpoint, options: Options): Provider {
   const client = new OpenAI({ apiKey: endpoint.apiKey, baseURL: endpoint.baseURL, adminAPIKey: null, organization: null, project: null,
@@ -178,12 +193,13 @@ export function chatCompletions(endpoint: ChatEndpoint, options: Options): Provi
         model: endpoint.wireModel(req.model), messages: messages.data, stream: true, stream_options: { include_usage: true },
         max_tokens: cap !== undefined && cap > 0 ? Math.min(req.maxTokens, cap) : req.maxTokens,
         ...(tools.length > 0 ? { tools } : {}),
+        ...endpoint.extraBody,
       };
       return providerRequest(options.recovery, async (started, scope) => {
         const active = scope === undefined ? client
           : client.withOptions({ fetch: (url, init) => scope.fetch(url, { ...init, signal: scope.signal }), maxRetries: 0, logLevel: "off" });
         const stream = await active.chat.completions.create(body, { signal: scope?.signal ?? req.signal, maxRetries: 0 });
-        return readChatStream(endpoint.name, stream, req.onText, started);
+        return readChatStream(endpoint.name, stream, req.onText, started, endpoint.thinkTags);
       }, { signal: req.signal, what: endpoint.name, model: req.model, notice: req.onNotice, ...(options.retry ?? {}) });
     },
     models: () => endpoint.models(client),
@@ -191,7 +207,7 @@ export function chatCompletions(endpoint: ChatEndpoint, options: Options): Provi
 }
 
 export function openrouter(key: string, options: Options): Provider {
-  return chatCompletions({ name: "openrouter", baseURL: OPENROUTER_BASE_URL, apiKey: key, wireModel: model => model, async models(client) {
+  return chatCompletions({ name: "openrouter", baseURL: OPENROUTER_BASE_URL, apiKey: key, wireModel: model => model, thinkTags: false, extraBody: {}, async models(client) {
     const response = await client.get<unknown>("/models", { query: { supported_parameters: "tools" }, signal: AbortSignal.timeout(15_000) });
     const listed = modelList.safeParse(response);
     if (!listed.success) throw new Error("openrouter returned an invalid model list.");

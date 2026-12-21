@@ -73,6 +73,10 @@ const GUIDANCE = `How to use it as an agent:
   defaults to default. Select either with orca accounts <provider>:<name>.
 - orca login ollama [name] [--url <address>] adds the Ollama server on this device (default http://localhost:11434;
   plain http only for localhost). orca accounts ollama:<name> selects it and orca model lists the installed models.
+- orca login external [name] --url <address> [--key] [--context <tokens>] adds an OpenAI-compatible server (llama.cpp
+  llama-server, vLLM, LM Studio), for example http://localhost:8080/v1 (/v1 is added when missing; plain http only for
+  localhost). --key asks for an optional API key on the terminal; --context sets the context window when the server
+  does not report it. orca accounts external:<name> selects it; its models are external:<id>.
 - Do not start the TUI (orca or orca start): it needs the user's terminal. orca -p runs a headless task and may
   spend model usage; use it only when asked.
 - The system prompt: orca's built-in prompt (the environment only), then the user's ~/.orca/system-prompt.md, then

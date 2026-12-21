@@ -137,12 +137,12 @@ function completedTurn(message: Message): Turn {
       : message.stop_reason === "end_turn" || message.stop_reason === "stop_sequence" ? "end" : "error" };
 }
 
-const codexSignature = z.object({ provider: z.literal("codex") });
+const foreignSignature = z.object({ provider: z.string() });
 function foreignReasoning(block: ThinkingBlockParam): boolean {
   let signature: unknown;
   try { signature = JSON.parse(block.signature); }
   catch { return false; }
-  return codexSignature.safeParse(signature).success;
+  return foreignSignature.safeParse(signature).success;
 }
 const blankText = (block: MessageParam["content"][number]) => typeof block !== "string" && block.type === "text" && block.text.trim() === "";
 const reasoningOnly = (message: MessageParam) => message.role === "assistant" && typeof message.content !== "string"
