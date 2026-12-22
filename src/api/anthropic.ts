@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { asRecord } from "../config";
 import { exhaustedQuota, providerRequest, type RecoveryPolicy, type RequestScope, type RetryOptions } from "./errors";
 import { validatedBase64 } from "./images";
 import { boundedSearchResponse, SEARCH_INSTRUCTIONS, searchPrompt } from "./search";
@@ -46,6 +47,11 @@ export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolic
             ...(req.settings?.fast === true && req.model !== "claude-opus-5-5" ? { headers: { "anthropic-beta": fastBetas } } : {}) });
           stream.on("streamEvent", event => { observe(event.type, started, trace.firstToken); });
           stream.on("text", req.onText);
+          const onToolUse = req.onToolUse;
+          if (onToolUse !== undefined) stream.on("contentBlock", block => {
+            const input = block.type === "tool_use" && !Array.isArray(block.input) ? asRecord(block.input) : null;
+            if (block.type === "tool_use" && input !== null) onToolUse({ id: block.id, name: block.name, input });
+          });
           const message = await stream.finalMessage();
           return completedTurn(message);
         };

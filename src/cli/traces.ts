@@ -1,6 +1,7 @@
+import { batchingText, readBatching } from "./trace-batching";
 import { migrateLocked, migrationPending, migrationProblem, paths, waitForTraceLock, type MigrationReport, type MigrationTotals } from "../config";
 
-export const TRACES_USAGE = "orca traces [path|migrate [--dry-run] [--json]]";
+export const TRACES_USAGE = "orca traces [path|migrate [--dry-run] [--json]|batching [--json]]";
 
 const MIGRATE_WAIT_MS = 600_000;
 
@@ -26,6 +27,13 @@ export async function runTraces(args: string[], out: (text: string) => void, err
     if (problem !== null) err(`orca: usage.jsonl is not migrated (${problem}); run orca traces migrate\n`);
     else if (migrationPending()) err(`orca: ${paths.legacyUsage} is not migrated yet; it moves on the next trace write or with orca traces migrate\n`);
     out(`${paths.traces}\n`);
+    return 0;
+  }
+  if (action === "batching") {
+    const unknown = args.slice(1).find(arg => arg !== "--json");
+    if (unknown !== undefined) { err(`orca: unknown flag ${unknown}\nusage: ${TRACES_USAGE}\n`); return 2; }
+    const rows = await readBatching(paths.traces);
+    out(args.includes("--json") ? JSON.stringify(rows, null, 2) + "\n" : batchingText(rows));
     return 0;
   }
   if (action !== "migrate") { err(`orca: unknown traces action ${action}\nusage: ${TRACES_USAGE}\n`); return 2; }

@@ -8,7 +8,7 @@ import type { AgentEvent, ToolCall } from "../types";
 import { afterTool, beforeTool, type LoopHooks } from "./hooks";
 
 type ToolModel = Pick<ToolContext, "model" | "provider" | "settings">;
-type Outcome = { ok: boolean; content: ToolResult };
+export type Outcome = { ok: boolean; content: ToolResult };
 
 const SAVED = /\[full output: /;
 const TRUNCATED = /\[full output: |\[output limit reached|saved output is incomplete\]|\[cut here: lines /;

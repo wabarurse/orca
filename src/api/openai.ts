@@ -10,7 +10,7 @@ import { z } from "zod";
 import type { FunctionTool, ResponseCreateParamsStreaming, ResponseFunctionCallOutputItem, ResponseOutputItemDoneEvent, ResponseCompletedEvent, ResponseInputItem, ResponseOutputItem, ResponseOutputMessage, ResponseStreamEvent } from "openai/resources/responses/responses";
 import type { ContentBlock, ContentBlockParam, MessageParam, Tool as ApiTool } from "@anthropic-ai/sdk/resources/messages";
 import type { codexCredentials, CodexTokens } from "./auth";
-import type { Provider, Turn } from "./provider";
+import { streamedToolUse, type Provider, type StreamedToolUse, type Turn } from "./provider";
 import { rememberCatalogLimits } from "./model";
 import { codexCatalogEfforts, codexCatalogFast, rememberCatalogEfforts, rememberCatalogFast } from "./model";
 import { fail, ok, type Result } from "../config";
@@ -196,7 +196,7 @@ function responsesProvider(auth: ResponsesAuth, options: { recovery?: RecoveryPo
           return active.post<Stream<ResponseStreamEvent>>("/responses", { body, stream: true, signal, maxRetries: 0, headers: { "session-id": cacheKey, "thread-id": cacheKey } });
         }, signal, allowRefresh);
         let usage: Turn["usage"];
-        const completed = await completedOutput(observed(stream, started, trace.firstToken), req.onText, false, value => { usage = value; }, scope !== undefined);
+        const completed = await completedOutput(observed(stream, started, trace.firstToken), req.onText, false, value => { usage = value; }, scope !== undefined, req.onToolUse);
         if (!completed.ok) throw completed.error;
         const output = completed.data;
         const content = fromResponses(output), completion = summaryCompletion(output);
@@ -279,14 +279,20 @@ async function* observed<T extends { type: string }>(stream: AsyncIterable<T>, s
 
 const FAILED_EVENTS = new Set(["response.failed", "response.incomplete", "error"]);
 type Output = Result<ResponseOutputItem[], unknown>;
-async function completedOutput(stream: AsyncIterable<CodexStreamEvent>, onText: (text: string) => void, strict = false, onUsage?: (usage: NonNullable<Turn["usage"]>) => void, drain = false): Promise<Output> {
+async function completedOutput(stream: AsyncIterable<CodexStreamEvent>, onText: (text: string) => void, strict = false, onUsage?: (usage: NonNullable<Turn["usage"]>) => void, drain = false, onToolUse?: (call: StreamedToolUse) => void): Promise<Output> {
   let completed: ResponseOutputItem[] | undefined;
   const doneItems = new Map<number, ResponseOutputItem>();
+  let finished = 0;
   for await (const event of stream) {
     if (event.type === "response.output_text.delta") onText(event.delta);
     else if (event.type === "response.output_item.done") {
       const recorded = recordOutputItem(event, doneItems, strict);
       if (!recorded.ok) return recorded;
+      for (let item = doneItems.get(finished); item !== undefined; item = doneItems.get(finished)) {
+        finished++;
+        const call = finishedCall(item);
+        if (call !== null) onToolUse?.(call);
+      }
     }
     else if (event.type === "response.completed" || event.type === "response.done") {
       const output = completedEventOutput(event, doneItems, strict, onUsage);
@@ -303,6 +309,11 @@ async function completedOutput(stream: AsyncIterable<CodexStreamEvent>, onText: 
   if (completed !== undefined) return ok(completed);
   if (strict) return fail(new SearchError("incomplete"));
   return fail(new Error("codex stream ended before the response completed."));
+}
+function finishedCall(item: ResponseOutputItem): StreamedToolUse | null {
+  if (item.type !== "function_call") return null;
+  const status: unknown = item.status;
+  return status === undefined || status === null || status === "completed" ? streamedToolUse(item.call_id, item.name, item.arguments) : null;
 }
 function recordOutputItem(event: ResponseOutputItemDoneEvent, items: Map<number, ResponseOutputItem>, strict: boolean): Result<undefined, SearchError> {
   if (strict) {

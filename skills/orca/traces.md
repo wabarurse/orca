@@ -81,6 +81,13 @@ A missed batch is two back-to-back model calls of one agent run that each asked 
 right after the first's results: they could have gone out as one batch. Whether the second depended on what the first
 returned is not recorded, so the count is an upper bound.
 
+## orca traces batching
+
+`orca traces batching [--json]` prints, per model and in total, over successful `agent` model calls that asked for at
+least one tool: `requests`, tool calls per request, the share with more than one tool call, `batches` (v2 calls only)
+and `missed` / `missed rate` as defined above (the call and the agent run's call right before it both asked for tools,
+and every tool line under each was `readOnly`). Tool calls per request counts v1 lines too; missed batches need v2.
+
 The move keeps one copy of each migrated usage.jsonl in `~/.orca/backups/` (never removed; delete it by hand once you trust the migration).
 
 Old lines: use `coalesce(conversation, project)` for the conversation and `coalesce(spanId, id, call)` for the id;

@@ -223,9 +223,15 @@ export function tail(events: AgentEvent[], lastDurableText: string, cols: number
   const open = new Map<string, OpenSpan>();
   for (const event of events) {
     if (event.kind === "text") text += event.text;
-    if (event.kind === "tool_start") { running.set(event.call.id, event.call); text = ""; }
+    if (event.kind === "tool_start") {
+      running.set(event.call.id, event.call);
+      if (![...open.values()].some(span => span.kind === "model")) text = "";
+    }
     if (event.kind === "tool_end") running.delete(event.call.id);
-    if (event.kind === "span_start") open.set(event.span.id, event.span);
+    if (event.kind === "span_start") {
+      open.set(event.span.id, event.span);
+      if (event.span.kind === "model") text = "";
+    }
     if (event.kind === "span_end") open.delete(event.span.id);
   }
   const width = Math.max(10, cols - 2);

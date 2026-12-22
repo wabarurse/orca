@@ -225,6 +225,22 @@ describe("Codex requests and replies", () => {
     expect(modelCapabilities("gpt-x").effort).toEqual([]);
   });
 
+  test("a function call is reported when its item is done and every earlier item is, before the response completes", async () => {
+    const second: ResponseOutputItem = { ...call, id: "fc_2", call_id: "call_2", arguments: '{"command":"ls"}' };
+    intercept(async () => codexSSE([
+      { type: "response.output_item.done", output_index: 1, item: call },
+      { type: "response.output_text.delta", delta: "a" },
+      { type: "response.output_item.done", output_index: 0, item: message },
+      { type: "response.output_text.delta", delta: "b" },
+      { type: "response.output_item.done", output_index: 2, item: second },
+      { type: "response.output_text.delta", delta: "c" },
+      { type: "response.completed", response: { status: "completed" } },
+    ]));
+    const log: string[] = [];
+    await openai(async () => fakeCodexTokens()).complete({ ...request(text => { log.push(`text ${text}`); }), onToolUse: tool => { log.push(`tool ${tool.id} ${JSON.stringify(tool.input)}`); } });
+    expect(log).toEqual(["text a", 'tool call_1 {"command":"pwd"}', "text b", 'tool call_2 {"command":"ls"}', "text c"]);
+  });
+
   test("completed streams can reconstruct output from done items in wire order", async () => {
     intercept(async () => codexSSE([
       { type: "response.output_item.done", output_index: 1, item: call },
@@ -433,6 +449,30 @@ describe("effort and fast mode in the payload", () => {
     expect(claudeRequestSettings("claude-opus-5-5")).toEqual({});
     expect(claudeRequestSettings("claude-opus-5-5", { fast: false })).toEqual({});
     expect(() => claudeRequestSettings("claude-sonnet-4-6", { effort: "xhigh" })).toThrow("unsupported");
+  });
+});
+
+describe("streamed Claude tool calls", () => {
+  test("a tool_use block is reported when it stops, with its parsed input, before the message ends", async () => {
+    const events = [
+      { type: "message_start", message: { id: "m", type: "message", role: "assistant", content: [], model: "claude-test", stop_reason: null, stop_sequence: null, usage: { input_tokens: 3, output_tokens: 0 } } },
+      { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "read", input: {} } },
+      { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":' } },
+      { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '"a.ts"}' } },
+      { type: "content_block_stop", index: 0 },
+      { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "after" } },
+      { type: "content_block_stop", index: 1 },
+      { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 5 } },
+      { type: "message_stop" },
+    ];
+    const sse = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+    const sdk = new Anthropic({ apiKey: "test-only", baseURL: "https://api.anthropic.test", fetch: async () => new Response(sse, { headers: { "content-type": "text/event-stream" } }) });
+    const log: string[] = [];
+    const turn = await anthropic(sdk).complete({ model: "claude-opus-5-5", messages: [{ role: "user", content: "go" }], tools: [], maxTokens: 100,
+      onText: text => { log.push(`text ${text}`); }, onToolUse: tool => { log.push(`tool ${tool.id} ${JSON.stringify(tool.input)}`); } });
+    expect(log).toEqual(['tool toolu_1 {"path":"a.ts"}', "text after"]);
+    expect(turn.stop).toBe("tool_use");
   });
 });
 
@@ -1012,6 +1052,13 @@ describe("OpenRouter chat completions", () => {
     expect(turn.content.flatMap(block => block.type === "tool_use" ? [`${block.id}:${block.name}`] : [])).toEqual(expected.tools);
     expect(turn.content.flatMap(block => block.type === "text" ? [block.text] : []).join("")).toBe(expected.text);
     expect(streamed.join("")).toBe(expected.text);
+  });
+
+  test("each tool call is reported once it is complete, in call order, before the stream ends", async () => {
+    const log: string[] = [];
+    const chunks = [call(0, "call_a", "read", '{"path":'), call(0, null, null, '"a.ts"}'), call(1, "call_b", "read", '{"path":"b.ts"}'), delta({ content: "x" }), call(2, "call_c", "bash", "{bad"), delta({}, "tool_calls")];
+    await readChatStream("openrouter", stream(chunks), text => { log.push(`text ${text}`); }, () => {}, false, tool => { log.push(`tool ${tool.id} ${JSON.stringify(tool.input)}`); });
+    expect(log).toEqual(['tool call_a {"path":"a.ts"}', "text x", 'tool call_b {"path":"b.ts"}']);
   });
 
   test("usage, cached input and parsed tool input come from the stream", async () => {

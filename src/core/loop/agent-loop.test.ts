@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ContentBlock, MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
-import type { Provider } from "../../api";
+import type { CompleteRequest, Provider, Turn } from "../../api";
 import { ModelRequestError } from "../../api/errors";
 import { external } from "../../api/external";
 import { contextWindow, prefetchContextLimits, rememberCatalogLimits } from "../../api/model";
@@ -41,16 +41,17 @@ describe("an agent turn", () => {
       async run(input) { await onRun(); return `echo: ${String(input.text)}`; } };
   }
 
-  async function setup(script: ContentBlock[][], tools: Tool[], hooks: LoopHooks = emptyHooks(), confirm = async () => false, guard: GuardRule[] = []) {
+  async function setup(script: ContentBlock[][], tools: Tool[], hooks: LoopHooks = emptyHooks(), confirm = async () => false, guard: GuardRule[] = [],
+    custom: { provider: Provider; concurrency: number; signal: AbortSignal } | null = null) {
     const conversation = await createConversation(home.path(), "t");
-    const provider = fakeProvider(script);
+    const provider = custom === null ? fakeProvider(script) : { ...custom.provider, calls: [] };
     const events: AgentEvent[] = [];
     const transcript = openTranscript(paths.transcript(conversation.id, "orchestrator"));
     const config: AgentSetup = {
       conversation: conversation.id, agent: "orchestrator", role: "orchestrator", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard,
       transcript, tools, system: "test", resolve: async () => ok({ model: "claude-sonnet-5-5", provider, settings: null, contextLimit: null }),
-      context: async () => ({}), hooks, runtime: { ...runtime, confirm }, emit: event => { events.push(event); }, signal: new AbortController().signal,
-      concurrency: 1, rolling: null, requireInput: true, compactRequested: () => false, spans: spanRecorder(conversation.id, "orchestrator", event => { events.push(event); }),
+      context: async () => ({}), hooks, runtime: { ...runtime, confirm }, emit: event => { events.push(event); }, signal: custom?.signal ?? new AbortController().signal,
+      concurrency: custom?.concurrency ?? 1, rolling: null, requireInput: true, compactRequested: () => false, spans: spanRecorder(conversation.id, "orchestrator", event => { events.push(event); }),
       bubble: null, trace: null,
     };
     return { conversation: conversation.id, provider, events, transcript, agent: createAgent(config) };
@@ -79,6 +80,77 @@ describe("an agent turn", () => {
         ["missing", false, false, "unknown-tool", "unknown tool: missing".length, false, false],
         ["boom", false, false, "failed", "nope".length, false, false],
       ]);
+    });
+
+    describe("tools that start while the reply streams", () => {
+      type Step = (req: CompleteRequest) => Promise<Turn>;
+      const scripted = (steps: Step[]): Provider => ({ name: "anthropic", models: async () => [],
+        async complete(req) { const step = steps.shift(); if (step === undefined) throw new Error("script exhausted"); return step(req); } });
+      const replied = (content: ContentBlock[]): Turn => ({ completion: "end", content, stop: content.some(block => block.type === "tool_use") ? "tool_use" : "end" });
+      const logged = (name: string, parallel: boolean, log: string[], work: (signal: AbortSignal) => Promise<void> = async () => {}): Tool => ({
+        parallel: () => parallel, spec: { name, description: name, input_schema: { type: "object" } },
+        async run(input, ctx) { log.push(`start ${name} ${String(input.n)}`); await work(ctx.signal); log.push(`end ${name} ${String(input.n)}`); return `${name} ${String(input.n)}`; } });
+      async function until(log: string[], entry: string): Promise<void> {
+        for (let i = 0; i < 200 && !log.includes(entry); i++) await Bun.sleep(5);
+      }
+      const results = (transcript: Transcript) => transcript.chain().flatMap(message => typeof message.content === "string" ? []
+        : message.content.flatMap(block => block.type === "tool_result" ? [[block.tool_use_id, JSON.stringify(block.content)]] : []));
+
+      test("a read-only call runs as soon as its block is complete, before the reply ends, and its result keeps the call order", async () => {
+        const log: string[] = [];
+        const provider = scripted([async req => {
+          req.onToolUse?.({ id: "t1", name: "look", input: { n: 1 } });
+          await until(log, "start look 1");
+          log.push("reply ends");
+          return replied([toolUse("t1", "look", { n: 1 }), toolUse("t2", "look", { n: 2 })]);
+        }, async () => replied([text("done")])]);
+        const s = await setup([], [logged("look", true, log)], emptyHooks(), async () => false, [], { provider, concurrency: 4, signal: new AbortController().signal });
+        await put(s.conversation, "orchestrator", "user", "go", { images: [], delivery: "steer" });
+        expect((await s.agent.run()).status).toBe("done");
+        expect(log.indexOf("start look 1")).toBeLessThan(log.indexOf("reply ends"));
+        expect(log.filter(entry => entry.startsWith("start look"))).toEqual(["start look 1", "start look 2"]);
+        expect(results(s.transcript)).toEqual([["t1", JSON.stringify("look 1")], ["t2", JSON.stringify("look 2")]]);
+      });
+
+      test.each([
+        ["a call after one that is not read-only", 4, [["edit", { n: 1 }], ["look", { n: 2 }]], [["edit", { n: 1 }], ["look", { n: 2 }]],
+          ["reply ends", "start edit 1", "end edit 1", "start look 2", "end look 2"]],
+        ["any call when tools run one at a time", 1, [["look", { n: 1 }]], [["look", { n: 1 }]], ["reply ends", "start look 1", "end look 1"]],
+        ["a call whose final input differs from the streamed one", 4, [["look", { n: 1 }]], [["look", { n: 9 }]],
+          ["start look 1", "end look 1", "reply ends", "start look 9", "end look 9"]],
+      ] satisfies [string, number, [string, Record<string, unknown>][], [string, Record<string, unknown>][], string[]][])("%s runs after the reply with what the reply asked for", async (_name, concurrency, streamed, final, expected) => {
+        const log: string[] = [];
+        const provider = scripted([async req => {
+          for (const [index, [name, input]] of streamed.entries()) req.onToolUse?.({ id: `t${index + 1}`, name, input });
+          await Bun.sleep(30);
+          log.push("reply ends");
+          return replied(final.map(([name, input], index) => toolUse(`t${index + 1}`, name, input)));
+        }, async () => replied([text("done")])]);
+        const s = await setup([], [logged("look", true, log), logged("edit", false, log)], emptyHooks(), async () => false, [], { provider, concurrency, signal: new AbortController().signal });
+        await put(s.conversation, "orchestrator", "user", "go", { images: [], delivery: "steer" });
+        expect((await s.agent.run()).status).toBe("done");
+        expect(log).toEqual(expected);
+        expect(results(s.transcript).map(([id, content]) => [id, content])).toEqual(final.map(([name, input], index) => [`t${index + 1}`, JSON.stringify(`${name} ${String(input.n)}`)]));
+      });
+
+      test.each([["fails", "failed"], ["is cancelled", "cancelled"]] satisfies [string, RunResult["status"]][])("a reply that %s after a complete call stops that call and gives it no result", async (_name, status) => {
+        const log: string[] = [];
+        const controller = new AbortController();
+        const provider = scripted([async req => {
+          req.onToolUse?.({ id: "t1", name: "look", input: { n: 1 } });
+          await until(log, "start look 1");
+          if (status === "cancelled") controller.abort();
+          throw new Error("stream broke");
+        }]);
+        const slow = logged("look", true, log, signal => new Promise(resolve => {
+          signal.addEventListener("abort", () => { log.push("stopped"); resolve(); }, { once: true });
+        }));
+        const s = await setup([], [slow], emptyHooks(), async () => false, [], { provider, concurrency: 4, signal: controller.signal });
+        await put(s.conversation, "orchestrator", "user", "go", { images: [], delivery: "steer" });
+        expect((await s.agent.run()).status).toBe(status);
+        expect(log).toEqual(["start look 1", "stopped", "end look 1"]);
+        expect(JSON.stringify(s.transcript.chain())).not.toContain("t1");
+      });
     });
 
     test("a message gets a reply, and nothing runs without input", async () => {

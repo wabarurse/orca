@@ -1,5 +1,6 @@
 
 import type { ContentBlock, MessageParam, Tool as ApiTool } from "@anthropic-ai/sdk/resources/messages";
+import { asRecord } from "../config";
 import type { ProviderName } from "./auth";
 import type { RequestSettings } from "./model";
 import type { SearchRequest, SearchResult } from "./search";
@@ -11,6 +12,17 @@ export type Turn = {
   inputTokens?: number | undefined;
   completion?: string;
 };
+
+export type StreamedToolUse = { id: string; name: string; input: Record<string, unknown> };
+
+export function streamedToolUse(id: string, name: string, args: string): StreamedToolUse | null {
+  if (id === "" || name === "") return null;
+  let parsed: unknown;
+  try { parsed = args.trim() === "" ? {} : JSON.parse(args); }
+  catch { return null; }
+  const input = Array.isArray(parsed) ? null : asRecord(parsed);
+  return input === null ? null : { id, name, input };
+}
 
 export type ReplyFormat = { name: string; schema: Record<string, unknown> | null };
 
@@ -27,6 +39,7 @@ export type CompleteRequest = {
   format?: ReplyFormat | null;
   onText: (delta: string) => void;
   onNotice?: (text: string) => void;
+  onToolUse?: (call: StreamedToolUse) => void;
 };
 
 export type Provider = {

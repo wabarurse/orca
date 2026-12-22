@@ -9,7 +9,7 @@ import { providerRequest, type RecoveryPolicy, type RetryOptions } from "./error
 import { validatedBase64 } from "./images";
 import { rememberCatalogLimits } from "./model";
 import { thinkSplit } from "./think-tags";
-import type { CompleteRequest, Provider, Turn } from "./provider";
+import { streamedToolUse, type CompleteRequest, type Provider, type StreamedToolUse, type Turn } from "./provider";
 import { callTrace } from "./usage";
 
 function imagePart(block: ImageBlockParam): Result<ChatCompletionContentPart> {
@@ -119,8 +119,21 @@ function addToolDeltas(calls: Map<number, Call>, updates: ToolDelta[]): void {
   }
 }
 
-export async function readChatStream(label: string, stream: AsyncIterable<unknown>, onText: (text: string) => void, started: () => void, thinkTags = false): Promise<Turn> {
+function finishedCalls(calls: Map<number, Call>, onToolUse: (call: StreamedToolUse) => void): (all: boolean) => void {
+  let next = 0;
+  return all => {
+    const last = Math.max(-1, ...calls.keys());
+    for (let call = calls.get(next); call !== undefined && (all || next < last); call = calls.get(next)) {
+      next++;
+      const parsed = streamedToolUse(call.id, call.name, call.args);
+      if (parsed !== null) onToolUse(parsed);
+    }
+  };
+}
+
+export async function readChatStream(label: string, stream: AsyncIterable<unknown>, onText: (text: string) => void, started: () => void, thinkTags = false, onToolUse: (call: StreamedToolUse) => void = () => {}): Promise<Turn> {
   const calls = new Map<number, Call>();
+  const finished = finishedCalls(calls, onToolUse);
   const answer = thinkSplit(thinkTags, onText);
   let reasoning = "", refusal = "", finish: string | null = null, problem: string | null = null;
   let usage: Turn["usage"];
@@ -146,6 +159,7 @@ export async function readChatStream(label: string, stream: AsyncIterable<unknow
     if (typeof delta.content === "string" && delta.content !== "") answer.feed(delta.content);
     if (typeof delta.refusal === "string" && delta.refusal !== "") { refusal += delta.refusal; onText(delta.refusal); }
     addToolDeltas(calls, delta.tool_calls ?? []);
+    finished(choice.finish_reason === "tool_calls" || choice.finish_reason === "stop");
   }
   answer.end();
   const thinking = [reasoning.trim(), answer.thinking()].filter(part => part !== "").join("\n\n");
@@ -205,7 +219,7 @@ export function chatCompletions(endpoint: ChatEndpoint, options: Options): Provi
         const active = scope === undefined ? client
           : client.withOptions({ fetch: (url, init) => scope.fetch(url, { ...init, signal: scope.signal }), maxRetries: 0, logLevel: "off" });
         const stream = await active.chat.completions.create(body, { signal: scope?.signal ?? req.signal, maxRetries: 0 });
-        return readChatStream(endpoint.name, stream, req.onText, started, endpoint.thinkTags);
+        return readChatStream(endpoint.name, stream, req.onText, started, endpoint.thinkTags, req.onToolUse);
       }, { signal: req.signal, what: endpoint.name, model: req.model, notice: req.onNotice, ...(options.retry ?? {}) });
     },
     models: () => endpoint.models(client),
