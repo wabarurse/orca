@@ -73,3 +73,30 @@ For Google subscriptions, install [Google’s Antigravity CLI](https://antigravi
 Run `orca` in a project folder and ask it anything, including how to use orca itself. It has a skill with every orca command, so it can help you from there.
 
 Each terminal tab shows one chat (an orc); a folder can have several. Ctrl+K lists this folder's orcs, most recent first, and typing searches every folder's names, folders and last messages. Enter opens the selected orc in this tab, Ctrl+O in a new terminal tab (tmux or Rex; elsewhere it copies `orca open <id>` for you to paste), Ctrl+N starts a new one, Ctrl+R renames and Ctrl+D deletes. A line above the input names the other orcs waiting on you.
+
+### Tune background compaction
+
+the orchestrator starts compacting its older history once 25% of the model's window is used. to change that for a model, add this to `~/.orca/config.toml` (it applies from the next request):
+
+```toml
+[[compaction.overrides]]
+model = "claude-sonnet-5-5"
+trigger = 0.4
+
+[[compaction.overrides]]
+model = "external:org/qwen"
+account = "external:gpu"
+trigger = 0.6
+```
+
+| Key | What goes in it |
+|-----|-----------------|
+| `model` | the exact id `orca model` shows, with its `external:` or `ollama:` prefix; no wildcards |
+| `account` | optional, `<provider>:<name>` from `orca accounts` (`default` if you never picked one); it only counts while that account is selected, and beats an entry without one |
+| `trigger` | share of the window, 0.05 to 0.9 |
+
+- it's orchestrator only, workers still compact at 90%.
+- low values wait for about 16k tokens of messages on top of orca's own prompt and tools, so it doesn't compact nonstop.
+- high values (around 0.8 and up) on a small window can make the chat pause while it compacts.
+- one bad entry turns off all the overrides, and the chat tells you which one.
+- orca drops comments from this file when it saves a setting.

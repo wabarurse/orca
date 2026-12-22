@@ -158,7 +158,13 @@ What the core is:
   vision (`/props` `modalities.vision` or `capabilities`); unknown ones are tried and asked again without images
   after a 400 that mentions images.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
-  from 25% (~50k verbatim tail). Everything compaction replaces is archived in `archive.sqlite`; `memory search`
+  from 25% of the window by default (~50k verbatim tail). `[[compaction.overrides]]` in config.toml (`model` exact id,
+  optional `account` `<provider>:<name>`, `trigger` 0.05–0.9; `src/config/compaction.ts`, resolved at every boundary by
+  `src/core/compaction-trigger.ts`, the account's entry first) changes that share for the orchestrator only. An
+  override never fires below the fixed cost (system + tools) plus 16k tokens of messages, and its tail is at most half
+  of what is above the fixed cost; all of it is capped by the input room, where compaction blocks. A bad section is
+  ignored whole, with one chat notice per distinct error. `saveConfig` keeps keys and tables it does not know (not
+  comments) and copies a config.toml that does not parse to `config.toml.invalid` first. Everything compaction replaces is archived in `archive.sqlite`; `memory search`
   finds it. Bubbles share memory nodes, notebook pages, behavior lines and plugin switches.
   A chat without a bubble (the picker's "misc (no project)", Esc on first open, headless, never chosen) joins the one
   `misc` bubble (`miscBubble`, `src/core/bubbles/store.ts`), the fixed id `MISC_ID` (`bubble-00000000`) on every device and

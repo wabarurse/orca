@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ContentBlock, MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
@@ -7,7 +7,7 @@ import type { Provider } from "../../api";
 import { ModelRequestError } from "../../api/errors";
 import { external } from "../../api/external";
 import { contextWindow, prefetchContextLimits, rememberCatalogLimits } from "../../api/model";
-import { fail, ok, paths, type Result } from "../../config";
+import { fail, loadConfig, ok, parseCompaction, paths, saveConfig, type Result } from "../../config";
 import { fakeExternal, type FakeReply } from "../../test/external";
 import { fakeProvider, text, toolUse } from "../../test/fake-provider";
 import { tempHome } from "../../test/home";
@@ -29,6 +29,7 @@ import { type AgentSetup, createAgent, type Resolved, type RunResult } from "./a
 import { budget, requireFits, type Window } from "./budget";
 import { emptyHooks, type LoopHooks } from "./hooks";
 import { RollingCompactor, rollingCut } from "./rolling";
+import { compactionTrigger } from "../compaction-trigger";
 import { parseMemory, rejectedSummaries } from "./summary";
 
 describe("an agent turn", () => {
@@ -242,7 +243,7 @@ describe("rolling compaction", () => {
     await transcript.append({ type: "message", inbox: [], message: { role: "user", content: "LATEST: also keep the audit log" } });
     const memory = JSON.stringify({ summary: ["User goal: migrate billing to Postgres.", "Decision: keep the old API."], pending: ["Plan the cutover."] });
     const provider = fakeProvider([[text(memory)]]);
-    const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, sections: [{ title: "Pins", text: async () => "- p1: ship on friday" }] });
+    const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, trigger: async () => ok(null), sections: [{ title: "Pins", text: async () => "- p1: ship on friday" }] });
     const window: Window = { model: "claude-sonnet-5-5", system: "", tools: [], contextLimit: 200_000, measured: null };
     const notices: string[] = [];
     await rolling.boundary({ window, provider, signal: new AbortController().signal, notice: t => { notices.push(t); } }, true);
@@ -260,6 +261,138 @@ describe("rolling compaction", () => {
   test("the cut always keeps the newest exchange, however large", () => {
     const big = "z".repeat(50_000);
     expect(rollingCut([{ role: "user", content: "a" }, { role: "assistant", content: "b" }, { role: "user", content: big }], 10)).toBe(2);
+  });
+});
+
+const TRIGGER_MODEL = "claude-sonnet-5-5";
+const overrideEntry = (model: string, account: string | null, trigger: number): string =>
+  `[[compaction.overrides]]\nmodel = ${JSON.stringify(model)}\n${account === null ? "" : `account = ${JSON.stringify(account)}\n`}trigger = ${String(trigger)}\n`;
+
+async function withConfig(text: string, use: () => Promise<void>): Promise<void> {
+  writeFileSync(paths.config, text);
+  try { await use(); } finally {
+    rmSync(paths.config, { force: true });
+    rmSync(`${paths.config}.invalid`, { force: true });
+  }
+}
+
+async function chatOf(home: string, tokens: number) {
+  const c = await createConversation(home, "trigger");
+  const transcript = openTranscript(paths.transcript(c.id, "orchestrator"));
+  const grow = async (more: number): Promise<void> => {
+    for (let i = 0; i < more / 1000; i++)
+      await transcript.append({ type: "message", inbox: [], message: { role: i % 2 === 0 ? "user" : "assistant", content: "m".repeat(2940) } });
+  };
+  await grow(tokens);
+  const notices: string[] = [];
+  const boundary = async (window: Window, manual: boolean, rolling: RollingCompactor): Promise<boolean> => {
+    const provider = fakeProvider([[text(JSON.stringify({ summary: ["a summary"], pending: [] }))]]);
+    return rolling.boundary({ window, provider, signal: new AbortController().signal, notice: t => { notices.push(t); } }, manual);
+  };
+  const compactor = () => new RollingCompactor(c.id, transcript, { small: false, triggerTokens: null, tailTokens: null, trigger: compactionTrigger, sections: [] });
+  const fires = async (window: Window): Promise<boolean> => {
+    const rolling = compactor();
+    try { return await boundary(window, false, rolling); } finally { rolling.dispose(); }
+  };
+  return { transcript, grow, notices, boundary, compactor, fires };
+}
+const windowOf = (contextLimit: number, system: string): Window => ({ model: TRIGGER_MODEL, system, tools: [], contextLimit, measured: null });
+
+describe("per-model compaction triggers", () => {
+  const home = tempHome("compaction-triggers");
+
+  test("the chat's model and selected account pick the entry", async () => {
+    const both = overrideEntry(TRIGGER_MODEL, null, 0.4) + overrideEntry(TRIGGER_MODEL, "anthropic:work", 0.6) + overrideEntry("external:org/qwen", null, 0.5);
+    for (const [config, model, expected] of [
+      [`account = "work"\n${both}`, TRIGGER_MODEL, 0.6],
+      [both, TRIGGER_MODEL, 0.4],
+      [overrideEntry(TRIGGER_MODEL, "anthropic:default", 0.3), TRIGGER_MODEL, 0.3],
+      [overrideEntry(TRIGGER_MODEL, "anthropic:work", 0.6), TRIGGER_MODEL, null],
+      [both, "claude-sonnet-5-6", null],
+      [both, "external:org/qwen", 0.5],
+      [both, "org/qwen", null],
+      ["[compaction]\n", TRIGGER_MODEL, null],
+      ["", TRIGGER_MODEL, null],
+    ] as const) await withConfig(config, async () => { expect(await compactionTrigger(model)).toEqual(ok(expected)); });
+  });
+
+  test("a bad entry is rejected with the field that is wrong", () => {
+    for (const [override, field] of [
+      [{ model: "m", trigger: 0.95 }, "overrides.0.trigger"],
+      [{ model: "m", trigger: 0.01 }, "overrides.0.trigger"],
+      [{ model: "m", trigger: "x" }, "overrides.0.trigger"],
+      [{ trigger: 0.3 }, "overrides.0.model"],
+      [{ model: "m", account: "work", trigger: 0.3 }, "overrides.0.account"],
+      [{ model: "m", account: "anthropic", trigger: 0.3 }, "overrides.0.account"],
+      [{ model: "m", account: "claude:work", trigger: 0.3 }, "overrides.0.account"],
+    ] as const) {
+      const parsed = parseCompaction({ compaction: { overrides: [override] } });
+      expect(parsed.ok ? "" : parsed.error).toContain(field);
+    }
+    expect(parseCompaction({ compaction: { overrides: "nope" } }).ok).toBe(false);
+  });
+
+  test("a configured trigger changes when background compaction fires", async () => {
+    const chat = await chatOf(home.path(), 60_000);
+    expect(await chat.fires(windowOf(200_000, ""))).toBe(true);
+    await withConfig(overrideEntry(TRIGGER_MODEL, null, 0.4), async () => { expect(await chat.fires(windowOf(200_000, ""))).toBe(false); });
+    await withConfig(overrideEntry(TRIGGER_MODEL, null, 0.2), async () => { expect(await chat.fires(windowOf(200_000, ""))).toBe(true); });
+  });
+
+  test("a low trigger waits for real messages above the fixed prompt cost, and again after each compaction", async () => {
+    const window = windowOf(64_000, "s".repeat(45_000));
+    const chat = await chatOf(home.path(), 12_000);
+    await withConfig(overrideEntry(TRIGGER_MODEL, null, 0.05), async () => {
+      expect(budget(window, [])).toBeGreaterThan(64_000 * 0.05);
+      expect(await chat.fires(window)).toBe(false);
+      await chat.grow(6_000);
+      expect(await chat.fires(window)).toBe(true);
+      await chat.boundary(window, true, chat.compactor());
+      expect(chat.transcript.branch()[0]?.type).toBe("summary");
+      expect(await chat.fires(window)).toBe(false);
+      await chat.grow(10_000);
+      expect(await chat.fires(window)).toBe(true);
+    });
+  });
+
+  test("each distinct config problem is one chat notice, and the default keeps applying", async () => {
+    const chat = await chatOf(home.path(), 60_000);
+    const rolling = chat.compactor();
+    const window = windowOf(1_000_000, "");
+    for (const config of [overrideEntry(TRIGGER_MODEL, null, 0.95), overrideEntry(TRIGGER_MODEL, "work", 0.3)])
+      await withConfig(config, async () => {
+        for (let i = 0; i < 3; i++) expect(await chat.boundary(window, false, rolling)).toBe(false);
+      });
+    expect(chat.notices).toHaveLength(2);
+    expect(chat.notices[0]).toContain("overrides.0.trigger");
+    expect(chat.notices[1]).toContain("overrides.0.account");
+    await withConfig(overrideEntry(TRIGGER_MODEL, null, 0.95), async () => { expect(await chat.fires(windowOf(200_000, ""))).toBe(true); });
+  });
+});
+
+describe("saving config.toml", () => {
+  tempHome("save-config");
+
+  test("saving another setting keeps the overrides and every table and key orca does not know", async () => {
+    const odd = "quote \" slash \\ tab \t line \n é";
+    const unknown = { extra: odd, future: { "dotted.key": odd, list: [1.5, 2], nested: [{ name: odd, on: true }] } };
+    await withConfig(Bun.TOML.stringify({ model: TRIGGER_MODEL, ...unknown, compaction: { overrides: [{ model: TRIGGER_MODEL, account: "anthropic:work", trigger: 0.6 }, { model: odd, trigger: 0.3 }] } }), async () => {
+      await saveConfig({ account: "work" });
+      await saveConfig({ notifications: false, untrusted: [odd] });
+      expect(await compactionTrigger(TRIGGER_MODEL)).toEqual(ok(0.6));
+      expect(await compactionTrigger(odd)).toEqual(ok(0.3));
+      expect(Bun.TOML.parse(readFileSync(paths.config, "utf8"))).toMatchObject(unknown);
+      expect(await loadConfig()).toMatchObject({ model: TRIGGER_MODEL, account: "work", notifications: false, untrusted: [odd] });
+    });
+  });
+
+  test("saving over a config.toml that does not parse leaves a copy of it", async () => {
+    const broken = `${overrideEntry(TRIGGER_MODEL, null, 0.4)}oops = \n`;
+    await withConfig(broken, async () => {
+      await saveConfig({ notifications: false });
+      expect(readFileSync(`${paths.config}.invalid`, "utf8")).toBe(broken);
+      expect((await loadConfig()).notifications).toBe(false);
+    });
   });
 });
 
@@ -288,7 +421,7 @@ describe("rolling compaction on an external server", () => {
     const notices: string[] = [];
     try {
       const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, { recovery: { enabled: true, account: "external:vast" }, retry: { backoffMs: [] } });
-      const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, sections: [] });
+      const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, trigger: async () => ok(null), sections: [] });
       await rolling.boundary({ window: window(), provider, signal: new AbortController().signal, notice: t => { notices.push(t); } }, true);
     } finally { await server.stop(); }
     const first = transcript.branch()[0];
