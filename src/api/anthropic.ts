@@ -1,13 +1,12 @@
 import { z } from "zod";
-import { asRecord } from "../config";
 import { exhaustedQuota, providerRequest, type RecoveryPolicy, type RequestScope, type RetryOptions } from "./errors";
 import { validatedBase64 } from "./images";
 import { boundedSearchResponse, SEARCH_INSTRUCTIONS, searchPrompt } from "./search";
 import { claudeSearchResults } from "./search";
 import { validateSettings, type RequestSettings } from "./model";
 import Anthropic, { type Middleware, type MiddlewareNext } from "@anthropic-ai/sdk";
-import type { ContentBlock, Message, MessageParam, MessageCreateParamsBase, OutputConfig, TextBlockParam, ThinkingBlockParam } from "@anthropic-ai/sdk/resources/messages";
-import type { CompleteRequest, Provider, Turn } from "./provider";
+import type { Message, MessageParam, MessageCreateParamsBase, OutputConfig, TextBlockParam, ThinkingBlockParam } from "@anthropic-ai/sdk/resources/messages";
+import type { Provider, Turn } from "./provider";
 import { rememberCatalogLimits } from "./model";
 import { claudeCatalogEfforts, rememberCatalogEfforts } from "./model";
 import { callTrace } from "./usage";
@@ -47,7 +46,6 @@ export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolic
             ...(req.settings?.fast === true && req.model !== "claude-opus-5-5" ? { headers: { "anthropic-beta": fastBetas } } : {}) });
           stream.on("streamEvent", event => { observe(event.type, started, trace.firstToken); });
           stream.on("text", req.onText);
-          stream.on("contentBlock", block => { reportToolUse(block, req.onToolUse); });
           const message = await stream.finalMessage();
           return completedTurn(message);
         };
@@ -86,12 +84,6 @@ export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolic
       return all.sort((a, b) => b.created_at.localeCompare(a.created_at)).map((m) => m.id);
     },
   };
-}
-
-function reportToolUse(block: ContentBlock, onToolUse: CompleteRequest["onToolUse"]): void {
-  if (onToolUse === undefined || block.type !== "tool_use" || Array.isArray(block.input)) return;
-  const input = asRecord(block.input);
-  if (input !== null) onToolUse({ id: block.id, name: block.name, input });
 }
 
 function observe(type: string, started: () => void, firstToken: () => void): void {

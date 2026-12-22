@@ -2,7 +2,7 @@
 name: orca
 description: Use the orca CLI from bash - the system prompt (orca prompt add), the chat's model, effort, fast mode, runner, compaction, conversations, bubbles, plugins (list, install, enable, configure), MCP servers, accounts, spans, cleanup
 ---
-Common tasks and their command. Run it with bash as written; for these there is nothing else to look up.
+Common tasks and their command. Run it with bash as written; nothing else to look up.
 
 | Task | Command |
 | --- | --- |
@@ -18,7 +18,7 @@ Common tasks and their command. Run it with bash as written; for these there is 
 | Change them (when asked) | `orca model <id>`, `orca effort <level>`, `orca fast on` |
 | Keep a preference for every agent | `orca prompt add "<line>"` (`orca prompt show` prints the file) |
 | Where the time went | `orca spans` (`--json`) |
-| Tokens, TTFT, cache hits, round trips of every chat | `~/.orca/traces.jsonl` (`orca traces path`); fields and jq/DuckDB queries: `skill({name: "orca/traces"})` |
+| Tokens, TTFT, cache hits, round trips of every chat | `~/.orca/traces.jsonl` (`orca traces path`, `orca traces batching`); fields and queries: `skill({name: "orca/traces"})` |
 | List conversations, bubbles, accounts | `orca list`, `orca bubbles`, `orca accounts` |
 | MCP servers | `orca mcp` (`orca mcp test [name]`) |
 | Leftover storage | `orca clean --preview` |
@@ -59,7 +59,7 @@ Rules:
   plugin and any git repos it pins; nothing is fetched before that, and without `--yes` a non-interactive run never
   clones). Run `orca sync`, `orca sync off|on <bubble|user>`, `orca sync plugins off|on <name>` or
   `orca bubble join <name|id>` (link a chat to a pulled bubble) only when the user asks; never `orca sync setup` or
-  `logout`. The server lives in `server/` of the orca repository (`server/README.md`).
+  `logout`. The server is `server/` in the orca repo (`server/README.md`).
 - Your system prompt is orca's built-in prompt, then the user's `~/.orca/system-prompt.md` (orca creates it with one
   comment line and never overwrites it; `orca prompt path` prints its path), then the bubble's behavior lines (rules
   for this bubble only), then plugin prompt lines. Agents use an `orca prompt add` line from their next request.

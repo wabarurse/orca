@@ -7,6 +7,7 @@ import { refusal } from "./guard";
 import { artifactsPath } from "../path";
 import { hint } from "./hints";
 import { readOnly } from "./readonly";
+import { pathWithRipgrep } from "./ripgrep";
 
 export const MAX_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -33,7 +34,7 @@ function killGroup(pid: number): void {
 export function agentEnv(conversation: string, agent: string, data: string): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
-  return { ...env, ORCA_DATA: data, ORCA_CONVERSATION: conversation, ORCA_AGENT: agent, ORCA_ARTIFACTS: artifactsPath(conversation, agent) };
+  return { ...env, PATH: pathWithRipgrep(env.PATH ?? ""), ORCA_DATA: data, ORCA_CONVERSATION: conversation, ORCA_AGENT: agent, ORCA_ARTIFACTS: artifactsPath(conversation, agent) };
 }
 
 export const bash: Tool = {

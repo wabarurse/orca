@@ -13,11 +13,10 @@ import type { Window } from "./budget";
 import { compact, type Compactor } from "./compaction";
 import { appendContext } from "./context";
 import { beforeRequest, onInput } from "./hooks";
-import { createToolDispatch, type Outcome, type ToolDispatchSetup } from "./dispatch";
+import { createToolDispatch, type ToolDispatchSetup } from "./dispatch";
 import type { RollingCompactor } from "./rolling";
 import { budget, replyCap, requireFits } from "./budget";
 import { scheduleTools } from "./schedule";
-import { eagerTools, type EagerTools } from "./eager";
 
 export type Resolved = { model: string; provider: Provider; settings: RequestSettings | null; contextLimit: number | null };
 
@@ -40,12 +39,10 @@ type ToolUse = Extract<ContentBlock, { type: "tool_use" }>;
 type Prepared = { model: Resolved; estimated: number; shaped: { system: string; messages: MessageParam[]; tools: Window["tools"] }; delivered: MessageParam[] };
 
 const RESTART_WAIT_MS = [2_000, 8_000];
-const DISCARDED = "discarded: the response that asked for it did not complete";
 
-export async function completeRestarting(provider: Provider, request: CompleteRequest, waits = RESTART_WAIT_MS, onAttempt: (spanId: string | null, restarts: number) => void = () => {}): Promise<{ turn: Turn; spanId: string | null }> {
+export async function completeRestarting(provider: Provider, request: CompleteRequest, waits = RESTART_WAIT_MS): Promise<{ turn: Turn; spanId: string | null }> {
   for (let restarts = 0; ; restarts++) {
     const trace = request.trace === undefined || restarts === 0 ? request.trace : { ...request.trace, spanId: crypto.randomUUID() };
-    onAttempt(trace?.spanId ?? null, restarts);
     try { return { turn: await provider.complete({ ...request, ...(trace === undefined ? {} : { trace }) }), spanId: trace?.spanId ?? null }; }
     catch (error) {
       const wait = waits[restarts];
@@ -158,16 +155,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
     } finally { prep.end({}); }
   }
 
-  function eagerBatch(model: Resolved): { tools: EagerTools<Outcome>; attempt: (spanId: string | null, restarts: number) => void } {
-    const trace = currentTrace();
-    let parent: string | null = null;
-    const tools = eagerTools<Outcome>({ parallel: dispatch.parallel, limit: setup.concurrency, signal: setup.signal,
-      start: (call, signal) => traceScope({ ...trace, parentSpanId: parent }, () => dispatch.run(call, model, signal)),
-      dropped: call => { setup.emit({ kind: "tool_end", call, outcome: { id: call.id, ok: false, text: DISCARDED } }); } });
-    return { tools, attempt: (spanId, restarts) => { parent = spanId; if (restarts > 0) tools.restart(); } };
-  }
-
-  async function ask(prepared: Prepared, eager: ReturnType<typeof eagerBatch>): Promise<{ turn: Turn; spanId: string | null }> {
+  async function ask(prepared: Prepared): Promise<{ turn: Turn; spanId: string | null }> {
     const { model, estimated, shaped, delivered } = prepared;
     let streamed = "";
     const asking = setup.spans.begin("model", model.model, null, crypto.randomUUID());
@@ -186,8 +174,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
         tools: shaped.tools,
         onText: text => { streamed += text; setup.emit({ kind: "text", text }); },
         onNotice: notice,
-        onToolUse: call => { eager.tools.offer(call); },
-      }, RESTART_WAIT_MS, eager.attempt));
+      }));
     } catch (error) {
       asking.end({ error: cut(errorMessage(error), 200) });
       throw withModelHint(error, model);
@@ -211,36 +198,33 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
       const prepared = await prepare(setup.compactRequested());
       if (!prepared.ok) return prepared;
       const model = prepared.data.model;
-      const eager = eagerBatch(model);
-      try {
-        const { turn, spanId } = await ask(prepared.data, eager);
-        const calls = turn.content.filter((block): block is ToolUse => block.type === "tool_use");
-        if (turn.stop === "limit" && limits++ < 2) {
-          notice("output limit reached; asking the model to continue in smaller pieces");
-          await setup.transcript.append({ type: "message", inbox: [], message: { role: "user", content: calls.length > 0
-            ? calls.map(call => ({ type: "tool_result", tool_use_id: call.id, is_error: true, content: "not run: the response was cut off at the output limit. Re-issue this call with complete arguments, in smaller pieces if needed." }))
-            : "The response reached the output limit. Continue from where it stopped, in smaller pieces." } });
-          continue;
-        }
-        if ((turn.stop === "pause" || (turn.stop === "tool_use" && calls.length === 0)) && pauses++ < 2) {
-          await setup.transcript.append({ type: "message", inbox: [], message: { role: "user", content: "Continue the existing request within its current scope." } });
-          continue;
-        }
-        if (turn.stop === "tool_use") {
-          limits = 0;
-          counts.toolCalls += calls.length;
-          const results = await traceScope({ ...currentTrace(), parentSpanId: spanId }, () => scheduleTools(calls, dispatch.parallel, async (call): Promise<ToolResultBlockParam> => {
-            const result = await (eager.tools.take(call) ?? dispatch.run(call, model, setup.signal));
-            return { type: "tool_result", tool_use_id: call.id, content: result.content, ...(result.ok ? {} : { is_error: true }) };
-          }, setup.concurrency));
-          setup.signal.throwIfAborted();
-          await readInbox(results, false);
-          continue;
-        }
-        if (turn.stop !== "end") return fail(`model stopped (${turn.completion ?? turn.stop}); partial response kept`);
-        if (await readInbox([], true)) continue;
-        return ok(null);
-      } finally { await eager.tools.discard(); }
+      const { turn, spanId } = await ask(prepared.data);
+      const calls = turn.content.filter((block): block is ToolUse => block.type === "tool_use");
+      if (turn.stop === "limit" && limits++ < 2) {
+        notice("output limit reached; asking the model to continue in smaller pieces");
+        await setup.transcript.append({ type: "message", inbox: [], message: { role: "user", content: calls.length > 0
+          ? calls.map(call => ({ type: "tool_result", tool_use_id: call.id, is_error: true, content: "not run: the response was cut off at the output limit. Re-issue this call with complete arguments, in smaller pieces if needed." }))
+          : "The response reached the output limit. Continue from where it stopped, in smaller pieces." } });
+        continue;
+      }
+      if ((turn.stop === "pause" || (turn.stop === "tool_use" && calls.length === 0)) && pauses++ < 2) {
+        await setup.transcript.append({ type: "message", inbox: [], message: { role: "user", content: "Continue the existing request within its current scope." } });
+        continue;
+      }
+      if (turn.stop === "tool_use") {
+        limits = 0;
+        counts.toolCalls += calls.length;
+        const results = await traceScope({ ...currentTrace(), parentSpanId: spanId }, () => scheduleTools(calls, dispatch.parallel, async (call): Promise<ToolResultBlockParam> => {
+          const result = await dispatch.run(call, model, setup.signal);
+          return { type: "tool_result", tool_use_id: call.id, content: result.content, ...(result.ok ? {} : { is_error: true }) };
+        }, setup.concurrency));
+        setup.signal.throwIfAborted();
+        await readInbox(results, false);
+        continue;
+      }
+      if (turn.stop !== "end") return fail(`model stopped (${turn.completion ?? turn.stop}); partial response kept`);
+      if (await readInbox([], true)) continue;
+      return ok(null);
     }
   }
 
