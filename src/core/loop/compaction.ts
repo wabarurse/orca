@@ -17,7 +17,6 @@ export type Compactor = {
   settings: RequestSettings | null;
   transcript: Transcript;
   signal: AbortSignal;
-  trace: { conversation: string; agent: string };
   notice: (text: string) => void;
 };
 
@@ -70,7 +69,7 @@ async function summarize(c: Compactor, source: MessageParam[]): Promise<Result<s
   requireFits(window, source, "summarization source");
   const lowest = effortUpTo(window.model, "low");
   const settings: RequestSettings = lowest === undefined ? { ...c.settings } : { ...c.settings, effort: lowest };
-  const result = await c.provider.complete({ trace: { project: c.trace.conversation, agent: c.trace.agent, purpose: "compaction" }, signal: c.signal,
+  const result = await c.provider.complete({ trace: { purpose: "compaction", spanId: null }, signal: c.signal,
     model: window.model, settings, system: instruction, tools: [], maxTokens: replyCap(window, source), onText: () => {}, messages: source });
   if (result.stop !== "end") return fail(`summary did not complete (${result.completion ?? result.stop})`);
   const text = result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n").trim();

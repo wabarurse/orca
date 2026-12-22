@@ -9,6 +9,7 @@ import { providerRequest, type RecoveryPolicy, type RetryOptions } from "./error
 import { validatedBase64 } from "./images";
 import { rememberCatalogLimits } from "./model";
 import type { CompleteRequest, Provider, Turn } from "./provider";
+import { callTrace } from "./usage";
 
 function imagePart(block: ImageBlockParam): Result<ChatCompletionContentPart> {
   const image = validatedBase64(block);
@@ -99,10 +100,14 @@ function toolUses(label: string, calls: Map<number, Call>): Result<Turn["content
   return ok(blocks);
 }
 
+const streamsToken = (delta: { content?: string | null | undefined; refusal?: string | null | undefined; tool_calls?: unknown[] | null | undefined }): boolean =>
+  (delta.content ?? "") !== "" || (delta.refusal ?? "") !== "" || (delta.tool_calls ?? []).length > 0;
+
 export async function readChatStream(label: string, stream: AsyncIterable<unknown>, onText: (text: string) => void, started: () => void): Promise<Turn> {
   const calls = new Map<number, Call>();
   let text = "", refusal = "", finish: string | null = null, problem: string | null = null;
   let usage: Turn["usage"];
+  const trace = callTrace();
   for await (const raw of stream) {
     started();
     const chunk = chunkShape.safeParse(raw);
@@ -119,6 +124,7 @@ export async function readChatStream(label: string, stream: AsyncIterable<unknow
     if (choice.finish_reason !== null && choice.finish_reason !== undefined) finish = choice.finish_reason;
     const delta = choice.delta;
     if (delta === null || delta === undefined) continue;
+    if (streamsToken(delta)) trace.firstToken();
     if (typeof delta.content === "string" && delta.content !== "") { text += delta.content; onText(delta.content); }
     if (typeof delta.refusal === "string" && delta.refusal !== "") { refusal += delta.refusal; onText(delta.refusal); }
     for (const [position, update] of (delta.tool_calls ?? []).entries()) {

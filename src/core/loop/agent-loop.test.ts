@@ -48,11 +48,36 @@ describe("an agent turn", () => {
       transcript, tools, system: "test", resolve: async () => ok({ model: "claude-sonnet-5-5", provider, settings: null, contextLimit: null }),
       context: async () => ({}), hooks, runtime: { ...runtime, confirm }, emit: event => { events.push(event); }, signal: new AbortController().signal,
       concurrency: 1, rolling: null, requireInput: true, compactRequested: () => false, spans: spanRecorder(conversation.id, "orchestrator", event => { events.push(event); }),
+      bubble: null, trace: null,
     };
     return { conversation: conversation.id, provider, events, transcript, agent: createAgent(config) };
   }
 
   describe("agent loop", () => {
+    test("each tool call of a batch is traced under the model call that asked for it, with what it returned", async () => {
+      const saved = `${"a".repeat(100)}\n[full output: /tmp/out.txt]`;
+      const look: Tool = { parallel: () => true, spec: { name: "look", description: "look", input_schema: { type: "object" } }, run: async () => saved };
+      const boom: Tool = { parallel: () => false, spec: { name: "boom", description: "boom", input_schema: { type: "object" } }, run: async () => { throw new Error("nope"); } };
+      const s = await setup([[toolUse("t1", "look", {}), toolUse("t2", "echo", { text: "hi" }), toolUse("t3", "missing", {}), toolUse("t4", "boom", {})], [text("done")]],
+        [look, echoTool(), boom]);
+      await put(s.conversation, "orchestrator", "user", "go", { images: [], delivery: "steer" });
+      expect((await s.agent.run()).status).toBe("done");
+      const Row = z.looseObject({ kind: z.string(), spanId: z.string().nullable(), parentSpanId: z.string().nullable(), traceId: z.string(), conversation: z.string().nullable() });
+      const rows = (await Bun.file(paths.traces).text()).split("\n").filter(line => line.length > 0).map(line => Row.parse(JSON.parse(line))).filter(row => row.conversation === s.conversation);
+      const spans = await readSpans(s.conversation);
+      const model = (spans.ok ? spans.data : []).find(span => span.kind === "model");
+      const agent = rows.find(row => row.kind === "agent");
+      expect(agent).toMatchObject({ parentSpanId: null, agent: "orchestrator", bubble: null, status: "done", modelCalls: 2, toolCalls: 4, v: 2 });
+      const tools = rows.filter(row => row.kind === "tool");
+      expect(tools.map(row => [row.spanId, row.parentSpanId, row.traceId])).toEqual(["t1", "t2", "t3", "t4"].map(id => [id, model?.id ?? "no model span", agent?.traceId ?? "no agent line"]));
+      expect(tools.map(row => [row.tool, row.readOnly, row.ok, row.error, row.resultBytes, row.truncated, row.savedToFile])).toEqual([
+        ["look", true, true, null, Buffer.byteLength(saved), true, true],
+        ["echo", false, true, null, "echo: hi".length, false, false],
+        ["missing", false, false, "unknown-tool", "unknown tool: missing".length, false, false],
+        ["boom", false, false, "failed", "nope".length, false, false],
+      ]);
+    });
+
     test("a message gets a reply, and nothing runs without input", async () => {
       const s = await setup([[text("hello back")]], []);
       expect((await s.agent.run()).status).toBe("done");
@@ -386,7 +411,7 @@ async function turnWith(cwd: string, parts: Parts): Promise<() => Promise<RunRes
   const agent = createAgent({
     conversation: conversation.id, agent: "orchestrator", role: "orchestrator", branch: null, cwd, data: cwd, trusted: false, pluginSkills: [], guard: [],
     transcript: openTranscript(paths.transcript(conversation.id, "orchestrator")), tools: [], runtime: idleRuntime, emit: () => {},
-    concurrency: 1, rolling: null, requireInput: true, compactRequested: () => false, spans: spanRecorder(conversation.id, "orchestrator", () => {}), ...parts,
+    concurrency: 1, rolling: null, requireInput: true, compactRequested: () => false, spans: spanRecorder(conversation.id, "orchestrator", () => {}), bubble: null, trace: null, ...parts,
   });
   await put(conversation.id, "orchestrator", "user", "hello", { images: [], delivery: "steer" });
   return agent.run;

@@ -6,7 +6,6 @@ import Anthropic from "@anthropic-ai/sdk";
 import type { Tool as ApiTool, MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import type { ResponseFunctionToolCall, ResponseOutputItem } from "openai/resources/responses/responses";
 import { z } from "zod";
-import { usageEvent } from "../config";
 import type { Result } from "../config/result";
 import { codexSSE, fakeCodexTokens } from "../test/codex";
 import { fakeProvider, text } from "../test/fake-provider";
@@ -23,7 +22,7 @@ import { contextWarning, ollama, ollamaModels, ollamaToolSupport } from "./ollam
 import { chatMessages, openrouter, readChatStream } from "./openrouter";
 import { closedPort, fakeOllama, ollamaToolReply } from "../test/ollama";
 import type { CompleteRequest, Turn } from "./provider";
-import { metered, recordRetry, usageScope } from "./usage";
+import { callTrace, metered, recordRetry, traceScope } from "./usage";
 
 describe("Codex requests and replies", () => {
   let mockFetch: ReturnType<typeof spyOn<typeof globalThis, "fetch">> | undefined;
@@ -357,8 +356,8 @@ describe("Codex requests and replies", () => {
     const tokens=fakeCodexTokens(),sent:Record<string,unknown>[]=[];
     intercept(async req=>{sent.push(await json(req));return codexSSE([{type:'response.completed',response:{status:'completed',output:[message]}}]);});
     const p=openai(async()=>tokens),base={...request(),system:'stable role'};
-    await p.complete({...base,trace:{project:'one',run:'first'}});
-    await p.complete({...base,messages:[{role:'user',content:'new assignment'}],trace:{project:'two',run:'second'}});
+    await p.complete({...base,trace:{purpose:'one',spanId:'first'}});
+    await p.complete({...base,messages:[{role:'user',content:'new assignment'}],trace:{purpose:'two',spanId:'second'}});
     await p.complete({...base,system:'changed role'});
     expect(sent[0]?.prompt_cache_key).toBe(sent[1]?.prompt_cache_key);
     expect(sent[2]?.prompt_cache_key).not.toBe(sent[0]?.prompt_cache_key);
@@ -380,7 +379,7 @@ describe("Codex requests and replies", () => {
       return codexSSE([{type:'response.completed',response:{status:'completed',output:[message]}}]);});
     const base={...request(),system:'stable',cacheScope:'/private/local/transcript-one.jsonl'};
     await openai(async()=>tokens).complete(base);
-    await openai(async()=>tokens).complete({...base,messages:[{role:'user',content:'next task'}],trace:{run:'new-run'}});
+    await openai(async()=>tokens).complete({...base,messages:[{role:'user',content:'next task'}],trace:{purpose:'agent',spanId:'new-run'}});
     await openai(async()=>tokens).complete({...base,cacheScope:'/private/local/transcript-two.jsonl'});
     expect(sent[0]?.session).toMatch(/^[a-f0-9]{64}$/);
     expect(sent[0]?.body).toHaveProperty("prompt_cache_key", sent[0]?.session);
@@ -488,8 +487,8 @@ describe("prompt caching", () => {
 
   test("local cache-routing scope and trace never enter Anthropic model payloads", async () => {
     const { sdk, sent } = client(), p = anthropic(sdk, { promptCache: true });
-    await p.complete({ ...request, cacheScope: "/local/one", trace: { run: "one" } });
-    await p.complete({ ...request, cacheScope: "/local/two", trace: { run: "two" } });
+    await p.complete({ ...request, cacheScope: "/local/one", trace: { purpose: "agent", spanId: "one" } });
+    await p.complete({ ...request, cacheScope: "/local/two", trace: { purpose: "agent", spanId: "two" } });
     expect(sent[1]).toEqual(sent[0]); expect(JSON.stringify(sent)).not.toContain("/local/");
   });
 });
@@ -612,30 +611,38 @@ describe("usage accounting", () => {
   const parseLine = (line: string): unknown => JSON.parse(line);
   let home = "", prior: string | undefined;
   afterEach(async () => { if (prior === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = prior; if (home !== "") await rm(home, { recursive: true, force: true }); });
-  test("accounting includes foreground, summaries, tools, search and retries without recording payloads", async () => {
+  test("accounting includes foreground, summaries, search and retries with their trace ids, without recording payloads", async () => {
     prior = process.env.ORCA_HOME; home = await mkdtemp(join(tmpdir(), "orca-usage-")); process.env.ORCA_HOME = home;
     const fake = fakeProvider([[text("private response")]]), original = fake.complete;
-    fake.complete = async request => { recordRetry("anthropic", { attempt: 1, reason: "timeout" }); return { ...await original(request), inputTokens: 100, usage: { input: 100, cachedInput: 40, output: 10 } }; };
+    fake.complete = async request => {
+      recordRetry("anthropic", { attempt: 1, reason: "timeout" });
+      callTrace().firstToken();
+      return { ...await original(request), inputTokens: 100, usage: { input: 100, cachedInput: 40, output: 10 } };
+    };
     const provider = metered({ ...fake, search: async () => ({ sources: [] }) });
-    await provider.complete({ trace: { project: "p", agent: "orchestrator", purpose: "rolling-summary" }, model: "test", messages: [{ role: "user", content: "private prompt" }], tools: [], maxTokens: 10, onText() {} });
+    const context = { conversation: "p", agent: "orchestrator", bubble: "b", traceId: "trace-1", parentSpanId: "agent-1" };
+    await traceScope(context, () => provider.complete({ trace: { purpose: "rolling-summary", spanId: "model-1" }, model: "test", settings: { effort: "low", fast: false },
+      messages: [{ role: "user", content: "private prompt" }], tools: [], maxTokens: 10, onText() {} }));
     const search = provider.search;
     if (search === undefined) throw new Error("metered provider lost search");
-    await usageScope({ project: "p", agent: "worker-x" }, () => search({ model: "test", query: "private query", maxResults: 1, signal: new AbortController().signal }));
-    await usageEvent({ kind: "tool", project: "p", tool: "read", durationMs: 5 });
-    const log = await readFile(join(home, "usage.jsonl"), "utf8");
-    const kinds = log.trim().split("\n").map(line => logLine.parse(parseLine(line)).kind);
-    expect(kinds.filter(kind => kind === "model").length).toBe(2);
-    expect(kinds).toContain("retry");
-    const model = z.object({ build: z.string(), toolCalls: z.literal(0) }).safeParse(parseLine(log.trim().split("\n").find(line => line.includes('"kind":"model"')) ?? "null"));
-    expect(model.success).toBe(true);
-    expect(log).not.toContain("private"); expect(log).toContain("rolling-summary"); expect(log).toContain("web-search");
+    await traceScope({ ...context, agent: "worker-x", parentSpanId: "tool-1" }, () => search({ model: "test", query: "private query", maxResults: 1, signal: new AbortController().signal }));
+    const log = await readFile(join(home, "traces.jsonl"), "utf8");
+    const lines = log.trim().split("\n").map(parseLine);
+    expect(lines.map(line => logLine.parse(line).kind)).toEqual(["retry", "model", "model"]);
+    expect(lines[0]).toMatchObject({ v: 2, traceId: "trace-1", parentSpanId: "model-1", spanId: null, provider: "anthropic" });
+    expect(lines[1]).toMatchObject({ v: 2, traceId: "trace-1", spanId: "model-1", parentSpanId: "agent-1", conversation: "p", agent: "orchestrator", bubble: "b",
+      purpose: "rolling-summary", effort: "low", fast: false, retries: 1, toolCalls: 0, toolNames: [], contextTokens: 100,
+      usage: { input: 100, cachedInput: 40, cacheWriteInput: null, output: 10, reasoning: null }, ok: true });
+    expect(z.object({ ttftMs: z.number(), durationMs: z.number(), build: z.string() }).safeParse(lines[1]).success).toBe(true);
+    expect(lines[2]).toMatchObject({ purpose: "web-search", agent: "worker-x", parentSpanId: "tool-1", traceId: "trace-1", ttftMs: null });
+    expect(log).not.toContain("private");
   });
 
   test("failure diagnostics identify the selected account and HTTP status without exposing payloads", async () => {
     prior = process.env.ORCA_HOME; home = await mkdtemp(join(tmpdir(), "orca-usage-error-")); process.env.ORCA_HOME = home;
     const provider = metered({ ...fakeProvider([]), account: "anthropic:personal", complete: async () => { throw new ModelRequestError("exhausted", 429); } });
     await expect(provider.complete({ model: "test", messages: [], tools: [], maxTokens: 10, onText() {} })).rejects.toThrow("anthropic:personal: Provider rate limit");
-    const events = (await readFile(join(home, "usage.jsonl"), "utf8")).trim().split("\n").map(parseLine);
+    const events = (await readFile(join(home, "traces.jsonl"), "utf8")).trim().split("\n").map(parseLine);
     expect(events[0]).toMatchObject({ account: "anthropic:personal", errorKind: "exhausted", errorReason: "rate-limit", httpStatus: 429, ok: false });
   });
 
@@ -1152,4 +1159,59 @@ describe("OpenAI API keys", () => {
     expect(third.include).toBeUndefined();
     expect(third.reasoning).toBeUndefined();
   });
+});
+
+describe("time to first token", () => {
+  const GAP_MS = 60;
+  let home = "", prior: string | undefined, mockFetch: ReturnType<typeof spyOn<typeof globalThis, "fetch">> | undefined;
+  beforeEach(async () => { prior = process.env.ORCA_HOME; home = await mkdtemp(join(tmpdir(), "orca-ttft-")); process.env.ORCA_HOME = home; });
+  afterEach(async () => {
+    mockFetch?.mockRestore(); mockFetch = undefined;
+    if (prior === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = prior;
+    await rm(home, { recursive: true, force: true });
+  });
+  const sse = (events: unknown[], named: boolean): string[] => events.map(event => {
+    const type = z.object({ type: z.string() }).safeParse(event);
+    return `${named && type.success ? `event: ${type.data.type}\n` : ""}data: ${JSON.stringify(event)}\n\n`;
+  });
+  const slow = (before: string[], after: string[]): Response => new Response(new ReadableStream({
+    async start(controller) {
+      const bytes = new TextEncoder();
+      for (const part of before) controller.enqueue(bytes.encode(part));
+      await Bun.sleep(GAP_MS);
+      for (const part of after) controller.enqueue(bytes.encode(part));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const serve = (response: () => Response) => {
+    mockFetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async () => response(), { preconnect: fetch.preconnect }));
+  };
+  const claudeStart = { type: "message_start", message: { id: "m", type: "message", role: "assistant", content: [], model: "claude-test", stop_reason: null, stop_sequence: null, usage: { input_tokens: 3, output_tokens: 0 } } };
+  const claudeRest = [{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "OK" } },
+    { type: "content_block_stop", index: 0 }, { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } }, { type: "message_stop" }];
+  const chatStart = { choices: [{ delta: { role: "assistant" }, finish_reason: null }] };
+  const chatRest = [{ choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] }, { choices: [], usage: { prompt_tokens: 3, completion_tokens: 5 } }];
+  const codexDone = { type: "response.completed", response: { status: "completed", usage: { input_tokens: 3, output_tokens: 5 },
+    output: [{ type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "OK", annotations: [] }] }] } };
+  const codexRest = [{ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: "OK" }, codexDone];
+  const cases: [string, () => Parameters<typeof metered>[0], () => Response, string | null][] = [
+    ["anthropic messages", () => anthropic(new Anthropic({ apiKey: "test-only", baseURL: "https://api.anthropic.test" }), { promptCache: true }),
+      () => slow(sse([claudeStart], true), sse(claudeRest, true)), "5m"],
+    ["chat completions (openrouter, ollama)", () => openrouter("sk-or-test", { recovery: { enabled: true, account: "openrouter:work" }, retry: null }),
+      () => slow(sse([chatStart], false), [...sse(chatRest, false), "data: [DONE]\n\n"]), null],
+    ["openai responses (codex)", () => openai(async () => fakeCodexTokens()),
+      () => slow(sse([{ type: "response.created", response: { id: "r" } }], false), sse(codexRest, false)), null],
+  ];
+  for (const [label, client, response, ttl] of cases) {
+    test(`${label}: the first streamed token, not the first event, sets ttftMs`, async () => {
+      serve(response);
+      const turn = await metered(client()).complete({ model: "test-model", messages: [{ role: "user", content: "hi" }], tools: [], maxTokens: 10, onText() {} });
+      expect(turn.stop).toBe("end");
+      const line = z.object({ ttftMs: z.number(), durationMs: z.number(), cacheTtl: z.string().nullable(), decodeTps: z.number().nullable() })
+        .parse(JSON.parse((await readFile(join(home, "traces.jsonl"), "utf8")).trim()));
+      expect(line.ttftMs).toBeGreaterThanOrEqual(GAP_MS - 10);
+      expect(line.ttftMs).toBeLessThanOrEqual(line.durationMs);
+      expect(line.cacheTtl).toBe(ttl);
+    });
+  }
 });

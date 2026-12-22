@@ -116,7 +116,7 @@ export class RollingCompactor {
     const small = this.options.small ? smallModel(providerFor(b.window.model)) : null;
     job.promise = summarizeOlder(messages.slice(carried ? 1 : 0, cut), abort.signal,
       { model: b.window.model, small, provider: b.provider, contextLimit: b.window.contextLimit },
-      { conversation: this.conversation, previous, onRequest: arm, onRepair: reason => { b.notice(`summary rejected (${reason}); retrying once…`); } })
+      { previous, onRequest: arm, onRepair: reason => { b.notice(`summary rejected (${reason}); retrying once…`); } })
       .then(memory => { job.memory = memory; }, (error: unknown) => { job.error = error; })
       .finally(() => { clearTimeout(timer); job.settled = true; });
     this.job = job;

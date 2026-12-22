@@ -3,6 +3,7 @@ import { MCP_USAGE } from "./mcp";
 import { PLUGIN_USAGE } from "./plugin";
 import { SYNC_USAGE } from "./sync";
 import { PROMPT_USAGE } from "./prompt";
+import { TRACES_USAGE } from "./traces";
 
 const line = (usage: string, about: string): string => `${usage.padEnd(37)} ${about}`;
 const CHAT_COMMANDS = COMMANDS.filter(c => c.run !== null).map(c => line(commandUsage(c), c.description)).join("\n  ");
@@ -20,6 +21,7 @@ export const USAGE = `orca [start] [folder]            open the TUI for a folder
   orca msg "text" [--conversation id]  send input to a conversation's orchestrator
   orca list                            conversations
   orca spans [conversation] [--json]   where the wall-clock time went
+  ${TRACES_USAGE}  the global trace log (model and tool calls, tokens, TTFT); migrate moves usage.jsonl into it
   orca delete --conversation id        stop its agents and remove it
   orca bubbles                         bubbles and each one's home folder
   orca bubble <name|id> --dir <folder>  set a bubble's home folder (chats there see it first)
@@ -58,11 +60,11 @@ const GUIDANCE = `How to use it as an agent:
   run orca reload. It is allowed on your own conversation: the chat's plugin host restarts at once with the installed
   plugins and the TUI follows by itself; the daemon, transcript, queued inbox, memory and running agents stay.
   It answers "reloaded: N plugins (changed: ...)".
-- Read-only, safe any time: help, skill, version, prompt (show, path), list, bubbles, bubble merge --dry-run, spans, plugin list/show/check/help,
+- Read-only, safe any time: help, skill, version, prompt (show, path), list, bubbles, bubble merge --dry-run, spans, traces path, traces migrate --dry-run, plugin list/show/check/help,
   plugin config without --set/--unset, mcp, mcp test, clean --preview, and model, effort, fast, accounts, mux or
   notifications without an argument (they list the choices, the current one marked *).
 - Change state; only when the user asks: model/effort/fast/accounts/mux/notifications with an argument, compact, stop,
-  clear-chat, msg, rename, bubble, bubble rename, bubble merge, bubble join, sync, sync off/on, sync plugins off/on, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
+  clear-chat, msg, rename, traces migrate, bubble, bubble rename, bubble merge, bubble join, sync, sync off/on, sync plugins off/on, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
   --set/--unset, mcp login/logout, prompt add. A running TUI shows a changed model, effort or account within a few seconds.
 - Never without an explicit request, and never on your own conversation: delete, bubble remove (and --everywhere), sync login/logout, daemon stop, kill, clean (without --preview),
   pull, login, logout (orca reload is the exception above: use it, not daemon stop, to load plugins). They end agents, remove data, replace the binary or change sign-in.

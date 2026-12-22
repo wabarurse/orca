@@ -149,7 +149,22 @@ What the core is:
   `infra-minio` bucket `orca` through Bun's S3 client; SQL migrations in `server/migrations/`; Dokploy compose, Tailscale
   only) imports only `src/core/sync/items.ts` and `src/config/result.ts`; see `server/README.md`.
 - Spans: model requests, tool calls, waits, launches and compactions go to the conversation's `spans.jsonl`
-  (`orca spans`). The 12 tools: `bash`, `read`, `write`, `edit` (orchestrator: `read` only), `subagent`, `inbox`,
+  (`orca spans`): the per-chat timeline the TUI and `orca spans` show, removed with the chat.
+- Traces: `~/.orca/traces.jsonl` (`src/config/traces.ts`, schema `v: 2`; fields and jq/DuckDB queries in
+  `skills/orca/traces.md`) is the one global metrics log: a `model` line per provider request (`metered`,
+  `src/api/usage.ts`: tokens, TTFT, cache, tool names), a `tool` line per tool call (`src/core/loop/dispatch.ts`), a
+  `retry` line per provider retry and an `agent` line per agent run (`createAgent`). Ids come from an
+  AsyncLocalStorage scope (`traceScope`/`currentTrace`): one `traceId` per orchestrator turn, kept by the workers it
+  spawns (the run record's `trace`), and `parentSpanId` chains tool → model call → agent run → spawning `subagent`
+  call. TTFT is marked in each streaming client with `callTrace().firstToken()`. Spans and traces share ids (a model
+  span's id is the model line's `spanId`, a tool span's the call id), so they join instead of drifting; metrics are
+  read from traces only. Every append takes `.runtime/traces.lock`; under it the writer first moves a leftover
+  `usage.jsonl` (the old name, still written by agents of an older build) in: it is renamed to
+  `usage.jsonl.migrating`, copied to `backups/usage.jsonl.<stamp>` (never deleted), converted to `v: 1` lines (old
+  fields kept, new ids `null`), appended to a copy of `traces.jsonl` that is verified (line count, per-kind counts,
+  token sums, every line equal) and renamed over it. A crash resumes from the staged file without doubling it; a
+  failure puts `usage.jsonl` back, writes `.runtime/traces-migration-failed` and stops automatic tries until
+  `orca traces migrate` (`--dry-run` only verifies). The 12 tools: `bash`, `read`, `write`, `edit` (orchestrator: `read` only), `subagent`, `inbox`,
   `memory`, `notebook`, `behavior`, `skill`, `web_search`, `mcp`.
 - Skills: the `skill` tool returns one file in at most 32,000 bytes (`SKILL_BYTES`, `src/core/tools/skill.ts`); a
   longer one is cut at a line with a note naming the bash command that reads on. `skill({name: "<skill>/<file>"})`
@@ -173,11 +188,11 @@ What the core is:
   `ORCA_KEYLOG=/tmp/orca-keys.log bun run dev` logs what each key delivers. Terminal notifications (OSC 9/99/777,
   7501 tab status, 9;4 progress) are written only by the visible TUI through OpenTUI's `NativeSession.write`.
 
-Layout: `src/config` (paths, config.toml, state.sqlite, usage.jsonl), `src/api` (providers, accounts, OAuth),
+Layout: `src/config` (paths, config.toml, state.sqlite, traces.jsonl, storage locks), `src/api` (providers, accounts, OAuth),
 `src/core` (transcript, inbox, bubbles, archive, images, `loop/`, `tools/`, `plugins/`, `runner/`, `daemon/`,
 `sync/`, session, headless, trust, knowledge), `src/tui` (OpenTUI view, app shell, work page), `src/cli`, `src/test`
 (shared fixtures), `skills/` (shipped with orca), `server/` (the sync server; secrets such as `server/.env` are
-gitignored). Home: `config.toml`, `system-prompt.md`, `mcp.json`, `usage.jsonl`, `archive.sqlite`,
+gitignored). Home: `config.toml`, `system-prompt.md`, `mcp.json`, `traces.jsonl`, `backups/`, `archive.sqlite`,
 `sync.json`, `sync/`, `plugins/`, `skills/`, `global/<plugin>/`, `bubbles/<id>/`, `conversations/<id>/{meta.json, transcript/, inbox/,
 runs/, logs/, daemon/, host/, data/, images/}`, `worktrees/<conversation>/<branch>`, `.runtime/`.
 
