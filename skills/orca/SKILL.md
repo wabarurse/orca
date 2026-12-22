@@ -46,6 +46,10 @@ Rules:
   through `subagent` spawn's `model`/`effort`, when the user asks for it. `orca model list` prints the models of the
   signed-in accounts (at most 40 per account; `text` filters) and changes nothing; `orca model <id>` refuses an id no
   account offers with exit code 2.
+- Compaction: the orchestrator (only it) compacts in the background from 25% of the window. When the user asks, change
+  that in `~/.orca/config.toml`: `[[compaction.overrides]]` with `model` (exact id, with any `external:`/`ollama:`
+  prefix), `trigger` (0.05-0.9) and optional `account` (`<provider>:<name>`, while selected). Low values wait for ~16k
+  message tokens; high ones can block the chat on small windows. One bad entry disables all, with a notice.
 - Bubbles: `orca bubble rename <name|id> <new name>`, `orca bubble merge` and `orca bubble <name|id> --dir <folder>`
   change them, only when the user asks; `orca bubble remove` only on an explicit request (`--everywhere` also deletes it
   on the sync server and the user's other devices).

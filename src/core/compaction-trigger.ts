@@ -1,12 +1,11 @@
-import { TRIGGER_FRACTION } from "./loop/rolling";
-import { loadCompactionConfig, type CompactionOverride } from "../config";
+import { loadCompactionConfig, ok, type CompactionOverride, type Result } from "../config";
 import { selectedAccount } from "./settings";
 
-export async function compactionTrigger(model: string): Promise<number> {
-  const parsed = await loadCompactionConfig();
-  if (!parsed.ok) { console.error(parsed.error); return TRIGGER_FRACTION; }
+export async function compactionTrigger(model: string): Promise<Result<number | null>> {
+  const overrides = await loadCompactionConfig();
+  if (!overrides.ok) return overrides;
   const account = await selectedAccount(model);
-  return triggerOf(parsed.data, model, `${account.provider}:${account.profile}`) ?? TRIGGER_FRACTION;
+  return ok(triggerOf(overrides.data, model, `${account.provider}:${account.profile}`));
 }
 
 export function triggerOf(overrides: CompactionOverride[], model: string, account: string): number | null {

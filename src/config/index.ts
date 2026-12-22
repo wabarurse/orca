@@ -4,4 +4,4 @@ export { paths } from "./paths";
 export { readState, updateState } from "./state";
 export { usageEvent } from "./usage-log";
 export { defaults, loadConfig, parseConfig, saveConfig, type Config, type Runner } from "./config";
-export { loadCompactionConfig, parseCompaction, TRIGGER_MAX, TRIGGER_MIN, type CompactionOverride } from "./compaction";
+export { loadCompactionConfig, parseCompaction, type CompactionOverride } from "./compaction";
