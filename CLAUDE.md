@@ -118,7 +118,10 @@ What the core is:
   for the same agent exits with 70. A run record changes only under `runs/<agent>.json.lock`; the launcher adds the
   runner's handle, the agent its own pid, and a process writes only the record whose `run` id it was started with
   (`updateOwnRun`). A storage lock (`src/config/lock.ts`) whose owner is dead, or that has no readable `owner.json`
-  (or a leftover `takeover/`) and is over 5 s old by its folder time, is taken over. A daemon start holds `daemon/starting` (`ensureDaemon`): other callers wait for it instead of
+  (or a leftover `takeover/`, which is renamed away so only one taker proceeds) and is over 5 s old by its folder
+  time, is taken over; an `owner.json` that exists but cannot be read counts as held. Limits: a holder stopped for 5 s
+  or more between creating the folder and writing its owner (SIGSTOP, sleep) can lose it, and a clock moved back
+  keeps an ownerless lock held until it catches up. A daemon start holds `daemon/starting` (`ensureDaemon`): other callers wait for it instead of
   launching, a dead owner's marker is taken over, and a live owner gives its start up after 120 s. A plugin host start is
   claimed the same way (`host/starting`): one caller spawns `orca host`, the others wait for its socket; the host
   itself serves only while it holds `host/lock`, and writes `host/sock.path` atomically after it listens. A start

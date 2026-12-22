@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
@@ -244,6 +244,7 @@ describe("a storage lock left without an owner", () => {
     ["a partial owner.json", lock => { mkdirSync(lock); writeFileSync(join(lock, "owner.json"), '{"pid":4'); }, true],
     ["a dead owner and a leftover takeover", lock => { mkdirSync(join(lock, "takeover"), { recursive: true }); writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: 999_999, since: new Date(0).toISOString() })); }, true],
     ["a live owner", lock => { mkdirSync(lock); writeFileSync(join(lock, "owner.json"), live); }, false],
+    ["an owner.json it cannot read", lock => { mkdirSync(lock); writeFileSync(join(lock, "owner.json"), live); chmodSync(join(lock, "owner.json"), 0); }, false],
   ];
   for (const [label, leave, freed] of cases) {
     test(`${label}: ${freed ? "is taken over once it is a few seconds old" : "stays held however old"}`, async () => {
@@ -252,10 +253,49 @@ describe("a storage lock left without an owner", () => {
       expect(await tryStorageLock(lock, null)).toBeNull();
       const old = new Date(Date.now() - 60_000);
       for (const dir of [lock, join(lock, "takeover")]) if (existsSync(dir)) utimesSync(dir, old, old);
-      const release = await tryStorageLock(lock, null);
+      let release = await tryStorageLock(lock, null);
+      for (let attempt = 0; attempt < 3 && release === null; attempt++) release = await tryStorageLock(lock, null);
       expect(release !== null).toBe(freed);
       await release?.();
       if (freed) expect(await withStorageLock(lock, async () => "written")).toBe("written");
     });
   }
+});
+
+describe("taking over a stale storage lock", () => {
+  const LOCK_MODULE = resolve(import.meta.dir, "../config/lock.ts");
+  test("with a leftover takeover folder, 16 processes at once never hold it together and none of them fails", async () => {
+    for (let trial = 0; trial < 3; trial++) {
+      const dir = mkdtempSync(join(tmpdir(), "orca-lock-race-")), lock = join(dir, "shared.lock");
+      try {
+        mkdirSync(join(lock, "takeover"), { recursive: true });
+        writeFileSync(join(lock, "owner.json"), trial === 1 ? "" : JSON.stringify({ pid: 999_999, since: new Date(0).toISOString() }));
+        const old = new Date(Date.now() - 60_000);
+        for (const folder of [join(lock, "takeover"), lock]) utimesSync(folder, old, old);
+        const start = Date.now() + 400;
+        const racers = Array.from({ length: 16 }, () => Bun.spawn([process.execPath, "-e", `
+          const { tryStorageLock } = await import(${JSON.stringify(LOCK_MODULE)});
+          while (Date.now() < ${start}) await Bun.sleep(1);
+          for (const deadline = Date.now() + 8000; Date.now() < deadline;) {
+            const release = await tryStorageLock(${JSON.stringify(lock)}, null);
+            if (release !== null) {
+              const from = Date.now();
+              await Bun.sleep(150);
+              const to = Date.now();
+              await release();
+              console.log(JSON.stringify([from, to]));
+              process.exit(0);
+            }
+            await Bun.sleep(5);
+          }
+          console.log("timeout");
+        `], { stdout: "pipe", stderr: "pipe" }));
+        const results = await Promise.all(racers.map(async racer => ({ code: await racer.exited, out: (await new Response(racer.stdout).text()).trim(), err: (await new Response(racer.stderr).text()).trim() })));
+        expect(results.filter(result => result.code !== 0 || result.err.length > 0)).toEqual([]);
+        const held = results.map(result => z.tuple([z.number(), z.number()]).parse(json(result.out))).sort((a, b) => a[0] - b[0]);
+        expect(held).toHaveLength(16);
+        for (let i = 1; i < held.length; i++) expect(held[i]?.[0] ?? 0, `trial ${trial}`).toBeGreaterThanOrEqual(held[i - 1]?.[1] ?? 0);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+  }, 60_000);
 });

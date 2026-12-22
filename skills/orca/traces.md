@@ -34,6 +34,9 @@ call id; a model call's `spanId` is also the id of its `model` span in the chat'
 
 ## jq
 
+A write cut short (a full disk) can leave one line that is not JSON; `jq -R 'fromjson?'` skips it, as DuckDB's
+`ignore_errors` does. The `-s` queries below assume none.
+
 ```bash
 T=~/.orca/traces.jsonl
 jq -s '[.[] | select(.kind=="model" and .ttftMs!=null)] | group_by(.model) | map({model: .[0].model, calls: length, ttftMs: (map(.ttftMs) | add / length | round)})' $T
@@ -44,7 +47,7 @@ jq -c 'select(.kind=="model" and .purpose=="rolling-summary-repair") | {at, mode
 ## DuckDB
 
 ```sql
-create view t as select * from read_json_auto('~/.orca/traces.jsonl', sample_size = -1);
+create view t as select * from read_json_auto('~/.orca/traces.jsonl', sample_size = -1, ignore_errors = true);
 
 -- TTFT per model (agent requests)
 select model, count(*) calls, round(avg(ttftMs)) avg_ms, quantile_cont(ttftMs, 0.5) p50, quantile_cont(ttftMs, 0.9) p90, round(avg(decodeTps), 1) tok_s

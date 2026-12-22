@@ -39,25 +39,40 @@ export function ownerAlive(owner: { pid: number; since: string }, started: (pid:
   return start === null || !Number.isFinite(since) || start <= since + START_SLACK_MS;
 }
 
-export async function lockOwner(path: string): Promise<LockOwner | null> {
+type OwnerRead = { kind: "owner"; owner: LockOwner } | { kind: "none" } | { kind: "unreadable" };
+
+async function readOwner(path: string): Promise<OwnerRead> {
   let text: string;
-  try { text = await readFile(`${path}/owner.json`, "utf8"); } catch { return null; }
+  try { text = await readFile(`${path}/owner.json`, "utf8"); }
+  catch (error) { return errorCode(error) === "ENOENT" ? { kind: "none" } : { kind: "unreadable" }; }
   let raw: unknown;
-  try { raw = JSON.parse(text); } catch { return null; }
+  try { raw = JSON.parse(text); } catch { return { kind: "none" }; }
   const owner = OwnerFile.safeParse(raw);
-  if (!owner.success) return null;
-  return { pid: owner.data.pid, since: owner.data.since, project: owner.data.project ?? null };
+  if (!owner.success) return { kind: "none" };
+  return { kind: "owner", owner: { pid: owner.data.pid, since: owner.data.since, project: owner.data.project ?? null } };
+}
+
+export async function lockOwner(path: string): Promise<LockOwner | null> {
+  const read = await readOwner(path);
+  return read.kind === "owner" ? read.owner : null;
 }
 
 export const OWNERLESS_STALE_MS = 5_000;
 
 const ownerlessStale = (mtimeMs: number): boolean => Date.now() - mtimeMs >= OWNERLESS_STALE_MS;
 
+function heldBy(read: OwnerRead, mtimeMs: number): boolean {
+  switch (read.kind) {
+    case "owner": return ownerAlive(read.owner);
+    case "none": return !ownerlessStale(mtimeMs);
+    case "unreadable": return true;
+  }
+}
+
 export async function lockHeld(path: string): Promise<boolean> {
   const info = await stat(path).catch(() => null);
   if (info === null) return false;
-  const owner = await lockOwner(path);
-  return owner === null ? !ownerlessStale(info.mtimeMs) : ownerAlive(owner);
+  return heldBy(await readOwner(path), info.mtimeMs);
 }
 
 export const describeOwner = (owner: LockOwner | null): string =>
@@ -100,31 +115,43 @@ async function takeOverDead(path: string): Promise<boolean> {
   return true;
 }
 
-async function claim(path: string): Promise<"made" | "stale" | "held" | "gone"> {
+async function clearStaleClaim(path: string): Promise<void> {
+  const info = await stat(path).catch(() => null);
+  if (info === null || !ownerlessStale(info.mtimeMs)) return;
+  const aside = `${path}.stale-${randomUUID()}`;
+  try { await rename(path, aside); }
+  catch { return; }
+  await rm(aside, { recursive: true, force: true }).catch(() => {});
+}
+
+async function claim(path: string): Promise<"made" | "held" | "gone"> {
   try { await mkdir(path); return "made"; }
   catch (error) {
     const code = errorCode(error);
     if (code === "ENOENT") return "gone";
     if (code !== "EEXIST") throw error;
-    const info = await stat(path).catch(() => null);
-    return info !== null && ownerlessStale(info.mtimeMs) ? "stale" : "held";
+    await clearStaleClaim(path);
+    return "held";
   }
 }
 
-const sameOwner = (a: LockOwner | null, b: LockOwner | null): boolean =>
-  a === null ? b === null : b !== null && b.pid === a.pid && b.since === a.since && !ownerAlive(b);
+function sameOwner(a: OwnerRead, b: OwnerRead): boolean {
+  if (a.kind === "none") return b.kind === "none";
+  if (a.kind !== "owner" || b.kind !== "owner") return false;
+  return b.owner.pid === a.owner.pid && b.owner.since === a.owner.since && !ownerAlive(b.owner);
+}
 
 async function claimDead(path: string): Promise<"claimed" | "held" | "gone"> {
   const before = await stat(path).catch(() => null);
   if (before === null) return "gone";
-  const dead = await lockOwner(path);
-  if (dead === null ? !ownerlessStale(before.mtimeMs) : ownerAlive(dead)) return "held";
+  const dead = await readOwner(path);
+  if (heldBy(dead, before.mtimeMs)) return "held";
   const takeover = `${path}/takeover`;
   const claimed = await claim(takeover);
-  if (claimed === "gone" || claimed === "held") return claimed;
-  const now = await lockOwner(path), still = await stat(path).catch(() => null);
+  if (claimed !== "made") return claimed;
+  const now = await readOwner(path), still = await stat(path).catch(() => null);
   if (sameOwner(dead, now) && still !== null && still.ino === before.ino) return "claimed";
-  if (claimed === "made") await rmdir(takeover).catch(() => {});
+  await rmdir(takeover).catch(() => {});
   return "held";
 }
 
