@@ -3,9 +3,10 @@ import { codexProfiles, readCodexTokens } from "./codex";
 import { validateProfile } from "./oauth";
 import { apiKeyProfiles, readApiKey } from "./api-keys";
 import { readOllamaUrl } from "./ollama";
+import { readExternal } from "./external";
 import { loadConfig, type Config } from "../../config";
 
-export type ProviderName = "anthropic" | "openai" | "openrouter" | "ollama";
+export type ProviderName = "anthropic" | "openai" | "openrouter" | "ollama" | "external";
 
 export type AccountRef = { provider: ProviderName; profile: string };
 export const accountId = (ref: AccountRef) => `${ref.provider}:${ref.profile}`;
@@ -27,6 +28,7 @@ export function configuredProfile(config: Config, name: ProviderName): string {
     case "openai": return config.openaiAccount;
     case "openrouter": return config.openrouterAccount;
     case "ollama": return config.ollamaAccount;
+    case "external": return config.externalAccount;
   }
 }
 
@@ -37,6 +39,7 @@ export function accountPatch(name: ProviderName, profile: string): Partial<Confi
     case "openai": return { openaiAccount: saved };
     case "openrouter": return { openrouterAccount: saved };
     case "ollama": return { ollamaAccount: saved };
+    case "external": return { externalAccount: saved };
   }
 }
 
@@ -49,11 +52,29 @@ const SUBSCRIPTIONS: Record<ProviderName, { profiles: () => string[]; signedIn: 
   openai: { profiles: codexProfiles, signedIn: profile => readCodexTokens(profile).then(tokens => tokens !== null), source: "codex (chatgpt subscription)" },
   openrouter: null,
   ollama: null,
+  external: null,
 };
+
+type Saved = { ok: boolean; source: string; retry: string };
+
+async function savedAccount(name: ProviderName, profile: string): Promise<Saved> {
+  switch (name) {
+    case "ollama": {
+      const url = await readOllamaUrl(profile).catch(() => null);
+      return { ok: url !== null, source: `ollama (${url ?? "no address"})`, retry: "" };
+    }
+    case "external": {
+      const server = await readExternal(profile).catch(() => null);
+      return { ok: server !== null, source: `external (${server?.url ?? "no address"})`, retry: " --url <address>" };
+    }
+    case "anthropic": case "openai": case "openrouter":
+      return { ok: await readApiKey(name, profile).then(key => key !== null, () => false), source: `${name} (API key)`, retry: name === "openrouter" ? "" : " --key" };
+  }
+}
 
 export async function accounts(selected?: AccountRef): Promise<Account[]> {
   const out: Account[] = [];
-  const names: ProviderName[] = ["anthropic", "openai", "openrouter", "ollama"];
+  const names: ProviderName[] = ["anthropic", "openai", "openrouter", "ollama", "external"];
   const add = (name: ProviderName, profile: string, ok: boolean, source: string, retry: string): void => {
     out.push({ id: `${name}:${profile}`, provider: name, profile, ok, active: selected?.provider === name && selected.profile === profile,
       source: ok ? source : `not signed in or invalid credentials; orca login ${name} ${profile}${retry}` });
@@ -66,12 +87,8 @@ export async function accounts(selected?: AccountRef): Promise<Account[]> {
       add(name, profile, await subscription.signedIn(profile).catch(() => false), subscription.source, "");
     }
     for (const profile of keys) {
-      if (name === "ollama") {
-        const url = await readOllamaUrl(profile).catch(() => null);
-        add(name, profile, url !== null, `ollama (${url ?? "no address"})`, "");
-        continue;
-      }
-      add(name, profile, await readApiKey(name, profile).then(key => key !== null, () => false), `${name} (API key)`, name === "openrouter" ? "" : " --key");
+      const saved = await savedAccount(name, profile);
+      add(name, profile, saved.ok, saved.source, saved.retry);
     }
   }
   return out;

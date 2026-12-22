@@ -12,6 +12,8 @@ export type Turn = {
   completion?: string;
 };
 
+export type ReplyFormat = { name: string; schema: Record<string, unknown> | null };
+
 export type CompleteRequest = {
   trace?: { purpose: string; spanId: string | null };
   cacheScope?: string;
@@ -22,6 +24,7 @@ export type CompleteRequest = {
   messages: MessageParam[];
   tools: ApiTool[];
   maxTokens: number;
+  format?: ReplyFormat | null;
   onText: (delta: string) => void;
   onNotice?: (text: string) => void;
 };

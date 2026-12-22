@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAntigravityProfiles, selectAntigravityProfile } from "../api/auth/antigravity-profiles";
 import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../config";
-import { ensureBubble, type Bubble } from "../core/bubbles";
+import { createBubble, type Bubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
 import { command, COMMANDS, commandUsage, type Choices, type CommandContext } from "../core/commands";
 import { createConversation, markDeleting, readConversation, saveConversation } from "../core/conversations";
@@ -14,6 +14,7 @@ import { HARNESS_ORIGIN, installedApp, pullHarness, updateCommand, withInstallat
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
 import { closedPort, fakeOllama, type FakeModel } from "../test/ollama";
+import { fakeExternal } from "../test/external";
 import { EXAMPLE } from "../test/plugins";
 import { saveOllama, type ProviderName } from "../api/auth";
 import { offersModel } from "../api/model";
@@ -30,7 +31,7 @@ import { lockPath } from "../core/daemon/channel";
 import { tryStorageLock } from "../core/lock";
 
 async function bubbleOf(conversation: string): Promise<Bubble> {
-  const bubble = await ensureBubble(conversation);
+  const bubble = await createBubble(conversation, conversation);
   if (!bubble.ok) throw new Error(bubble.error);
   return bubble.data;
 }
@@ -352,7 +353,7 @@ describe("orca plugin", () => {
     const dir = await makePlugin(name);
     expect((await cli("enable", name, "--global", "--yes")).code).toBe(0);
     const conversation = await createConversation(home.path(), "upd");
-    const bubble = await ensureBubble(conversation.id);
+    const bubble = await createBubble(conversation.id, "upd");
     if (!bubble.ok) throw new Error(bubble.error);
     expect((await cli("disable", name, "--bubble", bubble.data.id)).code).toBe(0);
     const before = await loadConfig();
@@ -722,6 +723,55 @@ describe("API-key accounts", () => {
     expect(await runCommand(logout, ["ollama", "home", "--conversation", chat.id], write, write)).toBe(1);
     expect(messages.at(-1)).toContain("no Ollama account ollama:home");
     await saveConfig({ ollamaAccount: "" });
+  });
+
+  test("login external asks for the address and the optional key, selects the account, /model lists the server's models live and warns about a small context; logout removes it", async () => {
+    const run = (name: string) => {
+      const found = command(name)?.run ?? null;
+      if (found === null) throw new Error(`missing ${name} command`);
+      return found;
+    };
+    const chat = await createConversation(home.path(), "external");
+    const server = fakeExternal([
+      { id: "qwen4-35b-a3b", extra: { meta: { n_ctx: 32768 } } },
+      { id: "Qwen/Qwen4-35B-A3B", extra: { max_model_len: 131072 } },
+    ], { key: "sk-local", props: null, replies: [] });
+    const warning = "the server runs qwen4-35b-a3b with a 32768-token context, too small for orca's prompt; start it with at least 64000 tokens (llama-server -c 64000, vLLM --max-model-len 64000, or the context length in LM Studio).";
+    try {
+      const asked: string[] = [];
+      const ctx: CommandContext = { ...cliContext(chat.id, home.path(), () => {}),
+        input: async (question, initial) => { asked.push(`${question}${initial}`); return ok(`${server.url}/`); },
+        secret: async question => { asked.push(question); return ok("sk-local"); } };
+      expect(await run("login")(["external", "gpu", "--url", server.url], ctx)).toEqual(fail(`${server.url}/v1 needs an API key (HTTP 401); add --key. Nothing was saved.`));
+      expect(asked).toEqual([]);
+      const saved = await run("login")(["external", "gpu", "--key"], ctx);
+      expect(asked).toEqual(["server address for external:gpu (for example http://localhost:8080/v1): ", "API key for external:gpu: "]);
+      expect(saved).toEqual(ok(`signed in to external:gpu; using external:gpu; the model changed from claude-sonnet-5-5 to external:qwen4-35b-a3b (model picks another). ${warning}`));
+      expect((await readConversation(chat.id))?.model).toBe("external:qwen4-35b-a3b");
+      expect((await loadConfig()).externalAccount).toBe("gpu");
+      expect(await modelChoices("external:qwen4-35b-a3b")).toEqual(ok([
+        { value: "external:qwen4-35b-a3b", label: "external:qwen4-35b-a3b", detail: "external", current: true },
+        { value: "external:Qwen/Qwen4-35B-A3B", label: "external:Qwen/Qwen4-35B-A3B", detail: "external", current: false },
+      ]));
+      const listed = await orcaModel(chat.id, ["list", "Qwen"]);
+      expect(listed.code).toBe(0);
+      expect(listed.text).toContain("external:gpu\n  external:Qwen/Qwen4-35B-A3B\n");
+      expect(await run("model")(["external:Qwen/Qwen4-35B-A3B"], ctx)).toEqual(ok("model external:Qwen/Qwen4-35B-A3B from the next request"));
+      expect(await run("model")(["external:qwen4-35b-a3b"], ctx)).toEqual(ok(`model external:qwen4-35b-a3b from the next request. ${warning}`));
+      expect(await run("model")(["external:gone"], ctx)).toMatchObject({ ok: false, exit: 2 });
+      expect(await run("accounts")(["external:gpu"], ctx)).toEqual(ok(`using external:gpu from the next request. ${warning}`));
+      expect(await run("effort")(["high"], ctx)).toEqual(fail("external servers do not support reasoning effort. Use /model to choose a model."));
+      expect(await run("fast")(["on"], ctx)).toEqual(fail("external servers do not support fast mode. Use /model to choose a model."));
+      expect(server.requests.every(request => request.authorization === "Bearer sk-local" || request.authorization === null)).toBe(true);
+      expect(await run("login")(["external", "gpu", "--url", "http://gpu.example.com:8080/v1"], ctx)).toEqual(fail("the server address must be https (http is allowed for localhost, 127.0.0.1 and [::1]); nothing was saved."));
+    } finally { await server.stop(); }
+    const messages: string[] = [];
+    const write = (s: string) => { messages.push(s); };
+    const logout = command("logout");
+    if (logout === null) throw new Error("missing logout command");
+    expect(await runCommand(logout, ["external", "gpu", "--conversation", chat.id], write, write)).toBe(0);
+    expect(messages.at(-1)).toBe("removed external server account external:gpu\n");
+    await saveConfig({ externalAccount: "" });
   });
 });
 

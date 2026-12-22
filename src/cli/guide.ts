@@ -66,7 +66,7 @@ const GUIDANCE = `How to use it as an agent:
 - Change state; only when the user asks: model/effort/fast/accounts/mux/notifications with an argument, compact, stop,
   clear-chat, msg, rename, traces migrate, bubble, bubble rename, bubble merge, bubble join, sync, sync off/on, sync plugins off/on, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
   --set/--unset, mcp login/logout, prompt add. A running TUI shows a changed model, effort or account within a few seconds.
-- Never without an explicit request, and never on your own conversation: delete, bubble remove (and --everywhere), sync login/logout, daemon stop, kill, clean (without --preview),
+- Never without an explicit request, and never on your own conversation: delete, bubble remove (and --everywhere), sync setup/logout, sync apps revoke, daemon stop, kill, clean (without --preview),
   pull, login, logout (orca reload is the exception above: use it, not daemon stop, to load plugins). They end agents, remove data, replace the binary or change sign-in.
 - orca login gemini <name> saves a Google account label. Select it with
   orca accounts gemini:<name>. orca model lists its available models.
@@ -75,6 +75,10 @@ const GUIDANCE = `How to use it as an agent:
   defaults to default. Select either with orca accounts <provider>:<name>.
 - orca login ollama [name] [--url <address>] adds the Ollama server on this device (default http://localhost:11434;
   plain http only for localhost). orca accounts ollama:<name> selects it and orca model lists the installed models.
+- orca login external [name] --url <address> [--key] [--context <tokens>] adds an OpenAI-compatible server (llama.cpp
+  llama-server, vLLM, LM Studio), for example http://localhost:8080/v1 (/v1 is added when missing; plain http only for
+  localhost). --key asks for an optional API key on the terminal; --context sets the context window when the server
+  does not report it. orca accounts external:<name> selects it; its models are external:<id>.
 - Do not start the TUI (orca or orca start): it needs the user's terminal. orca -p runs a headless task and may
   spend model usage; use it only when asked.
 - The system prompt: orca's built-in prompt (the environment only), then the user's ~/.orca/system-prompt.md, then

@@ -1,5 +1,6 @@
 import type { MessageParam, Tool as ApiTool } from "@anthropic-ai/sdk/resources/messages";
-import { contextWindow } from "../../api/model";
+import { contextWindow, providerFor } from "../../api/model";
+import { chatReasoning } from "../../api/think-tags";
 
 export type Measured = { input: number; estimated: number; model: string };
 
@@ -15,6 +16,7 @@ export const estimate = (value: unknown): number => {
   let images = 0;
   const serialized: unknown = JSON.stringify(value, (_key, item: unknown) => {
     if (typeof item === "object" && item !== null && "type" in item && item.type === "image") { images++; return { type: "image" }; }
+    if (chatReasoning(item)) return { type: "thinking" };
     return item;
   });
   const text = typeof serialized === "string" ? serialized : "";
@@ -42,9 +44,17 @@ export function inputRoom(limit: number, reserve: number): number {
   return limit - Math.min(reserve, MIN_REPLY) - margin(limit);
 }
 
-export function replyCap(window: Window, messages: MessageParam[]): number {
+export function replyRoom(window: Window, messages: MessageParam[]): number {
   const limit = limitOf(window);
-  return Math.max(1, Math.min(outputCap(window), Math.floor(limit - budget(window, messages) - margin(limit))));
+  return Math.max(1, Math.floor(limit - budget(window, messages) - margin(limit)));
+}
+
+export function replyCap(window: Window, messages: MessageParam[]): number {
+  return Math.min(outputCap(window), replyRoom(window, messages));
+}
+
+export function summaryReplyCap(window: Window, messages: MessageParam[]): number {
+  return providerFor(window.model) === "external" ? replyRoom(window, messages) : replyCap(window, messages);
 }
 
 export class ContextBlocked extends Error {}

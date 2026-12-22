@@ -58,23 +58,41 @@ export async function stamps(device: string, count: number, seen: readonly strin
   });
 }
 
-export async function request(settings: Settings | null, server: string, method: string, path: string, body: string | Blob | null, timeoutMs: number, json: boolean): Promise<Result<Response, Problem>> {
+export type Watch = { signal: AbortSignal; poke: () => void; stop: () => void };
+
+export const formatDuration = (ms: number): string => ms < 10_000 ? `${Number((ms / 1000).toFixed(1))}s` : ms < 120_000 ? `${Math.round(ms / 1000)}s` : ms < 7_200_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 3_600_000)} h`;
+
+export function stallWatch(ms: number): Watch {
+  const controller = new AbortController(), fire = (): void => { controller.abort(new Error(`stalled: no data for ${formatDuration(ms)}`)); };
+  let timer = setTimeout(fire, ms);
+  return { signal: controller.signal, poke: () => { clearTimeout(timer); timer = setTimeout(fire, ms); }, stop: () => { clearTimeout(timer); } };
+}
+
+export const failureText = (error: unknown, timeoutMs: number): string =>
+  error instanceof Error && error.name === "TimeoutError" ? `timed out after ${formatDuration(timeoutMs)}` : errorMessage(error);
+
+export type Body = string | Blob | ReadableStream<Uint8Array> | null;
+
+export async function request(settings: Settings | null, server: string, method: string, path: string, body: Body, timeoutMs: number, json: boolean, watch: Watch | null): Promise<Result<Response, Problem>> {
   const unsafe = serverProblem(server);
   if (unsafe !== null) return fail({ kind: "setup", message: unsafe });
   const headers: Record<string, string> = settings === null ? {} : { authorization: `Bearer ${settings.token}` };
   if (json) headers["content-type"] = "application/json";
+  const signal = watch === null ? AbortSignal.timeout(timeoutMs) : AbortSignal.any([AbortSignal.timeout(timeoutMs), watch.signal]);
   let res: Response;
-  try { res = await fetch(`${server.replace(/\/$/, "")}${path}`, { method, headers, body, signal: AbortSignal.timeout(timeoutMs) }); }
-  catch (error) { return fail({ kind: "unreachable", message: errorMessage(error) }); }
+  try { res = await fetch(`${server.replace(/\/$/, "")}${path}`, { method, headers, body, signal }); }
+  catch (error) { return fail({ kind: "unreachable", message: failureText(error, timeoutMs) }); }
   if (res.status === 410) return fail({ kind: "gone", message: `${path} was deleted on the server` });
-  if (!res.ok) return fail({ kind: "server", message: `${method} ${path}: ${res.status} ${(await res.text()).slice(0, 300)}` });
+  if (!res.ok) return fail({ kind: "server", message: `${method} ${path}: ${res.status} ${(await res.text().catch(() => "")).slice(0, 300)}` });
   return ok(res);
 }
 
 export async function call<T>(settings: Settings | null, server: string, method: string, path: string, body: unknown, schema: z.ZodType<T>, timeoutMs: number): Promise<Result<T, Problem>> {
-  const res = await request(settings, server, method, path, body === null ? null : JSON.stringify(body), timeoutMs, body !== null);
+  const res = await request(settings, server, method, path, body === null ? null : JSON.stringify(body), timeoutMs, body !== null, null);
   if (!res.ok) return res;
-  const text = await readCapped(res.data, REQUEST_MAX_BYTES);
+  let text: string | null;
+  try { text = await readCapped(res.data, REQUEST_MAX_BYTES); }
+  catch (error) { return fail({ kind: "unreachable", message: `reading the reply to ${method} ${path}: ${failureText(error, timeoutMs)}` }); }
   if (text === null) return fail({ kind: "server", message: `${path}: the reply is larger than ${REQUEST_MAX_BYTES} bytes` });
   const raw = parseJson(text);
   const parsed = raw.ok ? schema.safeParse(raw.data) : null;

@@ -10,6 +10,8 @@ const Common = { path: z.string(), what: z.string(), bytes: z.number(), stamp: z
 export const PlanItem = z.discriminatedUnion("action", [
   z.object({ action: z.literal("folder"), ...Common, id: z.string() }),
   z.object({ action: z.literal("worktree"), ...Common, conversation: z.string(), name: z.string() }),
+  z.object({ action: z.literal("agent-tree"), ...Common, conversation: z.string(), name: z.string() }),
+  z.object({ action: z.literal("agent"), ...Common, conversation: z.string(), agent: z.string() }),
   z.object({ action: z.literal("output"), ...Common, conversation: z.string(), name: z.string() }),
   z.object({ action: z.literal("archive"), ...Common, conversation: z.string(), key: z.string(), id: z.string() }),
   z.object({ action: z.literal("purge"), ...Common, conversation: z.string(), plugin: z.string(), tab: z.string(), id: z.string() }),
@@ -20,13 +22,19 @@ export const PlanItem = z.discriminatedUnion("action", [
 ]);
 export type PlanItem = z.infer<typeof PlanItem>;
 
-export const Plan = z.object({ version: z.literal(1), home: z.string(), createdAt: z.string(), items: z.array(PlanItem) });
+export const Suggestion = z.object({
+  kind: z.enum(["chat", "worktree"]), conversation: z.string(), name: z.string(), path: z.string(),
+  bytes: z.number(), lastActivity: z.string(), why: z.string(), command: z.string(),
+});
+export type Suggestion = z.infer<typeof Suggestion>;
+
+export const Plan = z.object({ version: z.literal(1), home: z.string(), createdAt: z.string(), items: z.array(PlanItem), suggestions: z.array(Suggestion).default([]) });
 export type Plan = z.infer<typeof Plan>;
 
 export const planFile = (): string => join(paths.runtime, "clean-plan.json");
 
-export function newPlan(items: PlanItem[], now: number): Plan {
-  return { version: 1, home: paths.root, createdAt: new Date(now).toISOString(), items };
+export function newPlan(items: PlanItem[], now: number, suggestions: Suggestion[] = []): Plan {
+  return { version: 1, home: paths.root, createdAt: new Date(now).toISOString(), items, suggestions };
 }
 
 export function planFresh(plan: Plan, now: number): boolean {
@@ -49,8 +57,8 @@ export async function discardPlan(): Promise<void> {
   await rm(planFile(), { force: true });
 }
 
-const PAST = { folder: "removed", worktree: "removed", output: "removed", archive: "archived", purge: "removed", bubble: "removed", page: "removed", scratch: "removed" } as const;
-const WOULD = { folder: "would remove", worktree: "would remove", output: "would remove", archive: "would archive", purge: "would remove", bubble: "would remove", page: "would remove", scratch: "would remove" } as const;
+const PAST = { folder: "removed", worktree: "removed", "agent-tree": "removed", agent: "removed", output: "removed", archive: "archived", purge: "removed", bubble: "removed", page: "removed", scratch: "removed" } as const;
+const WOULD = { folder: "would remove", worktree: "would remove", "agent-tree": "would remove", agent: "would remove", output: "would remove", archive: "would archive", purge: "would remove", bubble: "would remove", page: "would remove", scratch: "would remove" } as const;
 
 export function disposition(item: PlanItem, applied: boolean): string {
   if (item.action === "kept") return `kept: ${item.what}`;

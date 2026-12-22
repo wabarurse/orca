@@ -4,7 +4,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { serverKey, usableServer, type Server } from "./config";
-import { oauthProvider } from "./auth";
+import { authFetch, oauthProvider, withoutSecret } from "./auth";
 import { errorMessage, fail, ok, type Result } from "../../config";
 
 export const IDLE_MS = 10 * 60_000;
@@ -38,6 +38,7 @@ function open(server: Server, cwd: string): Live {
     const own = Object.keys(server.headers).some(name => name.toLowerCase() === "authorization");
     transport = new StreamableHTTPClientTransport(new URL(server.url ?? ""), {
       ...(own ? {} : { authProvider: oauthProvider(server) }),
+      ...(server.oauth === null ? {} : { fetch: authFetch(server, (input, init) => fetch(input, init)) }),
       requestInit: { headers: server.headers },
       reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 },
     });
@@ -45,7 +46,7 @@ function open(server: Server, cwd: string): Live {
   const client = new Client({ name: "orca", version: "1.0.0" }, { capabilities: {} });
   const ready = client.connect(transport, { timeout: CONNECT_MS }).catch((error: unknown) => {
     const output = said();
-    throw new Error(`could not connect to MCP server ${server.name}: ${errorMessage(error)}${output !== "" ? `\nits output:\n${output}` : ""}`);
+    throw new Error(`could not connect to MCP server ${server.name}: ${withoutSecret(server, errorMessage(error))}${output !== "" ? `\nits output:\n${output}` : ""}`);
   });
   void ready.catch(() => {});
   return { server, client, transport, ready, users: 0, timer: undefined };
@@ -77,7 +78,7 @@ export async function withServer<T>(name: string, cwd: string, signal: AbortSign
   } catch (error) {
     const answered = error instanceof UsageError || error instanceof McpError && error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout;
     if (!answered) await close(key, current);
-    return fail(errorMessage(error));
+    return fail(withoutSecret(server, errorMessage(error)));
   } finally {
     signal?.removeEventListener("abort", cancelled); current.users--;
     if (current.users === 0 && live.get(key) === current) {

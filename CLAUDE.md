@@ -24,7 +24,8 @@ Rules:
   needs from the core is exported there.
 - Keep tool descriptions and role prompts stable (the prompt cache depends on them); plugin prompt lines too.
 - The system prompt is rebuilt on every request (`src/core/system-prompt.ts`): the built-in role prompt
-  (`src/core/prompt.ts`: environment only, no preferences; orchestrator and worker differ only in `<workflow>`), then
+  (`src/core/prompt.ts`: environment only, no preferences, except the reply tone in `<tone>`, which is for every agent
+  and the user asked to be built in; orchestrator and worker differ only in `<workflow>`), then
   `~/.orca/system-prompt.md` (created with one comment line on first run, never overwritten; `orca prompt
   show|path|add`), then the bubble's behavior lines (rules for that bubble only; rules for every agent go through
   `orca prompt add`), then plugin prompt lines. Working directory, git branch, platform and date go in the
@@ -54,6 +55,23 @@ bun run check && bun run lint && bun test
 
 `orca pull` fast-forwards the clone to origin/main, rebuilds, reinstalls and hands running daemons over;
 `orca clean --preview` scans once and saves the plan (`.runtime/clean-plan.json`, valid 15 min, same home) and lists it; `orca clean` asks and then applies exactly that plan, re-checking each item (still there, same stamp, nothing live in it) and keeping what changed, and scans itself only without a fresh plan. The scan reads files synchronously, runs retention in a short-lived in-process plugin host only for chats whose enabled plugins keep something (never an `orca host` per chat), and writes nothing but the plan.
+Chats are rarely deleted, so what grows is picked up by age, in live chats too (`src/core/clean-agents.ts`): a
+finished worker's worktree goes with `git worktree remove` + prune when no agent of that branch runs or has mail,
+its agents ended 7 days ago or more, it is git-clean, its only ignored files (`status --ignored=matching`) sit in
+rebuildable folders (`REGENERABLE`: node_modules, dist, build, .next, target, .venv, __pycache__, .turbo, coverage),
+and its HEAD is in the default branch (local or `origin/`) or its upstream is gone (no fetch, no `gh`); a
+zero-commit branch counts as merged. Dirty trees, other ignored files and unmerged ones are kept with the reason.
+The recheck and the removal hold the owners' run-record locks, and a spawn re-runs `workspaceFor` after `beginRun`
+when its cwd vanished. A finished agent's transcripts (rotated ones too), log and run record go after 30 idle days
+when it has no undelivered message and its branch is merged, gone or deleted (`branchFate` fails closed: a missing
+folder or any git error keeps them; only git's "not a git repository" counts as no checkout), checked again at
+apply; never the orchestrator's. The name and branch are added to `runs/cleaned.txt`, so `agentNames` still knows
+it (the chat view keeps hiding its reports) and `inbox` answers like for an ended agent; a respawn starts fresh,
+on the default model. The plan also holds `suggestions` that are never applied (`src/core/clean-suggest.ts`): the
+five largest chats (folder + worktrees, 10 MB or more; sizes measured once per scan) and the five longest idle
+(30 days or more), none with a running agent or a live daemon, each with `orca delete --conversation <id>`, plus
+kept worktrees of finished workers. The preview and the question before `orca clean` show them. Clean runs only
+when the user runs it.
 
 Coming from orca2 (home `~/.orca2`, binary `orca2`): stop every orca2 chat and agent, then `bun run migrate-home
 --dry-run` and `bun run migrate-home`. It renames `~/.orca2` to `~/.orca` only when `~/.orca` does not exist,
@@ -113,23 +131,42 @@ What the core is:
   `.runtime/auth/api-keys/<provider>/`, checked once on save). `orca login openrouter <name>` gets that key through
   OpenRouter's OAuth PKCE flow (`loginOpenRouter`, sharing `loginOAuth`'s callback server; it overwrites the same
   file). All share `/accounts`, `/model` and the
-  per-provider selection in config.toml (`account`, `openaiAccount`, `openrouterAccount`, `ollamaAccount`). The model
-  picks the provider (`providerFor`): `ollama:*` Ollama, `claude*` Anthropic, ids with a `/` OpenRouter, the rest
-  OpenAI. Anthropic keys use the native Messages client, OpenAI keys the Responses API on api.openai.com, OpenRouter
-  and Ollama the one Chat Completions client (`chatCompletions` in `src/api/openrouter.ts`, given a base URL).
+  per-provider selection in config.toml (`account`, `openaiAccount`, `openrouterAccount`, `ollamaAccount`, `externalAccount`). The model
+  picks the provider (`providerFor`): `ollama:*` Ollama, `external:*` the external server, `claude*` Anthropic, ids with a `/` OpenRouter, the rest
+  OpenAI. Anthropic keys use the native Messages client, OpenAI keys the Responses API on api.openai.com, OpenRouter,
+  Ollama and external servers the one Chat Completions client (`chatCompletions` in `src/api/openrouter.ts`, given a base URL).
   `orca login ollama <name> [--url]` (`src/api/auth/ollama.ts`) stores only the server address (same folder, 0600,
   http only for loopback hosts), checked once with `/api/tags`; `/model` lists the server's models live
   (`src/api/ollama.ts`: `/api/tags`, `/api/show` capabilities, tool-less models hidden). Ollama's OpenAI endpoint
   cannot set `num_ctx`, so login and `/model` warn when `/api/ps` or the model's `num_ctx` shows (or cannot show) a
-  context under 64k and suggest `OLLAMA_CONTEXT_LENGTH`.
+  context under 64k and suggest `OLLAMA_CONTEXT_LENGTH`. `orca login external <name> --url <base> [--key]`
+  (`src/api/auth/external.ts`) adds any OpenAI-compatible server (llama-server, vLLM, LM Studio): the base is
+  normalised to end in `/v1` (same http rule), stored with an optional Bearer key, checked once with `GET {base}/models`;
+  `src/api/external.ts` lists `{base}/models` live as `external:<id>` and reads the context from `max_model_len`
+  (vLLM), `meta.n_ctx` or `context_length`, else llama-server's `/props` `n_ctx` (`--context` on login overrides it);
+  login and `/model` warn when it is unknown or under 64k. Requests add `cache_prompt: true` (summaries also `response_format` json_schema from `CompleteRequest.format`,
+  `chat_template_kwargs.reasoning_effort` from the effort, `low` via `summaryEffort`, and the whole remaining window as
+  `max_tokens`; a rolling part may take 30 min there; rejected summaries go to `logs/summary-rejected.jsonl`), split a leading (or
+  template-opened) `<think>` block out of the answer (`src/api/think-tags.ts`; `reasoning_content`/`reasoning` deltas
+  become thinking blocks for every Chat Completions provider, signed `{"provider": ...}` so the Anthropic client drops
+  them and `estimate` in `src/core/loop/budget.ts` skips them, since they are never resent), allow 5 idle minutes and
+  30 total, and retry 5xx/connection failures with backoff up to 30 s. Images go only to a model whose server reports
+  vision (`/props` `modalities.vision` or `capabilities`); unknown ones are tried and asked again without images
+  after a 400 that mentions images.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% (~50k verbatim tail). Everything compaction replaces is archived in `archive.sqlite`; `memory search`
   finds it. Bubbles share memory nodes, notebook pages, behavior lines and plugin switches.
+  A chat without a bubble (the picker's "misc (no project)", Esc on first open, headless, never chosen) joins the one
+  `misc` bubble (`miscBubble`, `src/core/bubbles/store.ts`), the fixed id `MISC_ID` (`bubble-00000000`) on every device and
+  the server (an older per-home misc is renamed to it and its old id deleted on the server at the next sync); old
+  no-bubble chats move there when opened (`settleBubble`: TUI header poll, daemon start, headless).
 - Sync (`src/core/sync/`, `src/cli/sync.ts`, `server/`): `orca sync` pushes and pulls each bubble and the user's
   `system-prompt.md` (scope `user`; behavior lines are bubble-only) with a self-hosted server, one item at a time (memory entry,
   node head, page, behavior line, plugin switch, bubble name); the later hybrid-clock stamp wins, deletes are
-  tombstones, and each device keeps a manifest and cursor per scope in `~/.orca/sync/` (token in `~/.orca/sync.json`,
-  0600; the server URL must be https except loopback). Items are stamped when they were edited or deleted
+  tombstones, and each device keeps a manifest and cursor per scope in `~/.orca/sync/` (`orca sync setup [url]` checks
+  `/v1/health` and registers the device by hostname with no pairing code, `POST /v1/register`; anyone who reaches the
+  server can register, so the tailnet is the trust boundary; token in `~/.orca/sync.json`, 0600; the server URL must be
+  https except loopback). Items are stamped when they were edited or deleted
   (`stampPending`, `manifest.ts`: the item's own edit time, a deletion when first seen, always above the last known
   stamp) and kept as `pending` until the server accepts them; only accepted items count as pushed. A first sync of an
   existing bubble takes the server's value for items that differ after saving the local value in `~/.orca/sync/backups/`.
@@ -147,7 +184,18 @@ What the core is:
   symlinks, no nested or overlapping destinations, no `.git` path parts) before `installStaged` in `cli/plugin.ts`.
   Plugin data never syncs. `server/` (Bun; metadata in Postgres in the shared `infra-postgres`, file contents in the
   `infra-minio` bucket `orca` through Bun's S3 client; SQL migrations in `server/migrations/`; Dokploy compose, Tailscale
-  only) imports only `src/core/sync/items.ts` and `src/config/result.ts`; see `server/README.md`.
+  only) imports only `src/core/sync/items.ts` and `src/config/result.ts`; see `server/README.md` (deploy and use) and
+  `server/NOTES.md` (storage, limits, migrations, cleanup, MCP connector). The server is also an MCP connector
+  for the Claude/ChatGPT/Gemini apps (public `/mcp` + OAuth on port 8788 via a Dokploy domain behind the Cloudflare tunnel,
+  public address from the request host; approval only on the tailnet page, whose address the server learns from tailnet
+  requests via the host's `tailscale serve --https 8787`; no extra env vars);
+  its memory/notebook tools write items as device `d-00000000`, behavior is read-only; `orca sync apps` lists/revokes apps. The engine reports progress as `SyncEvent`s
+  (`events.ts`: connect, step, wait, scope start/plan/batch/done, plugin start/bytes/done, repo start/done) to a
+  `Progress` callback and holds no terminal code; `cli/sync-progress.ts` renders them (TTY: one redrawn status line on
+  stderr with finished lines kept above it; otherwise plain lines), changed scopes and the summary go to stdout, and
+  auto-sync passes `silent`. Errors name what was being done (`listing bubbles on <url>: timed out after 30s`);
+  listing has a 30 s deadline, sync batches 120 s, a plugin file transfer fails after 60 s without bytes, and a
+  scope lock held by another sync is waited for (said once) for 120 s.
 - Spans: model requests, tool calls, waits, launches and compactions go to the conversation's `spans.jsonl`
   (`orca spans`): the per-chat timeline the TUI and `orca spans` show, removed with the chat.
 - Traces: `~/.orca/traces.jsonl` (`src/config/traces.ts`, schema `v: 2`; fields and jq/DuckDB queries in

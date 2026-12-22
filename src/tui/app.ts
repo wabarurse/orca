@@ -20,12 +20,12 @@ import type { PluginProblem } from "../core/plugins/loader";
 import type { RegistryPlugin } from "../core/host/plugin";
 import { hostRegistry, pluginCounts } from "../core/host/remote";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
-import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
+import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin, settleBubble } from "../core/bubbles";
 import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
-import { codeBlocks, dim, editor, fit, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { codeBlocks, dim, editor, fit, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
@@ -267,6 +267,10 @@ export class App {
 
   private shownTab(): string | null { return this.page === null ? null : this.tabs()[this.page.tab]?.id ?? null; }
 
+  private retitle(name: string, directory: string): void {
+    this.deps.terminal.setTitle?.(tabTitle(name, directory, inRex(process.env)), directory);
+  }
+
   private showTab(page: Page | null, id: string | null): void {
     if (page !== null && id !== null) page.tab = Math.max(0, this.tabs().findIndex(tab => tab.id === id));
   }
@@ -325,7 +329,7 @@ export class App {
     this.showTab(page, shown);
     this.page = page;
     this.render();
-    this.deps.terminal.setTitle?.(`orca · ${conversation.name}`);
+    this.retitle(conversation.name, conversation.directory);
     this.alerts.focus({ id: conversation.id, name: conversation.name });
     this.deps.terminal.scroll("end");
     this.draw();
@@ -530,7 +534,9 @@ export class App {
   private async refreshHeader(): Promise<void> {
     const id = this.conversation.id;
     const config = await loadConfig();
-    const meta = await readConversation(id);
+    const read = await readConversation(id);
+    const settled = read !== null && (read.bubble === null || read.noBubble) ? await settleBubble(id) : null;
+    const meta = settled !== null && settled.ok ? await readConversation(id) : read;
     const bubbleName = meta?.noBubble === true ? null : meta === null || meta.bubble === null ? null : (await readBubble(meta.bubble))?.name ?? meta.bubble;
     const subscription = meta?.antigravity ?? null;
     const profiles = subscription === null ? null : await readAntigravityProfiles();
@@ -543,7 +549,7 @@ export class App {
     if (meta !== null) {
       const renamed = meta.name !== this.conversation.name;
       this.current = { conversation: meta, chat: this.opened };
-      if (renamed) this.deps.terminal.setTitle?.(`orca · ${meta.name}`);
+      if (renamed) this.retitle(meta.name, meta.directory);
     }
     this.alerts.configure(config.notifications, config.notificationChannel);
     this.model = subscription === null ? meta?.model ?? config.model : subscription.model ?? "Gemini default";
@@ -662,7 +668,7 @@ export class App {
     if (key.shift === true || key.alt === true || key.cmd === true) return false;
     if ((key.name === "a" && this.composer.text.length > 0) || EDITING_CHORDS.has(key.name)) return false;
     if (key.name === "n") { await this.newConversation(); return true; }
-    const own = new Map<string, () => Promise<void>>([["v", () => this.pasteImage()], ["o", () => this.copyCode()], ["k", () => this.openPalette()]]).get(key.name);
+    const own = new Map<string, () => Promise<void>>([["v", () => this.pasteImage()], ["x", () => this.removeImage()], ["o", () => this.copyCode()], ["k", () => this.openPalette()]]).get(key.name);
     if (own !== undefined) { await own(); return true; }
     const chat = this.opened;
     const chord = (): number => this.tabs().findIndex(t => t.chord === key.name);
@@ -782,7 +788,7 @@ export class App {
     if (message === null) return;
     this.input.setValue(message.text);
     this.history = browsing(this.history.entries);
-    this.images = message.images;
+    this.images = [...new Set([...this.images, ...message.images])];
     await this.poll();
   }
 
@@ -794,6 +800,13 @@ export class App {
     const lines = code.split("\n").length;
     if (osc || system.ok) this.flash(`copied the last code block (${lines} line${lines === 1 ? "" : "s"})`);
     else this.flash(`copy failed: ${system.error}`, true);
+  }
+
+  private async removeImage(): Promise<void> {
+    const last = this.images.at(-1);
+    if (last === undefined) { this.flash("no image attached", true); return; }
+    this.images = this.images.slice(0, -1);
+    this.flash(`image removed (${this.images.length} left)`);
   }
 
   private async pasteImage(): Promise<void> {
@@ -899,7 +912,7 @@ export class App {
   }
 
   private async applyBubble(conversation: string, choice: BubbleChoice): Promise<boolean> {
-    if (choice.kind === "none") { const left = await leaveBubbles(conversation); if (!left.ok) this.flash(left.error, true); return left.ok; }
+    if (choice.kind === "none") { const misc = await joinMisc(conversation); if (!misc.ok) this.flash(misc.error, true); return misc.ok; }
     if (choice.kind === "join") { const joined = await joinBubble(conversation, choice.id); if (!joined.ok) this.flash(joined.error, true); return joined.ok; }
     const name = await this.ask({ kind: "input", prompt: "name the new bubble: ", initial: basename(this.folder()), secret: false });
     if (name === null) return false;
@@ -909,8 +922,7 @@ export class App {
   }
 
   private async offerBubble(): Promise<void> {
-    const choice = await this.chooseBubble("bubble for this chat");
-    if (choice === null) return;
+    const choice = await this.chooseBubble("bubble for this chat") ?? { kind: "none" as const };
     const id = this.conversation.id;
     if (!await this.applyBubble(id, choice)) return;
     const conversation = await readConversation(id);
@@ -980,7 +992,7 @@ export class App {
   }
 
   private help(): void {
-    this.flash(`Enter send · Shift+Enter new line · Tab queue after the work · Esc take back · Ctrl+C or /stop stop the turn · Ctrl+C twice or /kill stop this chat's agents and quit · /close quit, the daemon and agents keep running · Ctrl+K orcs: this folder's chats, typing searches every folder (Enter open here · Ctrl+O new terminal tab · Ctrl+N new · Ctrl+R rename · Ctrl+D delete) · Ctrl+A agents · Ctrl+B bubbles · Ctrl+P plugins · Ctrl+V image · Ctrl+O or /copy copy the last code block · Ctrl+N new orc · ↑/↓ earlier input · ⌥←/→ words · ⌘←/→ line · ⌘A select all · ⌘Z/⌘⇧Z undo/redo (Ctrl+Z/Ctrl+Y) · ⌘C/⌘X/⌘V copy/cut/paste · ${COMMANDS.map(c => `/${c.name}`).join(" ")}${this.commands().map(c => ` /${c.name}`).join("")}`);
+    this.flash(`Enter send · Shift+Enter new line · Tab queue after the work · Esc take back · Ctrl+C or /stop stop the turn · Ctrl+C twice or /kill stop this chat's agents and quit · /close quit, the daemon and agents keep running · Ctrl+K orcs: this folder's chats, typing searches every folder (Enter open here · Ctrl+O new terminal tab · Ctrl+N new · Ctrl+R rename · Ctrl+D delete) · Ctrl+A agents · Ctrl+B bubbles · Ctrl+P plugins · Ctrl+V image · Ctrl+X remove image · Ctrl+O or /copy copy the last code block · Ctrl+N new orc · ↑/↓ earlier input · ⌥←/→ words · ⌘←/→ line · ⌘A select all · ⌘Z/⌘⇧Z undo/redo (Ctrl+Z/Ctrl+Y) · ⌘C/⌘X/⌘V copy/cut/paste · ${COMMANDS.map(c => `/${c.name}`).join(" ")}${this.commands().map(c => ` /${c.name}`).join("")}`);
   }
 
   private async command(text: string): Promise<void> {
@@ -1347,7 +1359,7 @@ export class App {
     if (this.note.length > 0) for (const line of wordWrap(this.note, cols).slice(0, NOTE_ROWS)) footer.push(this.noteError ? errorText(line) : dim(line));
     const waiting = this.busy ? this.queued : [];
     for (const m of waiting.slice(-4)) footer.push(dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols)));
-    if (this.images.length > 0) footer.push(dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached`));
+    if (this.images.length > 0) footer.push(dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached · ctrl+x remove`));
     const others = waitingLine(this.orcs, this.conversation.id, cols);
     if (others !== null) footer.push(others);
     let cursor: { row: number; col: number } | null = null;

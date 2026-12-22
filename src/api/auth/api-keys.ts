@@ -17,7 +17,7 @@ const keyDir = (provider: ProviderName) => join(paths.runtime, "auth", "api-keys
 
 export const apiKeyPath = (provider: ProviderName, profile: string) => join(keyDir(provider), `${validateProfile(profile)}.json`);
 
-const apiKey = z.string().trim().min(1).max(1024).regex(/^[\x21-\x7e]+$/);
+export const apiKey = z.string().trim().min(1).max(1024).regex(/^[\x21-\x7e]+$/);
 const storedKey = z.object({ apiKey });
 
 export function apiKeyProfiles(provider: ProviderName): string[] {
@@ -35,7 +35,7 @@ export async function readApiKey(provider: ProviderName, profile: string): Promi
   return parsed.success ? parsed.data.apiKey : null;
 }
 
-export type KeyProvider = Exclude<ProviderName, "ollama">;
+export type KeyProvider = Exclude<ProviderName, "ollama" | "external">;
 
 const LABEL: Record<KeyProvider, string> = { anthropic: "Anthropic", openai: "OpenAI", openrouter: "OpenRouter" };
 
@@ -82,7 +82,7 @@ export async function forgetApiKey(provider: ProviderName, profile: string): Pro
   const named = parseProfile(profile);
   if (!named.ok) return named;
   const path = apiKeyPath(provider, named.data);
-  const kind = provider === "ollama" ? "Ollama account" : "API-key account";
+  const kind = provider === "ollama" ? "Ollama account" : provider === "external" ? "external server account" : "API-key account";
   if (!existsSync(path)) return fail(`no ${kind} ${provider}:${named.data}`);
   await withCredentialLock(path, () => rm(path, { force: true }));
   return ok(`removed ${kind} ${provider}:${named.data}`);

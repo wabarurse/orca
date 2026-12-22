@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ContentBlock, MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
 import type { Provider } from "../../api";
 import { ModelRequestError } from "../../api/errors";
+import { external } from "../../api/external";
 import { contextWindow, prefetchContextLimits, rememberCatalogLimits } from "../../api/model";
-import { ok, paths, type Result } from "../../config";
+import { fail, ok, paths, type Result } from "../../config";
+import { fakeExternal, type FakeReply } from "../../test/external";
 import { fakeProvider, text, toolUse } from "../../test/fake-provider";
 import { tempHome } from "../../test/home";
 import { searchArchive } from "../archive";
@@ -24,9 +26,10 @@ import { openTranscript, type Transcript } from "../transcript";
 import { paired, pairResults } from "../transcript/pairs";
 import type { AgentEvent, Span, SpanKind } from "../types";
 import { type AgentSetup, createAgent, type Resolved, type RunResult } from "./agent";
-import { requireFits, type Window } from "./budget";
+import { budget, requireFits, type Window } from "./budget";
 import { emptyHooks, type LoopHooks } from "./hooks";
 import { RollingCompactor, rollingCut } from "./rolling";
+import { parseMemory, rejectedSummaries } from "./summary";
 
 describe("an agent turn", () => {
   const home = tempHome("loop");
@@ -260,6 +263,87 @@ describe("rolling compaction", () => {
   });
 });
 
+describe("rolling compaction on an external server", () => {
+  const home = tempHome("rolling-external");
+  const MODEL = "/workspace/models/q4/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
+  const window = (): Window => ({ model: `external:${MODEL}`, system: "", tools: [], contextLimit: 98304, measured: null });
+  const delta = (fields: Record<string, unknown>, finish: string | null = null) => ({ choices: [{ index: 0, delta: fields, finish_reason: finish }] });
+  const reply = (reasoning: string, content: string): FakeReply => ({ kind: "stream", chunks: [
+    ...(reasoning === "" ? [] : [delta({ role: "assistant", reasoning_content: reasoning })]),
+    delta({ content }), delta({}, "stop"), { choices: [], usage: { prompt_tokens: 9000, completion_tokens: 4000 } },
+  ] });
+  const memory = (summary: unknown[]) => JSON.stringify({ summary, pending: ["Plan the cutover."] });
+
+  async function compactWith(replies: FakeReply[]) {
+    const c = await createConversation(home.path(), "rx");
+    const transcript = openTranscript(paths.transcript(c.id, "orchestrator"));
+    await transcript.append({ type: "message", inbox: [], message: { role: "user", content: "GOAL: migrate the billing service to Postgres" } });
+    for (let i = 0; i < 30; i++) {
+      await transcript.append({ type: "message", inbox: [], message: { role: "assistant", content: `step ${String(i)} ${"x".repeat(3000)}` } });
+      await transcript.append({ type: "message", inbox: [], message: { role: "user", content: `next ${String(i)} ${"y".repeat(3000)}` } });
+    }
+    await transcript.append({ type: "message", inbox: [], message: { role: "assistant", content: "latest answer" } });
+    await transcript.append({ type: "message", inbox: [], message: { role: "user", content: "LATEST: keep the audit log" } });
+    const server = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: null, replies });
+    const notices: string[] = [];
+    try {
+      const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, { recovery: { enabled: true, account: "external:vast" }, retry: { backoffMs: [] } });
+      const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, sections: [] });
+      await rolling.boundary({ window: window(), provider, signal: new AbortController().signal, notice: t => { notices.push(t); } }, true);
+    } finally { await server.stop(); }
+    const first = transcript.branch()[0];
+    const sent = z.array(z.object({ max_tokens: z.number(), response_format: z.unknown(), chat_template_kwargs: z.unknown() }).loose())
+      .parse(server.requests.filter(entry => entry.path === "/v1/chat/completions").map(entry => entry.body));
+    return { conversation: c.id, summary: first?.type === "summary" ? first.text : null, notices, sent };
+  }
+
+  test("a Qwen-style reply (reasoning, fenced JSON, trailing prose, an over-long item) is accepted on the first try", async () => {
+    const long = `Decision: keep the old API. ${"detail ".repeat(300)}`;
+    const run = await compactWith([reply("Let me think about the summary...", `Here is the memory:\n\`\`\`json\n${memory(["User goal: migrate billing to Postgres.", long])}\n\`\`\`\nLet me know if you need more.`)]);
+    expect(run.notices).not.toContainEqual(expect.stringContaining("retrying"));
+    expect(run.summary).toContain("User goal: migrate billing to Postgres.");
+    expect(run.summary).toContain("Decision: keep the old API.");
+    expect(run.summary).toContain("…");
+    expect(run.sent).toHaveLength(1);
+    const [body] = run.sent;
+    expect(body?.response_format).toMatchObject({ type: "json_schema", json_schema: { name: "rolling_memory", strict: true,
+      schema: { type: "object", required: ["summary", "pending"], properties: { summary: { maxItems: 32 }, pending: { maxItems: 16 } } } } });
+    expect(body?.chat_template_kwargs).toEqual({ reasoning_effort: "low" });
+    expect(body?.max_tokens).toBeGreaterThan(19_660);
+  });
+
+  test("a rejected reply is saved with its reason and the retry succeeds", async () => {
+    const bad = memory([{ text: "User goal: migrate billing." }]);
+    const run = await compactWith([reply("", bad), reply("", `<think>fixing the shape</think>\n${memory(["User goal: migrate billing to Postgres."])}`)]);
+    expect(run.notices).toContain("summary rejected (invalid memory items (summary.0: Invalid input: expected string, received object)); retrying once…");
+    expect(run.summary).toContain("User goal: migrate billing to Postgres.");
+    const saved = readFileSync(rejectedSummaries(run.conversation), "utf8").trim().split("\n").map(line => z.object({ purpose: z.string(), reason: z.string(), text: z.string() }).loose().parse(JSON.parse(line)));
+    expect(saved.map(entry => [entry.purpose, entry.text, entry.reason])).toEqual([["rolling-summary", bad, "invalid memory items (summary.0: Invalid input: expected string, received object)"]]);
+  });
+
+  const good = JSON.stringify({ summary: ["a"], pending: [] });
+  test.each([
+    ["bare JSON", good, ok({ summary: ["a"], pending: [] })],
+    ["fenced with prose around", `Sure!\n\`\`\`json\n${good}\n\`\`\`\nDone.`, ok({ summary: ["a"], pending: [] })],
+    ["prose around without a fence", `Memory: ${good} (end)`, ok({ summary: ["a"], pending: [] })],
+    ["a closed think block first", `<think>{"draft": true}</think>${good}`, ok({ summary: ["a"], pending: [] })],
+    ["an orphan think close", `planning {draft}</think>\n${good}`, ok({ summary: ["a"], pending: [] })],
+    ["blank items dropped", JSON.stringify({ summary: ["a", "  "], pending: [""] }), ok({ summary: ["a"], pending: [] })],
+    ["an array", "[1, 2]", fail("invalid memory object")],
+    ["no JSON", "I could not summarize this.", fail("summary is not valid JSON")],
+    ["a missing list", JSON.stringify({ summary: ["a"] }), fail("invalid memory items (pending: Invalid input: expected array, received undefined)")],
+    ["too many items", JSON.stringify({ summary: Array.from({ length: 33 }, (_, i) => `item ${String(i)}`), pending: [] }), fail("too many summary items (33 > 32)")],
+  ])("parseMemory: %s", (_label, input, expected) => {
+    expect(parseMemory(input)).toEqual(expected);
+  });
+
+  test("JSON left inside a template-opened think block that never closes is still read", async () => {
+    const run = await compactWith([reply("", `<think>\nThe memory:\n${memory(["User goal: migrate billing to Postgres."])}`)]);
+    expect(run.notices).not.toContainEqual(expect.stringContaining("retrying"));
+    expect(run.summary).toContain("User goal: migrate billing to Postgres.");
+  });
+});
+
 describe("opening a session", () => {
   const catalog = (models: () => Promise<string[]>): Provider => ({ name: "anthropic", complete: async () => { throw new Error("no model calls here"); }, models });
 
@@ -465,5 +549,24 @@ describe("preparing a request", () => {
   test("a context that does not fit an assumed window says no window is known for the model, and a known window says nothing about it", () => {
     expect(blocked("acme/unsized")).toEndWith("The transcript is unchanged. No context window is known for the model \"acme/unsized\", so 128000 tokens were assumed.");
     expect(blocked("claude-opus-4-6")).toEndWith("choose a larger model or compact. The transcript is unchanged.");
+  });
+});
+
+describe("the context estimate", () => {
+  const window: Window = { model: "external:qwen", system: "sys", tools: [], contextLimit: 64000, measured: null };
+  const withThinking = (provider: string): MessageParam[] => [
+    { role: "user", content: "go" },
+    { role: "assistant", content: [{ type: "thinking", thinking: "x".repeat(300_000), signature: JSON.stringify({ provider }) }, { type: "text", text: "done" }] },
+  ];
+  const plain: MessageParam[] = [{ role: "user", content: "go" }, { role: "assistant", content: [{ type: "text", text: "done" }] }];
+
+  test.each(["external", "ollama", "openrouter"])("reasoning from %s is never resent, so it adds nothing to the estimate", provider => {
+    expect(budget(window, withThinking(provider)) - budget(window, plain)).toBeLessThan(20);
+    expect(() => { requireFits(window, withThinking(provider), "model request"); }).not.toThrow();
+  });
+
+  test.each([JSON.stringify({ provider: "codex", id: "rs_1", encrypted_content: "e" }), "EqQBCkgIARABGAIiQL"])("resent reasoning (codex or Anthropic signature %p) still counts", signature => {
+    const messages: MessageParam[] = [{ role: "user", content: "go" }, { role: "assistant", content: [{ type: "thinking", thinking: "x".repeat(300_000), signature }] }];
+    expect(budget(window, messages) - budget(window, plain)).toBeGreaterThan(90_000);
   });
 });

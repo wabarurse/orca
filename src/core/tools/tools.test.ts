@@ -17,13 +17,13 @@ import { SKILL_BYTES, skill } from "./skill";
 import type { AgentListing, ToolContext } from "./registry";
 import { inbox } from "./inbox";
 import { pending } from "../inbox";
-import { newRun, writeRun, type RunRecord } from "../runner/runs";
+import { forgetRun, newRun, writeRun, type RunRecord } from "../runner/runs";
 import { write } from "./write";
 import { behaviorTool } from "./behavior";
 import { memory } from "./memory";
 import { subagent } from "./subagent";
-import { createConversation } from "../conversations";
-import { leaveBubbles } from "../bubbles";
+import { createConversation, readConversation } from "../conversations";
+import { joinMisc, readBubble } from "../bubbles";
 import { ensureBuiltinSkills } from "../builtin-skills";
 
 describe("the bash guard", () => {
@@ -356,14 +356,16 @@ describe("the skill tool", () => {
 describe("the behavior tool", () => {
   const home = tempHome("behavior");
 
-  test("a chat without a bubble keeps no behavior lines and is pointed to orca prompt add", async () => {
+  test("a chat that chose no bubble keeps its behavior lines in the misc bubble", async () => {
     const chat = await createConversation(home.path(), "solo");
-    expect((await leaveBubbles(chat.id)).ok).toBe(true);
+    expect((await joinMisc(chat.id)).ok).toBe(true);
     const ctx: ToolContext = { conversation: chat.id, agent: "orchestrator", role: "orchestrator", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
       callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
       runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
-    await expect(behaviorTool.run({ action: "list" }, ctx)).rejects.toThrow("orca prompt add");
-    await expect(behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).rejects.toThrow("orca prompt add");
+    expect(await behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).toContain("saved behavior k");
+    const meta = await readConversation(chat.id);
+    expect((meta === null || meta.bubble === null ? null : await readBubble(meta.bubble))?.name).toBe("misc");
+    expect(await behaviorTool.run({ action: "list" }, ctx)).toContain("a rule");
   });
 });
 
@@ -494,5 +496,13 @@ describe("the inbox tool", () => {
     const last: [string, string][] = [["crashed", "running"], ["killed", "reported"], ["unstarted", "starting"]];
     for (const [branch, state] of last)
       expect(await send(chat.id, `worker-${branch}`)).toEqual({ result: queuedFor(branch, `no live process, last state ${state}`), queued: ["worker-sender: are you there"] });
+  });
+
+  test("a message to an agent whose record orca clean removed is queued like one to an ended agent, naming its branch", async () => {
+    const chat = await createConversation(home.path(), "cleaned");
+    await writeRun({ ...newRun({ conversation: chat.id, agent: "worker-feat-old", role: "worker", bundle: "worker", branch: "feat/old", runner: "plain" }), state: "exited", endedAt: ENDED });
+    expect(await forgetRun(chat.id, "worker-feat-old", async () => true, [])).toBe(true);
+    const result = await send(chat.id, "worker-feat-old");
+    expect(result.result).toBe("queued for worker-feat-old, which is not running (ended; orca clean removed its old transcript and record): it reads the message only when subagent spawn on its branch feat/old continues it");
   });
 });

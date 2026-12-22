@@ -1,12 +1,14 @@
 import { put } from "../inbox";
 import { imageFile } from "../images";
-import { readRun, running } from "../runner/runs";
+import { readRun, running, cleanedBranch } from "../runner/runs";
 import type { Tool } from "./registry";
 
 const ADDRESS = /^(orchestrator|user|[a-z][a-z0-9]*-[\w.-]+)$/;
 
 async function notRunning(conversation: string, agent: string): Promise<{ state: string; branch: string } | null> {
   const run = await readRun(conversation, agent);
+  const cleaned = run === null ? cleanedBranch(conversation, agent) : null;
+  if (cleaned !== null) return { state: "ended; orca clean removed its old transcript and record", branch: cleaned };
   if (run === null || await running(run)) return null;
   return { state: run.endedAt === null ? `no live process, last state ${run.state}` : `${run.state} at ${run.endedAt}`, branch: run.branch };
 }

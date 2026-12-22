@@ -146,4 +146,26 @@ describe("orca clean stages a plan", () => {
     expect(outcome[0]?.disposition).toContain("kept: changed since preview");
     expect(existsSync(paths.root)).toBe(true);
   });
+
+  test("the preview and the question before cleaning show suggested chats with the delete command; a plan saved before suggestions still loads", async () => {
+    await reset();
+    orphan("c-00000031");
+    const chat = await createConversation(home.path(), "huge chat");
+    writeFileSync(join(paths.conversation(chat.id), "blob"), Buffer.alloc(11_000_000));
+    const preview = await cleanCommand(false, io, realOps);
+    expect(preview).toContain("suggested");
+    expect(preview).toContain(`${chat.id} "huge chat"`);
+    expect(preview).toContain(`    orca delete --conversation ${chat.id}`);
+    let asked = "";
+    await cleanCommand(true, { ...io, confirm: async table => { asked = table; return false; } }, realOps);
+    expect(asked).toContain(`orca delete --conversation ${chat.id}`);
+    const listed = rowsOf(await cleanJson(false, quietProgress, realOps));
+    expect(listed.filter(row => row.action === "suggested").map(row => row.command)).toEqual([`orca delete --conversation ${chat.id}`]);
+    expect(existsSync(paths.conversation(chat.id))).toBe(true);
+
+    const saved = await loadPlan();
+    if (saved === null) throw new Error("no plan saved");
+    writeFileSync(planFile(), JSON.stringify({ version: 1, home: saved.home, createdAt: saved.createdAt, items: saved.items }));
+    expect((await loadPlan())?.suggestions).toEqual([]);
+  });
 });
