@@ -13,9 +13,6 @@ export type Outcome = { ok: boolean; content: ToolResult };
 const SAVED = /\[full output: /;
 const TRUNCATED = /\[full output: |\[output limit reached|saved output is incomplete\]|\[cut here: lines /;
 
-const SAVED = /\[full output: /;
-const TRUNCATED = /\[full output: |\[output limit reached|saved output is incomplete\]|\[cut here: lines /;
-
 export type ToolDispatchSetup = Omit<ToolContext, keyof ToolModel | "callId" | "links"> & {
   tools: Tool[];
   hooks: LoopHooks;
