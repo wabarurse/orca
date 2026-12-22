@@ -20,6 +20,14 @@ function reportText(report: MigrationReport): string {
   ].join("\n")).join("\n") + `\n${report.dryRun ? "verified in memory; nothing was written" : `verified; now in ${paths.traces}`}\n`;
 }
 
+async function batching(flags: string[], out: (text: string) => void, err: (text: string) => void): Promise<number> {
+  const unknown = flags.find(arg => arg !== "--json");
+  if (unknown !== undefined) { err(`orca: unknown flag ${unknown}\nusage: ${TRACES_USAGE}\n`); return 2; }
+  const rows = await readBatching(paths.traces);
+  out(flags.includes("--json") ? JSON.stringify(rows, null, 2) + "\n" : batchingText(rows));
+  return 0;
+}
+
 export async function runTraces(args: string[], out: (text: string) => void, err: (text: string) => void): Promise<number> {
   const [action] = args;
   if (action === undefined || action === "path") {
@@ -29,13 +37,7 @@ export async function runTraces(args: string[], out: (text: string) => void, err
     out(`${paths.traces}\n`);
     return 0;
   }
-  if (action === "batching") {
-    const unknown = args.slice(1).find(arg => arg !== "--json");
-    if (unknown !== undefined) { err(`orca: unknown flag ${unknown}\nusage: ${TRACES_USAGE}\n`); return 2; }
-    const rows = await readBatching(paths.traces);
-    out(args.includes("--json") ? JSON.stringify(rows, null, 2) + "\n" : batchingText(rows));
-    return 0;
-  }
+  if (action === "batching") return batching(args.slice(1), out, err);
   if (action !== "migrate") { err(`orca: unknown traces action ${action}\nusage: ${TRACES_USAGE}\n`); return 2; }
   const unknown = args.slice(1).find(arg => arg !== "--dry-run" && arg !== "--json");
   if (unknown !== undefined) { err(`orca: unknown flag ${unknown}\nusage: ${TRACES_USAGE}\n`); return 2; }

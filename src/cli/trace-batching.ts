@@ -36,34 +36,39 @@ function parsedLines(text: string): { models: ModelCall[]; readOnly: Map<string,
   return { models, readOnly };
 }
 
-export function batchingReport(text: string): BatchingRow[] {
-  const { models, readOnly } = parsedLines(text);
-  const tallies = new Map<string, Tally>();
-  const runs = new Map<string, ModelCall[]>();
+function add(tallies: Map<string, Tally>, model: string, change: (tally: Tally) => void): void {
+  const tally = tallies.get(model) ?? empty();
+  change(tally);
+  tallies.set(model, tally);
+}
+
+function countRequests(models: ModelCall[], tallies: Map<string, Tally>): void {
   for (const call of models) {
     const calls = call.toolCalls ?? 0;
-    if (calls === 0) continue;
-    const tally = tallies.get(call.model) ?? empty();
-    tally.requests++; tally.toolCalls += calls;
-    if (calls > 1) tally.multi++;
-    tallies.set(call.model, tally);
+    if (calls > 0) add(tallies, call.model, tally => { tally.requests++; tally.toolCalls += calls; if (calls > 1) tally.multi++; });
   }
-  for (const call of models) {
-    if (call.v < 2 || typeof call.parentSpanId !== "string") continue;
-    runs.set(call.parentSpanId, [...runs.get(call.parentSpanId) ?? [], call]);
-  }
+}
+
+function countMissed(models: ModelCall[], readOnly: Map<string, boolean>, tallies: Map<string, Tally>): void {
+  const runs = new Map<string, ModelCall[]>();
+  for (const call of models) if (call.v >= 2 && typeof call.parentSpanId === "string") runs.set(call.parentSpanId, [...runs.get(call.parentSpanId) ?? [], call]);
   const onlyReads = (call: ModelCall | undefined): boolean =>
     call !== undefined && (call.toolCalls ?? 0) > 0 && typeof call.spanId === "string" && readOnly.get(call.spanId) === true;
   for (const calls of runs.values()) {
     const ordered = calls.sort((a, b) => a.at.localeCompare(b.at));
     for (const [index, call] of ordered.entries()) {
       if ((call.toolCalls ?? 0) === 0) continue;
-      const tally = tallies.get(call.model) ?? empty();
-      tally.batches++;
-      if (onlyReads(call) && onlyReads(ordered[index - 1])) tally.missed++;
-      tallies.set(call.model, tally);
+      const missed = onlyReads(call) && onlyReads(ordered[index - 1]);
+      add(tallies, call.model, tally => { tally.batches++; if (missed) tally.missed++; });
     }
   }
+}
+
+export function batchingReport(text: string): BatchingRow[] {
+  const { models, readOnly } = parsedLines(text);
+  const tallies = new Map<string, Tally>();
+  countRequests(models, tallies);
+  countMissed(models, readOnly, tallies);
   const all = [...tallies.values()].reduce((sum, t) => ({ requests: sum.requests + t.requests, toolCalls: sum.toolCalls + t.toolCalls,
     multi: sum.multi + t.multi, batches: sum.batches + t.batches, missed: sum.missed + t.missed }), empty());
   return [row("all", all), ...[...tallies].sort(([, a], [, b]) => b.requests - a.requests).map(([model, tally]) => row(model, tally))];
