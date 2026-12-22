@@ -38,34 +38,44 @@ const MEMORY_FORMAT = { name: "rolling_memory", schema: {
 } };
 const REJECTED_LOG_BYTES = 2_000_000;
 
+const LEADING_THINK = /^\s*<think>[\s\S]*?<\/think>/;
+
+function withoutLeadingThink(text: string): string {
+  const block = LEADING_THINK.exec(text);
+  if (block !== null) return text.slice(block[0].length);
+  const close = text.indexOf("</think>"), open = text.indexOf("{");
+  return close >= 0 && (open < 0 || close < open) ? text.slice(close + "</think>".length) : text;
+}
+
 function jsonCandidates(text: string): string[] {
-  const closed = text.replace(/<think>[\s\S]*?<\/think>/g, "");
-  const orphan = closed.lastIndexOf("</think>");
-  const bare = (orphan >= 0 ? closed.slice(orphan + "</think>".length) : closed).trim();
-  const fenced = /```[a-zA-Z]*[ \t]*\n?([\s\S]*?)```/.exec(bare)?.[1]?.trim() ?? null;
+  const fences = [...text.matchAll(/```[a-zA-Z]*[ \t]*\n?([\s\S]*?)```/g)].map(match => (match[1] ?? "").trim()).reverse();
+  const bare = withoutLeadingThink(text).trim();
   const start = bare.indexOf("{"), end = bare.lastIndexOf("}");
-  const braces = start >= 0 && end > start ? bare.slice(start, end + 1) : null;
-  return [...new Set([bare, fenced, braces].filter((candidate): candidate is string => candidate !== null && candidate !== ""))];
+  const braces = start >= 0 && end > start && !bare.startsWith("[") ? bare.slice(start, end + 1) : "";
+  return [...new Set([text.trim(), ...fences, bare, braces].filter(candidate => candidate !== ""))];
 }
 
 function memoryObject(text: string): Result<Record<string, unknown>> {
-  let parsedAny = false;
+  let first: Record<string, unknown> | null = null, parsedAny = false;
   for (const candidate of jsonCandidates(text)) {
     const raw = parseJson(candidate);
     if (!raw.ok) continue;
     parsedAny = true;
-    const record = asRecord(raw.data);
-    if (record !== null && !Array.isArray(raw.data)) return ok(record);
+    const record = Array.isArray(raw.data) ? null : asRecord(raw.data);
+    if (record === null) continue;
+    if (MemoryOutput.safeParse(record).success) return ok(record);
+    first ??= record;
   }
+  if (first !== null) return ok(first);
   return fail(parsedAny ? "invalid memory object" : "summary is not valid JSON");
 }
 
-function clipped(items: string[]): string[] {
-  return items.map(item => item.trim()).filter(item => item !== "")
-    .map(item => item.length > LIMITS.item ? `${item.slice(0, LIMITS.item - 1).toWellFormed()}…` : item);
-}
+const clip = (item: string): string => item.length > LIMITS.item ? `${item.slice(0, LIMITS.item - 1).toWellFormed()}…` : item;
+const kept = (items: string[]): string[] => items.map(item => item.trim()).filter(item => item !== "");
 
-export function parseMemory(text: string): Result<RollingMemory> {
+type Read = { memory: RollingMemory; clipped: number };
+
+function readMemory(text: string): Result<Read> {
   if (text.length > LIMITS.responseChars) return fail("memory response exceeds decoding budget");
   const object = memoryObject(text);
   if (!object.ok) return object;
@@ -74,15 +84,21 @@ export function parseMemory(text: string): Result<RollingMemory> {
     const issue = parsed.error.issues[0];
     return fail(`invalid memory items (${issue === undefined ? "unknown" : `${issue.path.join(".")}: ${issue.message}`})`);
   }
-  const memory = { summary: clipped(parsed.data.summary), pending: clipped(parsed.data.pending) };
-  if (memory.summary.length > LIMITS.summary) return fail(`too many summary items (${String(memory.summary.length)} > ${String(LIMITS.summary)})`);
-  if (memory.pending.length > LIMITS.pending) return fail(`too many pending items (${String(memory.pending.length)} > ${String(LIMITS.pending)})`);
+  const summary = kept(parsed.data.summary), pending = kept(parsed.data.pending);
+  if (summary.length > LIMITS.summary) return fail(`too many summary items (${String(summary.length)} > ${String(LIMITS.summary)})`);
+  if (pending.length > LIMITS.pending) return fail(`too many pending items (${String(pending.length)} > ${String(LIMITS.pending)})`);
+  const memory = { summary: summary.map(clip), pending: pending.map(clip) };
   const tokens = estimate(memory);
   if (tokens > LIMITS.tokens) return fail(`memory exceeds output budget (${String(tokens)} estimated tokens > ${String(LIMITS.tokens)}; ${String(JSON.stringify(memory).length)} serialized characters)`);
-  return ok(memory);
+  return ok({ memory, clipped: [...summary, ...pending].filter(item => item.length > LIMITS.item).length });
 }
 
-type Reply = { memory: Result<RollingMemory>; text: string; reasoning: string };
+export function parseMemory(text: string): Result<RollingMemory> {
+  const read = readMemory(text);
+  return read.ok ? ok(read.data.memory) : read;
+}
+
+type Reply = { memory: Result<Read>; text: string; reasoning: string };
 
 function replyMemory(result: Turn): Reply {
   const reasoning = result.content.flatMap(b => b.type === "thinking" ? [b.thinking] : []).join("\n\n");
@@ -92,7 +108,7 @@ function replyMemory(result: Turn): Reply {
   if (result.stop === "limit" || ["length", "max_tokens", "incomplete"].includes(result.completion ?? "")) return { memory: fail("summary was truncated"), text, reasoning };
   if (result.stop !== "end" || !["completed", "end_turn"].includes(result.completion ?? "")) throw new Error(`summary did not complete (${result.completion ?? "unknown"})`);
   if (content.some(b => b.type !== "text")) return { memory: fail("summary must contain only text"), text, reasoning };
-  return { memory: parseMemory(text), text, reasoning };
+  return { memory: readMemory(text), text, reasoning };
 }
 
 export const rejectedSummaries = (conversation: string): string => join(paths.logs(conversation), "summary-rejected.jsonl");
@@ -104,6 +120,13 @@ async function saveRejected(conversation: string, entry: Record<string, unknown>
   if (size > REJECTED_LOG_BYTES) await rename(file, `${file}.1`);
   await appendFile(file, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`, { mode: 0o600 });
 }
+
+type Logged = { repairing: boolean; model: string; result: Turn; reply: Reply; reason: string };
+
+const saveReply = (conversation: string, { repairing, model, result, reply, reason }: Logged): Promise<void> =>
+  saveRejected(conversation, { purpose: repairing ? "rolling-summary-repair" : "rolling-summary", model, reason,
+    stop: result.stop, completion: result.completion ?? null, usage: result.usage ?? null, reasoningChars: reply.reasoning.length,
+    text: reply.text.slice(0, LIMITS.responseChars) }).catch(() => undefined);
 
 type SummaryOptions = {
   conversation: string;
@@ -123,10 +146,12 @@ async function summarizePart(provider: Provider, request: CompleteRequest, optio
     request.signal?.throwIfAborted();
     const reply = replyMemory(result);
     const memory = reply.memory;
-    if (memory.ok) return memory;
-    await saveRejected(options.conversation, { purpose: repairing ? "rolling-summary-repair" : "rolling-summary", model: request.model, reason: memory.error,
-      stop: result.stop, completion: result.completion ?? null, usage: result.usage ?? null, reasoningChars: reply.reasoning.length,
-      text: reply.text.slice(0, LIMITS.responseChars) }).catch(() => undefined);
+    const save = (reason: string): Promise<void> => saveReply(options.conversation, { repairing, model: request.model, result, reply, reason });
+    if (memory.ok) {
+      if (memory.data.clipped > 0) await save(`clipped ${String(memory.data.clipped)} item(s) to ${String(LIMITS.item)} characters; accepted`);
+      return ok(memory.data.memory);
+    }
+    await save(memory.error);
     if (repairing) return fail(`summary validation failed after 2 attempts: ${memory.error} (replies saved in ${rejectedSummaries(options.conversation)})`);
     options.onRepair(memory.error);
   }

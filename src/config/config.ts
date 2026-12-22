@@ -1,10 +1,7 @@
-import { mkdir } from "node:fs/promises";
+import { copyFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
-import { z } from "zod";
 import { paths } from "./paths";
-import { errorMessage } from "./result";
-
-const Table = z.record(z.string(), z.unknown());
+import { asRecord, errorMessage, fail, ok, type Result } from "./result";
 
 export type Runner = "plain" | string;
 
@@ -79,24 +76,32 @@ export function parseConfig(raw: Record<string, unknown>): Config {
   };
 }
 
-export async function loadConfig(): Promise<Config> {
+export async function readConfigTable(): Promise<Result<Record<string, unknown>>> {
   const file = Bun.file(paths.config);
-  if (!(await file.exists())) return { ...defaults };
+  if (!(await file.exists())) return ok({});
   try {
     const parsed: unknown = Bun.TOML.parse(await file.text());
-    const table = Table.safeParse(parsed);
-    return parseConfig(table.success ? table.data : {});
-  } catch (error) {
-    const warning = `orca: ignoring ${paths.config}: ${errorMessage(error)}`;
-    if (warning !== warned) console.error(warning);
-    warned = warning;
-    return { ...defaults };
-  }
+    return ok(asRecord(parsed) ?? {});
+  } catch (error) { return fail(errorMessage(error)); }
+}
+
+function configOf(table: Result<Record<string, unknown>>): Config {
+  if (table.ok) return parseConfig(table.data);
+  const warning = `orca: ignoring ${paths.config}: ${table.error}`;
+  if (warning !== warned) console.error(warning);
+  warned = warning;
+  return { ...defaults };
+}
+
+export async function loadConfig(): Promise<Config> {
+  return configOf(await readConfigTable());
 }
 
 export async function saveConfig(patch: Partial<Config>): Promise<Config> {
-  const next = { ...(await loadConfig()), ...patch };
+  const table = await readConfigTable();
+  const next = { ...configOf(table), ...patch };
   await mkdir(dirname(paths.config), { recursive: true, mode: 0o700 });
-  await Bun.write(paths.config, Object.entries(next).map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join("\n") + "\n");
+  if (!table.ok) await copyFile(paths.config, `${paths.config}.invalid`);
+  await Bun.write(paths.config, Bun.TOML.stringify({ ...(table.ok ? table.data : {}), ...next }));
   return next;
 }

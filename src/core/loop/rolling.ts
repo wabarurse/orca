@@ -7,10 +7,11 @@ import { paired, type Transcript } from "../transcript";
 import type { RollingMemory } from "../types";
 import { budget, ContextBlocked, estimate, fits, inputRoom, limitOf, outputCap, type Window } from "./budget";
 import { summarizeOlder } from "./summary";
-import { errorMessage } from "../../config";
+import { errorMessage, type Result } from "../../config";
 
 export const TRIGGER_FRACTION = 0.25;
 export const TAIL_TOKENS = 50_000;
+const MIN_MESSAGE_TOKENS = 16_000;
 const RETRY_MS = 30_000;
 const PART_TIMEOUT_MS = 300_000;
 const partTimeout = (provider: Provider): number => provider.name === "external" ? EXTERNAL_LIMITS.totalMs : PART_TIMEOUT_MS;
@@ -21,6 +22,7 @@ export type RollingOptions = {
   small: boolean;
   triggerTokens: number | null;
   tailTokens: number | null;
+  trigger: (model: string) => Promise<Result<number | null>>;
   sections: MemorySection[];
 };
 
@@ -56,15 +58,35 @@ export class RollingCompactor {
   private job: Job | null = null;
   private retryAfter = 0;
   private failure: string | null = null;
+  private readonly reported = new Set<string>();
 
   constructor(private readonly conversation: string, private readonly transcript: Transcript, private readonly options: RollingOptions) {}
 
   busy(): boolean { return this.job !== null && !this.job.settled; }
   dispose(): void { this.job?.abort.abort(new Error("rolling compaction stopped")); this.job = null; }
 
-  private trigger(window: Window): number {
-    const limit = limitOf(window);
-    return Math.min(this.options.triggerTokens ?? limit * TRIGGER_FRACTION, inputRoom(limit, outputCap(window)));
+  private async configured(b: Boundary): Promise<number | null> {
+    const fraction = await this.options.trigger(b.window.model);
+    if (fraction.ok) return fraction.data;
+    if (!this.reported.has(fraction.error)) {
+      this.reported.add(fraction.error);
+      b.notice(`compaction overrides in config.toml ignored, using the default ${String(TRIGGER_FRACTION * 100)}%: ${fraction.error}`);
+    }
+    return null;
+  }
+
+  private async thresholds(b: Boundary): Promise<{ trigger: number; tail: number }> {
+    const limit = limitOf(b.window);
+    const room = inputRoom(limit, outputCap(b.window));
+    const tailTokens = this.options.tailTokens ?? TAIL_TOKENS;
+    const fraction = await this.configured(b);
+    if (fraction === null || this.options.triggerTokens !== null) {
+      const trigger = Math.min(this.options.triggerTokens ?? limit * TRIGGER_FRACTION, room);
+      return { trigger, tail: Math.min(tailTokens, Math.floor(trigger / 2)) };
+    }
+    const fixed = budget(b.window, []);
+    const trigger = Math.min(Math.max(limit * fraction, fixed + MIN_MESSAGE_TOKENS), room);
+    return { trigger, tail: Math.min(tailTokens, Math.max(0, Math.floor((trigger - fixed) / 2))) };
   }
 
   async boundary(b: Boundary, manual: boolean): Promise<boolean> {
@@ -72,9 +94,8 @@ export class RollingCompactor {
     try {
       if (this.job?.settled === true) { worked = true; await this.publish(b, this.job); }
       const messages = this.transcript.chain();
-      const trigger = this.trigger(b.window);
+      const { trigger, tail } = await this.thresholds(b);
       if (this.job === null && (manual || (budget(b.window, messages) >= trigger && Date.now() >= this.retryAfter))) {
-        const tail = Math.min(this.options.tailTokens ?? TAIL_TOKENS, Math.floor(trigger / 2));
         worked = true;
         await this.start(b, messages, tail);
       }
