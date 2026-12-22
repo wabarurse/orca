@@ -285,6 +285,8 @@ describe("rolling compaction on an external server", () => {
       schema: { type: "object", required: ["summary", "pending"], properties: { summary: { maxItems: 32 }, pending: { maxItems: 16 } } } } });
     expect(body?.chat_template_kwargs).toEqual({ reasoning_effort: "low" });
     expect(body?.max_tokens).toBeGreaterThan(19_660);
+    const logged = readFileSync(rejectedSummaries(run.conversation), "utf8").trim().split("\n").map(line => z.object({ reason: z.string() }).loose().parse(JSON.parse(line)).reason);
+    expect(logged).toEqual(["clipped 1 item(s) to 1000 characters; accepted"]);
   });
 
   test("a rejected reply is saved with its reason and the retry succeeds", async () => {
@@ -302,7 +304,13 @@ describe("rolling compaction on an external server", () => {
     ["fenced with prose around", `Sure!\n\`\`\`json\n${good}\n\`\`\`\nDone.`, ok({ summary: ["a"], pending: [] })],
     ["prose around without a fence", `Memory: ${good} (end)`, ok({ summary: ["a"], pending: [] })],
     ["a closed think block first", `<think>{"draft": true}</think>${good}`, ok({ summary: ["a"], pending: [] })],
-    ["an orphan think close", `planning {draft}</think>\n${good}`, ok({ summary: ["a"], pending: [] })],
+    ["an orphan think close before the JSON", `planning the memory</think>\n${good}`, ok({ summary: ["a"], pending: [] })],
+    ["an item quoting a think block, kept verbatim", JSON.stringify({ summary: ["think-tags.ts splits a leading <think> block; the closing </think> ends it"], pending: [] }),
+      ok({ summary: ["think-tags.ts splits a leading <think> block; the closing </think> ends it"], pending: [] })],
+    ["an item with only a closing think tag", JSON.stringify({ summary: ["model output began with </think> only"], pending: [] }), ok({ summary: ["model output began with </think> only"], pending: [] })],
+    ["an example fence before the real one", `Format:\n\`\`\`json\n${JSON.stringify({ summary: ["EXAMPLE"], pending: [] })}\n\`\`\`\nAnswer:\n\`\`\`json\n${good}\n\`\`\``, ok({ summary: ["a"], pending: [] })],
+    ["a fence with another shape after the real one", `\`\`\`json\n${good}\n\`\`\`\nlike \`\`\`json\n{"note": 1}\n\`\`\``, ok({ summary: ["a"], pending: [] })],
+    ["a top-level array around the object", `[${good}]`, fail("invalid memory object")],
     ["blank items dropped", JSON.stringify({ summary: ["a", "  "], pending: [""] }), ok({ summary: ["a"], pending: [] })],
     ["an array", "[1, 2]", fail("invalid memory object")],
     ["no JSON", "I could not summarize this.", fail("summary is not valid JSON")],
