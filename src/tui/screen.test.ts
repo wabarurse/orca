@@ -444,6 +444,53 @@ describe("a plugin block in the chat", () => {
 });
 
 describe("the header", () => {
+  const header: screens.ScreenHeader = { name: "checkout redesign", directory: "~/dev/checkout", bubble: "bubble checkout", account: "anthropic:default · claude-sonnet-5-5 · ctx 12k/1M" };
+  const long: screens.ScreenHeader = { ...header, directory: "~/dev/clients/acme/web/packages/checkout-redesign" };
+  const chat = (shown: screens.ScreenHeader, footer: string[] = ["› "]): screens.ChatScreen =>
+    ({ kind: "chat", header: shown, items: [{ kind: "rows", key: "r", gap: false, rows: ["message here"] }], tail: [], welcome: [], footer, cursor: null, overlay: null });
+  const bar = (frame: string): string[] => {
+    const lines = frame.split("\n");
+    return lines.slice(0, lines.findIndex(line => line.startsWith("└"))).map(line => line.slice(1, -1).trim());
+  };
+  const WIDE = `~/dev/checkout · bubble checkout${" ".repeat(15)}anthropic:default · claude-sonnet-5-5 · ctx 12k/1M`;
+
+  test("resizing re-wraps the bar: one row while everything fits, whole groups on more rows when it does not, and the chat starts under it", async () => {
+    const setup = await createTestRenderer({ width: 120, height: 16 });
+    const display = new Display(setup.renderer, () => {}, () => {});
+    const widths: [number, screens.ScreenHeader, string[]][] = [
+      [120, header, [`checkout redesign  ${WIDE}`]],
+      [107, header, [`checkout redesign  ${WIDE.replace(/ {15}/, "  ")}`]],
+      [106, header, ["checkout redesign  ~/dev/checkout · bubble checkout", "anthropic:default · claude-sonnet-5-5 · ctx 12k/1M"]],
+      [60, header, ["checkout redesign  ~/dev/checkout · bubble checkout", "anthropic:default · claude-sonnet-5-5 · ctx 12k/1M"]],
+      [40, header, ["checkout redesign", "~/dev/checkout · bubble checkout", "anthropic:default", "claude-sonnet-5-5 · ctx 12k/1M"]],
+      [30, long, ["checkout redesign", "~/dev/clients/acme/web/pac", "kages/checkout-redesign", "bubble checkout", "anthropic:default", "claude-sonnet-5-5", "ctx 12k/1M"]],
+      [120, header, [`checkout redesign  ${WIDE}`]],
+      [40, header, ["checkout redesign", "~/dev/checkout · bubble checkout", "anthropic:default", "claude-sonnet-5-5 · ctx 12k/1M"]],
+    ];
+    for (const [cols, shown, rows] of widths) {
+      setup.resize(cols, 16);
+      display.show(chat(shown));
+      await setup.renderOnce();
+      const frame = setup.captureCharFrame();
+      expect(bar(frame)).toEqual(rows);
+      const lines = frame.split("\n").map(line => line.trimEnd());
+      expect(lines[rows.length + 1]).toBe("message here");
+      expect(lines[15]).toBe("›");
+    }
+    await setup.dispose();
+  });
+
+  test.each([[7, 4], [10, 6]])("a bar taller than a short terminal leaves the composer and a line of the chat on screen: %p rows", async (height, message) => {
+    const setup = await createTestRenderer({ width: 24, height });
+    const display = new Display(setup.renderer, () => {}, () => {});
+    display.show(chat(long, ["one", "two"]));
+    await setup.renderOnce();
+    const lines = setup.captureCharFrame().split("\n").map(line => line.trimEnd());
+    expect(lines[message]).toBe("message here");
+    expect(lines.slice(height - 2, height)).toEqual(["one", "two"]);
+    await setup.dispose();
+  });
+
   const cases: [number | null, string, string][] = [
     [45_300, "claude-opus-5-5", " · ctx 45k/1M"],
     [512, "gpt-6-astra", " · ctx 512/272k"],
