@@ -1,5 +1,4 @@
-import { existsSync } from "node:fs";
-import { mkdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -50,10 +49,15 @@ export async function lockOwner(path: string): Promise<LockOwner | null> {
   return { pid: owner.data.pid, since: owner.data.since, project: owner.data.project ?? null };
 }
 
+export const OWNERLESS_STALE_MS = 5_000;
+
+const ownerlessStale = (mtimeMs: number): boolean => Date.now() - mtimeMs >= OWNERLESS_STALE_MS;
+
 export async function lockHeld(path: string): Promise<boolean> {
-  if (!existsSync(path)) return false;
+  const info = await stat(path).catch(() => null);
+  if (info === null) return false;
   const owner = await lockOwner(path);
-  return owner === null || ownerAlive(owner);
+  return owner === null ? !ownerlessStale(info.mtimeMs) : ownerAlive(owner);
 }
 
 export const describeOwner = (owner: LockOwner | null): string =>
@@ -96,20 +100,31 @@ async function takeOverDead(path: string): Promise<boolean> {
   return true;
 }
 
-async function claimDead(path: string): Promise<"claimed" | "held" | "gone"> {
-  const dead = await lockOwner(path);
-  if (dead === null || ownerAlive(dead)) return "held";
-  const claim = `${path}/takeover`;
-  try { await mkdir(claim); }
+async function claim(path: string): Promise<"made" | "stale" | "held" | "gone"> {
+  try { await mkdir(path); return "made"; }
   catch (error) {
     const code = errorCode(error);
     if (code === "ENOENT") return "gone";
-    if (code === "EEXIST") return "held";
-    throw error;
+    if (code !== "EEXIST") throw error;
+    const info = await stat(path).catch(() => null);
+    return info !== null && ownerlessStale(info.mtimeMs) ? "stale" : "held";
   }
-  const now = await lockOwner(path);
-  if (now !== null && now.pid === dead.pid && now.since === dead.since && !ownerAlive(now)) return "claimed";
-  await rmdir(claim).catch(() => {});
+}
+
+const sameOwner = (a: LockOwner | null, b: LockOwner | null): boolean =>
+  a === null ? b === null : b !== null && b.pid === a.pid && b.since === a.since && !ownerAlive(b);
+
+async function claimDead(path: string): Promise<"claimed" | "held" | "gone"> {
+  const before = await stat(path).catch(() => null);
+  if (before === null) return "gone";
+  const dead = await lockOwner(path);
+  if (dead === null ? !ownerlessStale(before.mtimeMs) : ownerAlive(dead)) return "held";
+  const takeover = `${path}/takeover`;
+  const claimed = await claim(takeover);
+  if (claimed === "gone" || claimed === "held") return claimed;
+  const now = await lockOwner(path), still = await stat(path).catch(() => null);
+  if (sameOwner(dead, now) && still !== null && still.ino === before.ino) return "claimed";
+  if (claimed === "made") await rmdir(takeover).catch(() => {});
   return "held";
 }
 

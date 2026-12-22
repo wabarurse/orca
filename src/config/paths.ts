@@ -12,6 +12,7 @@ export const paths = {
   get traces(): string { return join(root(), "traces.jsonl"); },
   get tracesLock(): string { return join(root(), ".runtime", "traces.lock"); },
   get tracesMigrationFailed(): string { return join(root(), ".runtime", "traces-migration-failed"); },
+  get tracesMigrationState(): string { return join(root(), ".runtime", "traces-migration.json"); },
   get legacyUsage(): string { return join(root(), "usage.jsonl"); },
   get legacyUsageStaging(): string { return join(root(), "usage.jsonl.migrating"); },
   get backups(): string { return join(root(), "backups"); },

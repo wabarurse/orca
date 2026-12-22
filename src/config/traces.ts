@@ -1,4 +1,5 @@
-import { appendFile, mkdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { BUILD_ID } from "./build";
 import { tryStorageLock } from "./lock";
@@ -71,14 +72,14 @@ export type AgentTrace = TraceIds & {
 
 export type TraceLine = ModelTrace | ToolTrace | RetryTrace | AgentTrace;
 
-export const TRACE_LOCK_WAIT_MS = 120_000;
+export const TRACE_LOCK_WAIT_MS = 1_500;
 
 let chain: Promise<void> = Promise.resolve();
-let warned = false;
+const warned = new Set<string>();
 
-const warn = (text: string): void => {
-  if (warned) return;
-  warned = true;
+const warn = (key: string, text: string): void => {
+  if (warned.has(key)) return;
+  warned.add(key);
   try { console.warn(`orca: ${text}`); } catch {}
 };
 
@@ -92,22 +93,32 @@ export async function waitForTraceLock(waitMs: number): Promise<(() => Promise<v
   }
 }
 
-async function append(text: string): Promise<void> {
+export const migrationPending = (): boolean => existsSync(paths.legacyUsage) || existsSync(paths.legacyUsageStaging);
+
+export async function migrationProblem(): Promise<string | null> {
+  const text = await readFile(paths.tracesMigrationFailed, "utf8").catch(() => "");
+  return text.trim().length > 0 ? text.trim() : null;
+}
+
+async function migrateFirst(): Promise<void> {
   const release = await waitForTraceLock(TRACE_LOCK_WAIT_MS);
+  if (release === null) return;
   try {
-    if (release === null) warn(`${paths.tracesLock} stayed locked; trace lines are appended without it`);
-    else {
-      const migrated = await migrateLocked({ dryRun: false, explicit: false });
-      if (!migrated.ok) warn(`usage.jsonl was not migrated: ${migrated.error}`);
-    }
-    await mkdir(dirname(paths.traces), { recursive: true, mode: 0o700 });
-    await appendFile(paths.traces, text, { mode: 0o600 });
-  } finally { await release?.(); }
+    const migrated = await migrateLocked({ dryRun: false, explicit: false });
+    if (!migrated.ok) warn("migration", `usage.jsonl was not migrated: ${migrated.error}`);
+  } finally { await release(); }
+}
+
+async function append(text: string): Promise<void> {
+  if (migrationPending() && existsSync(paths.tracesMigrationFailed)) warn("failed", `usage.jsonl is not migrated after a failure; run orca traces migrate (${paths.tracesMigrationFailed})`);
+  else if (migrationPending()) await migrateFirst().catch((error: unknown) => { warn("migration", `usage.jsonl was not migrated: ${String(error)}`); });
+  await mkdir(dirname(paths.traces), { recursive: true, mode: 0o700 });
+  await appendFile(paths.traces, text, { mode: 0o600 });
 }
 
 export function traceEvent(line: TraceLine): Promise<void> {
   const text = JSON.stringify({ v: TRACE_VERSION, at: new Date().toISOString(), ...line, build: BUILD_ID }) + "\n";
-  const next = chain.then(() => append(text)).catch(() => { warn("trace recording unavailable; execution continues"); });
+  const next = chain.then(() => append(text)).catch(() => { warn("append", "trace recording unavailable; execution continues"); });
   chain = next;
   return next;
 }

@@ -1,5 +1,6 @@
-import { constants, existsSync } from "node:fs";
-import { appendFile, copyFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { copyFile, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { z } from "zod";
 import { basename, dirname, join } from "node:path";
 import { errorMessage, fail, ok, parseJson, type Result } from "./result";
 import { paths } from "./paths";
@@ -99,73 +100,102 @@ async function settle(file: string): Promise<void> {
   }
 }
 
-async function readRange(file: string, start: number, length: number): Promise<Buffer> {
-  const handle = await open(file, "r");
-  try {
-    const buffer = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, start);
-    return buffer.subarray(0, bytesRead);
-  } finally { await handle.close(); }
-}
-
 async function fileSize(file: string): Promise<number> {
   return existsSync(file) ? (await stat(file)).size : 0;
 }
 
-async function synced(file: string): Promise<void> {
-  const handle = await open(file, "r+");
-  try { await handle.sync(); } finally { await handle.close(); }
+async function lastByte(file: string, size: number): Promise<string> {
+  if (size === 0) return "";
+  const handle = await open(file, "r");
+  try {
+    const buffer = Buffer.alloc(1);
+    await handle.read(buffer, 0, 1, size - 1);
+    return buffer.toString();
+  } finally { await handle.close(); }
 }
 
-async function backupOf(file: string): Promise<Result<string>> {
+async function linesFrom(file: string, offset: number): Promise<string[]> {
+  if (!existsSync(file)) return [];
+  const handle = await open(file, "r");
+  try {
+    const size = (await handle.stat()).size;
+    const buffer = Buffer.alloc(Math.max(0, size - offset));
+    await handle.read(buffer, 0, buffer.length, offset);
+    const parts = buffer.toString("utf8").split("\n");
+    parts.pop();
+    return parts;
+  } finally { await handle.close(); }
+}
+
+async function appendSynced(file: string, text: string): Promise<void> {
+  const handle = await open(file, "a", 0o600);
+  try {
+    const bytes = Buffer.from(text);
+    for (let written = 0; written < bytes.length;) written += (await handle.write(bytes, written)).bytesWritten;
+    await handle.sync();
+  } finally { await handle.close(); }
+}
+
+function missingLines(wanted: readonly string[], present: readonly string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const line of present) counts.set(line, (counts.get(line) ?? 0) + 1);
+  return wanted.filter(line => {
+    const left = counts.get(line) ?? 0;
+    if (left > 0) counts.set(line, left - 1);
+    return left === 0;
+  });
+}
+
+const BatchState = z.object({ ino: z.number(), offset: z.number().int().nonnegative(), backup: z.string() });
+type BatchState = z.infer<typeof BatchState>;
+
+async function batchState(ino: number): Promise<BatchState | null> {
+  const text = await readFile(paths.tracesMigrationState, "utf8").catch(() => "");
+  const json = parseJson(text);
+  const parsed = json.ok ? BatchState.safeParse(json.data) : null;
+  return parsed !== null && parsed.success && parsed.data.ino === ino ? parsed.data : null;
+}
+
+async function newBatch(ino: number): Promise<BatchState> {
   await mkdir(paths.backups, { recursive: true, mode: 0o700 });
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  for (let n = 0; ; n++) {
-    const backup = join(paths.backups, `usage.jsonl.${stamp}${n > 0 ? `-${n}` : ""}`);
-    if (existsSync(backup)) continue;
-    await copyFile(file, backup, constants.COPYFILE_EXCL);
-    const [copied, from] = [await fileSize(backup), await fileSize(file)];
-    return copied === from ? ok(backup) : fail(`backup ${backup} has ${copied} bytes, usage.jsonl ${from}`);
-  }
+  let backup = join(paths.backups, `usage.jsonl.${stamp}`);
+  for (let n = 1; existsSync(backup); n++) backup = join(paths.backups, `usage.jsonl.${stamp}-${n}`);
+  const state = { ino, offset: await fileSize(paths.traces), backup };
+  await mkdir(dirname(paths.tracesMigrationState), { recursive: true, mode: 0o700 });
+  await writeFile(paths.tracesMigrationState, JSON.stringify(state) + "\n", { mode: 0o600 });
+  return state;
+}
+
+async function backedUp(source: string, backup: string, size: number): Promise<Result<string>> {
+  if (await fileSize(backup) !== size || !existsSync(backup)) await copyFile(source, backup);
+  const copied = await fileSize(backup);
+  return copied === size ? ok(backup) : fail(`backup ${backup} has ${copied} bytes, usage.jsonl ${size}`);
 }
 
 async function migrateStaging(): Promise<Result<MigrationBatch | null>> {
   const staging = paths.legacyUsageStaging, traces = paths.traces;
   const before = await stat(staging);
-  const backup = await backupOf(staging);
+  const state = await batchState(before.ino) ?? await newBatch(before.ino);
+  const backup = await backedUp(staging, state.backup, before.size);
   if (!backup.ok) return backup;
   const lines = sourceLines(await readFile(staging, "utf8"));
-  const body = Buffer.from(lines.map(line => convertLine(line) + "\n").join(""));
-  const existing = await fileSize(traces);
-  const batch = (alreadyMerged: boolean, totals: MigrationTotals): MigrationBatch => ({ source: paths.legacyUsage, backup: backup.data, totals, alreadyMerged });
-  if (body.length > 0 && existing >= body.length && (await readRange(traces, existing - body.length, body.length)).equals(body)) {
-    await rm(staging);
-    return ok(batch(true, totalsOf(lines)));
+  const converted = lines.map(convertLine);
+  const verified = verifyMigrated(lines, converted.map(line => line + "\n").join(""));
+  if (!verified.ok) return fail(`verification failed: ${verified.error}`);
+  const missing = missingLines(converted, await linesFrom(traces, state.offset));
+  if (missing.length > 0) {
+    const size = await fileSize(traces);
+    const separator = size > 0 && await lastByte(traces, size) !== "\n" ? "\n" : "";
+    await appendSynced(traces, separator + missing.map(line => line + "\n").join(""));
   }
-  const temp = `${traces}.tmp-${process.pid}-${crypto.randomUUID()}`;
-  try {
-    if (existing > 0) await copyFile(traces, temp);
-    else await writeFile(temp, "", { mode: 0o600 });
-    if (await fileSize(temp) !== existing) return fail(`${basename(traces)} changed while it was copied; nothing was migrated`);
-    const separator = existing > 0 && (await readRange(traces, existing - 1, 1)).toString() !== "\n" ? "\n" : "";
-    await appendFile(temp, separator + body.toString());
-    await synced(temp);
-    const start = existing + separator.length;
-    const written = await readRange(temp, start, Math.max(0, await fileSize(temp) - start));
-    const verified = verifyMigrated(lines, written.toString());
-    if (!verified.ok) return fail(`verification failed: ${verified.error}`);
-    const now = await stat(staging);
-    if (now.size !== before.size || now.mtimeMs !== before.mtimeMs) return ok(null);
-    await rename(temp, traces);
-    await rm(staging);
-    return ok(batch(false, verified.data));
-  } finally { await rm(temp, { force: true }); }
-}
-
-async function removeTemps(): Promise<void> {
-  const folder = dirname(paths.traces), prefix = `${basename(paths.traces)}.tmp-`;
-  const entries = existsSync(folder) ? await readdir(folder) : [];
-  for (const entry of entries) if (entry.startsWith(prefix)) await rm(join(folder, entry), { force: true });
+  const absent = missingLines(converted, await linesFrom(traces, state.offset)).length;
+  if (absent > 0) return fail(`verification failed: ${absent} of ${converted.length} migrated lines are not in ${basename(traces)}`);
+  const now = await stat(staging);
+  if (now.size !== before.size || now.mtimeMs !== before.mtimeMs) return ok(null);
+  await rm(staging);
+  await rm(paths.tracesMigrationState, { force: true });
+  return ok({ source: paths.legacyUsage, backup: backup.data, totals: verified.data, alreadyMerged: missing.length === 0 });
 }
 
 async function failed(reason: string): Promise<string> {
@@ -202,7 +232,6 @@ export async function migrateLocked(options: { dryRun: boolean; explicit: boolea
 
 async function migrateBatches(): Promise<Result<MigrationReport>> {
   const batches: MigrationBatch[] = [];
-  await removeTemps();
   for (let round = 0; round < MAX_BATCHES; round++) {
     if (!existsSync(paths.legacyUsageStaging)) {
       if (!existsSync(paths.legacyUsage)) return ok({ dryRun: false, batches });

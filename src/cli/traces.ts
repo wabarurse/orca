@@ -1,4 +1,4 @@
-import { migrateLocked, paths, waitForTraceLock, type MigrationReport, type MigrationTotals } from "../config";
+import { migrateLocked, migrationPending, migrationProblem, paths, waitForTraceLock, type MigrationReport, type MigrationTotals } from "../config";
 
 export const TRACES_USAGE = "orca traces [path|migrate [--dry-run] [--json]]";
 
@@ -21,7 +21,13 @@ function reportText(report: MigrationReport): string {
 
 export async function runTraces(args: string[], out: (text: string) => void, err: (text: string) => void): Promise<number> {
   const [action] = args;
-  if (action === undefined || action === "path") { out(`${paths.traces}\n`); return 0; }
+  if (action === undefined || action === "path") {
+    const problem = await migrationProblem();
+    if (problem !== null) err(`orca: usage.jsonl is not migrated (${problem}); run orca traces migrate\n`);
+    else if (migrationPending()) err(`orca: ${paths.legacyUsage} is not migrated yet; it moves on the next trace write or with orca traces migrate\n`);
+    out(`${paths.traces}\n`);
+    return 0;
+  }
   if (action !== "migrate") { err(`orca: unknown traces action ${action}\nusage: ${TRACES_USAGE}\n`); return 2; }
   const unknown = args.slice(1).find(arg => arg !== "--dry-run" && arg !== "--json");
   if (unknown !== undefined) { err(`orca: unknown flag ${unknown}\nusage: ${TRACES_USAGE}\n`); return 2; }

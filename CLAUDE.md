@@ -117,7 +117,8 @@ What the core is:
 - Started once: an agent process holds the storage lock `runs/<agent>.holder` while it runs, and a second process
   for the same agent exits with 70. A run record changes only under `runs/<agent>.json.lock`; the launcher adds the
   runner's handle, the agent its own pid, and a process writes only the record whose `run` id it was started with
-  (`updateOwnRun`). A daemon start holds `daemon/starting` (`ensureDaemon`): other callers wait for it instead of
+  (`updateOwnRun`). A storage lock (`src/config/lock.ts`) whose owner is dead, or that has no readable `owner.json`
+  (or a leftover `takeover/`) and is over 5 s old by its folder time, is taken over. A daemon start holds `daemon/starting` (`ensureDaemon`): other callers wait for it instead of
   launching, a dead owner's marker is taken over, and a live owner gives its start up after 120 s. A plugin host start is
   claimed the same way (`host/starting`): one caller spawns `orca host`, the others wait for its socket; the host
   itself serves only while it holds `host/lock`, and writes `host/sock.path` atomically after it listens. A start
@@ -206,12 +207,16 @@ What the core is:
   spawns (the run record's `trace`), and `parentSpanId` chains tool → model call → agent run → spawning `subagent`
   call. TTFT is marked in each streaming client with `callTrace().firstToken()`. Spans and traces share ids (a model
   span's id is the model line's `spanId`, a tool span's the call id), so they join instead of drifting; metrics are
-  read from traces only. Every append takes `.runtime/traces.lock`; under it the writer first moves a leftover
-  `usage.jsonl` (the old name, still written by agents of an older build) in: it is renamed to
-  `usage.jsonl.migrating`, copied to `backups/usage.jsonl.<stamp>` (never deleted), converted to `v: 1` lines (old
-  fields kept, new ids `null`), appended to a copy of `traces.jsonl` that is verified (line count, per-kind counts,
-  token sums, every line equal) and renamed over it. A crash resumes from the staged file without doubling it; a
-  failure puts `usage.jsonl` back, writes `.runtime/traces-migration-failed` and stops automatic tries until
+  read from traces only. An append is one plain `O_APPEND` write and takes no lock; only while a leftover
+  `usage.jsonl` (the old name, still written by agents of an older build) or `usage.jsonl.migrating` exists does it
+  first wait up to 1.5 s for `.runtime/traces.lock` and move it in (without the lock it appends anyway). The move
+  renames it to `usage.jsonl.migrating`, copies it once to `backups/usage.jsonl.<stamp>` (never deleted), converts
+  it to `v: 1` lines (old fields kept, new ids `null`), verifies them (line count, per-kind counts, token sums, every
+  line equal) and appends them to `traces.jsonl` in place, never replacing the file, so unlocked appends are never
+  lost. `.runtime/traces-migration.json` (the staged file's inode, the offset it started at, its backup) lets a
+  crash resume: only lines not yet after that offset are appended, the same backup is reused. A failure puts
+  `usage.jsonl` back, writes `.runtime/traces-migration-failed` (shown by every `orca traces` command) and stops
+  automatic tries until
   `orca traces migrate` (`--dry-run` only verifies). The 12 tools: `bash`, `read`, `write`, `edit` (orchestrator: `read` only), `subagent`, `inbox`,
   `memory`, `notebook`, `behavior`, `skill`, `web_search`, `mcp`.
 - Skills: the `skill` tool returns one file in at most 32,000 bytes (`SKILL_BYTES`, `src/core/tools/skill.ts`); a

@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { metered } from "../api";
+import { fakeProvider, text } from "../test/fake-provider";
 import { flushTraces, paths, traceEvent } from "../config";
+import { tryStorageLock, withStorageLock } from "../config/lock";
 import { convertLine, verifyMigrated } from "../config/traces-migrate";
 import { runTraces } from "./traces";
 
@@ -103,23 +106,57 @@ describe("usage.jsonl becomes traces.jsonl", () => {
     for (const [label, migrated] of cases) expect(verifyMigrated(source, migrated.join("\n") + "\n").ok, label).toBe(false);
   });
 
-  test("a run that stopped before or after replacing traces.jsonl is finished on the next write without losing or doubling a line", async () => {
+  test("a run that stopped after appending part of a batch is finished by the next one, without doubling a line or another backup", async () => {
     const source = fixture(2), lines = source.split("\n").filter(line => line.trim().length > 0);
+    const converted = lines.map(convertLine), half = Math.floor(converted.length / 2);
     writeFileSync(paths.traces, '{"v":2,"kind":"tool","spanId":"before"}\n');
     writeFileSync(paths.legacyUsageStaging, source);
-    writeFileSync(`${paths.traces}.tmp-1-stale`, "half written");
-    expect((await cli("migrate")).code).toBe(0);
-    expect(readdirSync(home).filter(name => name.includes(".tmp-"))).toEqual([]);
-    expect(linesOf(paths.traces)).toHaveLength(lines.length + 1);
-
-    writeFileSync(paths.legacyUsageStaging, source);
-    const again = await cli("migrate", "--json");
-    expect(again.code).toBe(0);
-    expect(JSON.parse(again.out)).toMatchObject({ batches: [{ alreadyMerged: true }] });
-    expect(linesOf(paths.traces)).toHaveLength(lines.length + 1);
-    expect(existsSync(paths.legacyUsageStaging)).toBe(false);
-    expect(verifyMigrated(lines, linesOf(paths.traces).slice(1).join("\n") + "\n").ok).toBe(true);
+    mkdirSync(paths.backups, { recursive: true });
+    const backup = join(paths.backups, "usage.jsonl.earlier");
+    mkdirSync(join(home, ".runtime"), { recursive: true });
+    writeFileSync(paths.tracesMigrationState, JSON.stringify({ ino: statSync(paths.legacyUsageStaging).ino, offset: statSync(paths.traces).size, backup }));
+    appendFileSync(paths.traces, converted.slice(0, half).map(line => line + "\n").join("") + '{"v":2,"kind":"tool","spanId":"during"}\n');
+    const resumed = await cli("migrate", "--json");
+    expect(resumed.code, resumed.err).toBe(0);
+    expect(json(resumed.out)).toMatchObject({ batches: [{ backup, alreadyMerged: false }] });
+    const all = linesOf(paths.traces);
+    expect(all).toHaveLength(lines.length + 2);
+    expect(all.filter(line => line.startsWith('{"v":1')).sort()).toEqual([...converted].sort());
+    expect(readdirSync(paths.backups)).toEqual(["usage.jsonl.earlier"]);
+    expect(readFileSync(backup, "utf8")).toBe(source);
+    expect(existsSync(paths.legacyUsageStaging) || existsSync(paths.tracesMigrationState)).toBe(false);
   });
+
+  test("a stuck traces.lock with no owner never slows a model or tool call down, and nothing written meanwhile is lost", async () => {
+    const tool = (spanId: string) => traceEvent({ kind: "tool", traceId: null, spanId, parentSpanId: null, conversation: null, agent: null, bubble: null,
+      tool: "read", readOnly: true, ok: true, error: null, durationMs: 1, resultBytes: 0, truncated: false, savedToFile: false });
+    const cases: [string, () => void][] = [
+      ["an empty lock folder", () => { mkdirSync(paths.tracesLock, { recursive: true }); }],
+      ["a partial owner.json", () => { mkdirSync(paths.tracesLock, { recursive: true }); writeFileSync(join(paths.tracesLock, "owner.json"), '{"pid":12'); }],
+      ["a leftover takeover folder", () => { mkdirSync(join(paths.tracesLock, "takeover"), { recursive: true }); writeFileSync(join(paths.tracesLock, "owner.json"), JSON.stringify({ pid: 999_999, since: new Date(0).toISOString() })); }],
+    ];
+    for (const [label, stick] of cases) {
+      rmSync(home, { recursive: true, force: true });
+      mkdirSync(join(home, ".runtime"), { recursive: true });
+      stick();
+      const started = performance.now();
+      await metered(fakeProvider([[text("ok")]])).complete({ model: "test", messages: [{ role: "user", content: "hi" }], tools: [], maxTokens: 10, onText() {} });
+      await tool(`${label}-quiet`);
+      expect(performance.now() - started, label).toBeLessThan(200);
+      writeFileSync(paths.legacyUsage, fixture(1));
+      const pending = performance.now();
+      await tool(`${label}-pending`);
+      expect(performance.now() - pending, label).toBeLessThan(2_500);
+      const old = new Date(Date.now() - 60_000);
+      for (const dir of [paths.tracesLock, join(paths.tracesLock, "takeover")]) if (existsSync(dir)) utimesSync(dir, old, old);
+      await tool(`${label}-after`);
+      const all = linesOf(paths.traces);
+      expect(all.filter(line => line.includes(label)), label).toHaveLength(3);
+      expect(all.filter(line => line.includes('"kind":"model"') && line.includes('"v":2')), label).toHaveLength(1);
+      expect(existsSync(paths.legacyUsage) || existsSync(paths.legacyUsageStaging), label).toBe(false);
+      expect(all.filter(line => line.startsWith('{"v":1')), label).toHaveLength(fixture(1).split("\n").filter(line => line.length > 0).length);
+    }
+  }, 30_000);
 
   test("killing orca traces migrate at any moment loses and doubles nothing", async () => {
     const source = fixture(1500), lines = source.split("\n").filter(line => line.trim().length > 0);
@@ -181,6 +218,7 @@ describe("usage.jsonl becomes traces.jsonl", () => {
     expect(failed.err).toContain("migration failed");
     expect(readFileSync(paths.legacyUsage, "utf8")).toBe(source);
     expect(existsSync(paths.tracesMigrationFailed)).toBe(true);
+    expect((await cli("path")).err).toContain("usage.jsonl is not migrated");
     rmSync(paths.traces, { recursive: true });
     await traceEvent({ kind: "retry", traceId: null, spanId: null, parentSpanId: null, conversation: null, agent: null, bubble: null, provider: "anthropic", event: {} });
     expect(readFileSync(paths.legacyUsage, "utf8")).toBe(source);
@@ -190,4 +228,34 @@ describe("usage.jsonl becomes traces.jsonl", () => {
     expect(existsSync(paths.legacyUsage)).toBe(false);
     expect(linesOf(paths.traces)).toHaveLength(source.split("\n").filter(line => line.length > 0).length + 1);
   });
+});
+
+describe("a storage lock left without an owner", () => {
+  let home = "", previous: string | undefined;
+  beforeEach(() => { previous = process.env.ORCA_HOME; home = mkdtempSync(join(tmpdir(), "orca-lock-")); process.env.ORCA_HOME = home; });
+  afterEach(() => {
+    if (previous === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const live = JSON.stringify({ pid: process.pid, since: new Date().toISOString() });
+  const cases: [string, (lock: string) => void, boolean][] = [
+    ["an empty folder", lock => { mkdirSync(lock); }, true],
+    ["an empty owner.json", lock => { mkdirSync(lock); writeFileSync(join(lock, "owner.json"), ""); }, true],
+    ["a partial owner.json", lock => { mkdirSync(lock); writeFileSync(join(lock, "owner.json"), '{"pid":4'); }, true],
+    ["a dead owner and a leftover takeover", lock => { mkdirSync(join(lock, "takeover"), { recursive: true }); writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: 999_999, since: new Date(0).toISOString() })); }, true],
+    ["a live owner", lock => { mkdirSync(lock); writeFileSync(join(lock, "owner.json"), live); }, false],
+  ];
+  for (const [label, leave, freed] of cases) {
+    test(`${label}: ${freed ? "is taken over once it is a few seconds old" : "stays held however old"}`, async () => {
+      const lock = join(home, "record.json.lock");
+      leave(lock);
+      expect(await tryStorageLock(lock, null)).toBeNull();
+      const old = new Date(Date.now() - 60_000);
+      for (const dir of [lock, join(lock, "takeover")]) if (existsSync(dir)) utimesSync(dir, old, old);
+      const release = await tryStorageLock(lock, null);
+      expect(release !== null).toBe(freed);
+      await release?.();
+      if (freed) expect(await withStorageLock(lock, async () => "written")).toBe("written");
+    });
+  }
 });
