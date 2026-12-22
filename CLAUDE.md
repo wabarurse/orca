@@ -117,7 +117,11 @@ What the core is:
 - Started once: an agent process holds the storage lock `runs/<agent>.holder` while it runs, and a second process
   for the same agent exits with 70. A run record changes only under `runs/<agent>.json.lock`; the launcher adds the
   runner's handle, the agent its own pid, and a process writes only the record whose `run` id it was started with
-  (`updateOwnRun`). A daemon start holds `daemon/starting` (`ensureDaemon`): other callers wait for it instead of
+  (`updateOwnRun`). A storage lock (`src/config/lock.ts`) whose owner is dead, or that has no readable `owner.json`
+  (or a leftover `takeover/`, which is renamed away so only one taker proceeds) and is over 5 s old by its folder
+  time, is taken over; an `owner.json` that exists but cannot be read counts as held. Limits: a holder stopped for 5 s
+  or more between creating the folder and writing its owner (SIGSTOP, sleep) can lose it, and a clock moved back
+  keeps an ownerless lock held until it catches up. A daemon start holds `daemon/starting` (`ensureDaemon`): other callers wait for it instead of
   launching, a dead owner's marker is taken over, and a live owner gives its start up after 120 s. A plugin host start is
   claimed the same way (`host/starting`): one caller spawns `orca host`, the others wait for its socket; the host
   itself serves only while it holds `host/lock`, and writes `host/sock.path` atomically after it listens. A start
@@ -197,7 +201,26 @@ What the core is:
   listing has a 30 s deadline, sync batches 120 s, a plugin file transfer fails after 60 s without bytes, and a
   scope lock held by another sync is waited for (said once) for 120 s.
 - Spans: model requests, tool calls, waits, launches and compactions go to the conversation's `spans.jsonl`
-  (`orca spans`). The 12 tools: `bash`, `read`, `write`, `edit` (orchestrator: `read` only), `subagent`, `inbox`,
+  (`orca spans`): the per-chat timeline the TUI and `orca spans` show, removed with the chat.
+- Traces: `~/.orca/traces.jsonl` (`src/config/traces.ts`, schema `v: 2`; fields and jq/DuckDB queries in
+  `skills/orca/traces.md`) is the one global metrics log: a `model` line per provider request (`metered`,
+  `src/api/usage.ts`: tokens, TTFT, cache, tool names), a `tool` line per tool call (`src/core/loop/dispatch.ts`), a
+  `retry` line per provider retry and an `agent` line per agent run (`createAgent`). Ids come from an
+  AsyncLocalStorage scope (`traceScope`/`currentTrace`): one `traceId` per orchestrator turn, kept by the workers it
+  spawns (the run record's `trace`), and `parentSpanId` chains tool → model call → agent run → spawning `subagent`
+  call. TTFT is marked in each streaming client with `callTrace().firstToken()`. Spans and traces share ids (a model
+  span's id is the model line's `spanId`, a tool span's the call id), so they join instead of drifting; metrics are
+  read from traces only. An append is one plain `O_APPEND` write and takes no lock; only while a leftover
+  `usage.jsonl` (the old name, still written by agents of an older build) or `usage.jsonl.migrating` exists does it
+  first wait up to 1.5 s for `.runtime/traces.lock` and move it in (without the lock it appends anyway). The move
+  renames it to `usage.jsonl.migrating`, copies it once to `backups/usage.jsonl.<stamp>` (never deleted), converts
+  it to `v: 1` lines (old fields kept, new ids `null`), verifies them (line count, per-kind counts, token sums, every
+  line equal) and appends them to `traces.jsonl` in place, never replacing the file, so unlocked appends are never
+  lost. `.runtime/traces-migration.json` (the staged file's inode, the offset it started at, its backup) lets a
+  crash resume: only lines not yet after that offset are appended, the same backup is reused. A failure puts
+  `usage.jsonl` back, writes `.runtime/traces-migration-failed` (shown by every `orca traces` command) and stops
+  automatic tries until
+  `orca traces migrate` (`--dry-run` only verifies). The 12 tools: `bash`, `read`, `write`, `edit` (orchestrator: `read` only), `subagent`, `inbox`,
   `memory`, `notebook`, `behavior`, `skill`, `web_search`, `mcp`.
 - Skills: the `skill` tool returns one file in at most 32,000 bytes (`SKILL_BYTES`, `src/core/tools/skill.ts`); a
   longer one is cut at a line with a note naming the bash command that reads on. `skill({name: "<skill>/<file>"})`
@@ -221,11 +244,11 @@ What the core is:
   `ORCA_KEYLOG=/tmp/orca-keys.log bun run dev` logs what each key delivers. Terminal notifications (OSC 9/99/777,
   7501 tab status, 9;4 progress) are written only by the visible TUI through OpenTUI's `NativeSession.write`.
 
-Layout: `src/config` (paths, config.toml, state.sqlite, usage.jsonl), `src/api` (providers, accounts, OAuth),
+Layout: `src/config` (paths, config.toml, state.sqlite, traces.jsonl, storage locks), `src/api` (providers, accounts, OAuth),
 `src/core` (transcript, inbox, bubbles, archive, images, `loop/`, `tools/`, `plugins/`, `runner/`, `daemon/`,
 `sync/`, session, headless, trust, knowledge), `src/tui` (OpenTUI view, app shell, work page), `src/cli`, `src/test`
 (shared fixtures), `skills/` (shipped with orca), `server/` (the sync server; secrets such as `server/.env` are
-gitignored). Home: `config.toml`, `system-prompt.md`, `mcp.json`, `usage.jsonl`, `archive.sqlite`,
+gitignored). Home: `config.toml`, `system-prompt.md`, `mcp.json`, `traces.jsonl`, `backups/`, `archive.sqlite`,
 `sync.json`, `sync/`, `plugins/`, `skills/`, `global/<plugin>/`, `bubbles/<id>/`, `conversations/<id>/{meta.json, transcript/, inbox/,
 runs/, logs/, daemon/, host/, data/, images/}`, `worktrees/<conversation>/<branch>`, `.runtime/`.
 

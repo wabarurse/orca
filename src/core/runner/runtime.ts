@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
+import { currentTrace, type TraceParent } from "../../api";
 import { emitCore } from "../events";
 import { fail, loadConfig, ok, parseJson, paths, saveConfig, type Result } from "../../config";
 import { askUser } from "../confirm";
@@ -105,6 +106,11 @@ export async function showAgent(conversation: string, agent: string): Promise<st
   return plan.data.kind === "shown" ? plan.data.note : `${agent} runs in ${run.runner}; the user attaches with Enter on its Agents row`;
 }
 
+function spawnTrace(): TraceParent | null {
+  const trace = currentTrace();
+  return trace.traceId !== null && trace.parentSpanId !== null ? { traceId: trace.traceId, parentSpanId: trace.parentSpanId } : null;
+}
+
 async function workspaceStill(conversation: string, directory: string, branch: string, cwd: string): Promise<string> {
   return existsSync(cwd) ? cwd : settled(await workspaceFor(conversation, directory, branch));
 }
@@ -133,7 +139,7 @@ export function runtimeFor(conversation: string, self: string, confirm: (questio
       if (wanted.model !== null || wanted.effort !== null) settled(await checkAgentModel(conversation, chosen));
       let cwd = settled(await workspaceFor(conversation, meta.directory, request.branch));
       await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
-      const record = { ...newRun({ conversation, agent, role: shape.bundle.role, bundle: shape.bundle.name, branch: request.branch, runner: request.runner ?? (await selectedRunner(conversation)).name }), ...chosen };
+      const record = { ...newRun({ conversation, agent, role: shape.bundle.role, bundle: shape.bundle.name, branch: request.branch, runner: request.runner ?? (await selectedRunner(conversation)).name }), ...chosen, trace: spawnTrace() };
       const begun = await beginRun(record);
       if (begun.run !== record.run) return { ...toInfo(begun), state: "running", delivered: true };
       cwd = await workspaceStill(conversation, meta.directory, request.branch, cwd);

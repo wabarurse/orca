@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { appendFile, mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import type { TraceParent } from "../../api";
 import { parseJson, paths } from "../../config";
 import { writeAtomic } from "../conversations";
 import { lockOwner, ownerAlive, pidAlive, processStart, withStorageLock, type LockOwner } from "../lock";
@@ -10,7 +11,7 @@ import { RoleRecord } from "../roles";
 import type { Role } from "../types";
 
 export type RunState = AgentInfo["state"];
-export type RunRecord = AgentInfo & { run: string; conversation: string; handle: string; reported: boolean; error: string | null; pidSince: string | null };
+export type RunRecord = AgentInfo & { run: string; conversation: string; handle: string; reported: boolean; error: string | null; pidSince: string | null; trace: TraceParent | null };
 
 const RunFile = z.object({
   agent: z.string(), role: RoleRecord, bundle: z.string(), branch: z.string(),
@@ -19,6 +20,7 @@ const RunFile = z.object({
   run: z.string(), conversation: z.string(), handle: z.string(), reported: z.boolean(), error: z.string().nullable(),
   pidSince: z.string().nullable().default(null),
   model: z.string().nullable().default(null), effort: z.string().nullable().default(null),
+  trace: z.object({ traceId: z.string(), parentSpanId: z.string() }).nullable().catch(null).default(null),
 });
 
 const file = (conversation: string, agent: string): string => join(paths.runs(conversation), `${agent}.json`);
@@ -155,5 +157,5 @@ export async function running(record: RunRecord): Promise<boolean> {
 
 export function newRun(input: { conversation: string; agent: string; role: Role; bundle: string; branch: string; runner: string }): RunRecord {
   return { ...input, run: crypto.randomUUID(), state: "starting", pid: null, handle: "", startedAt: new Date().toISOString(), endedAt: null,
-    log: join(paths.logs(input.conversation), `${input.agent}.log`), lastTool: null, reported: false, error: null, pidSince: null, model: null, effort: null };
+    log: join(paths.logs(input.conversation), `${input.agent}.log`), lastTool: null, reported: false, error: null, pidSince: null, model: null, effort: null, trace: null };
 }

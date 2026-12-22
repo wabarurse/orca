@@ -15,6 +15,7 @@ import { rememberCatalogLimits } from "./model";
 import { codexCatalogEfforts, codexCatalogFast, rememberCatalogEfforts, rememberCatalogFast } from "./model";
 import { fail, ok, type Result } from "../config";
 import { CODEX_BASE_URL, OPENAI_API_BASE_URL } from "./auth/api-keys";
+import { callTrace } from "./usage";
 
 export { CODEX_BASE_URL };
 
@@ -186,6 +187,7 @@ function responsesProvider(auth: ResponsesAuth, options: { recovery?: RecoveryPo
         ...(req.tools.length > 0 ? { tools: toResponseTools(req.tools), tool_choice: "auto" } : {}),
       };
       let refreshed = false;
+      const trace = callTrace();
       return providerRequest(options.recovery, async (started, scope) => {
         const signal = scope?.signal ?? req.signal;
         const allowRefresh = scope !== undefined ? () => { if (refreshed) return false; refreshed = true; return true; } : undefined;
@@ -194,7 +196,7 @@ function responsesProvider(auth: ResponsesAuth, options: { recovery?: RecoveryPo
           return active.post<Stream<ResponseStreamEvent>>("/responses", { body, stream: true, signal, maxRetries: 0, headers: { "session-id": cacheKey, "thread-id": cacheKey } });
         }, signal, allowRefresh);
         let usage: Turn["usage"];
-        const completed = await completedOutput(observed(stream, started), req.onText, false, value => { usage = value; }, scope !== undefined);
+        const completed = await completedOutput(observed(stream, started, trace.firstToken), req.onText, false, value => { usage = value; }, scope !== undefined);
         if (!completed.ok) throw completed.error;
         const output = completed.data;
         const content = fromResponses(output), completion = summaryCompletion(output);
@@ -267,8 +269,12 @@ export function codexRequestSettings(model: string, settings: RequestSettings = 
   };
 }
 
-async function* observed<T>(stream: AsyncIterable<T>, started: () => void): AsyncIterable<T> {
-  for await (const event of stream) { started(); yield event; }
+async function* observed<T extends { type: string }>(stream: AsyncIterable<T>, started: () => void, firstToken: () => void): AsyncIterable<T> {
+  for await (const event of stream) {
+    started();
+    if (event.type.endsWith(".delta")) firstToken();
+    yield event;
+  }
 }
 
 const FAILED_EVENTS = new Set(["response.failed", "response.incomplete", "error"]);

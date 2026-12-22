@@ -15,7 +15,7 @@ export type Turn = {
 export type ReplyFormat = { name: string; schema: Record<string, unknown> | null };
 
 export type CompleteRequest = {
-  trace?: { project?: string; agent?: string; run?: string; purpose?: string };
+  trace?: { purpose: string; spanId: string | null };
   cacheScope?: string;
   signal?: AbortSignal;
   settings?: RequestSettings | undefined;

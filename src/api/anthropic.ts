@@ -9,6 +9,7 @@ import type { Message, MessageParam, MessageCreateParamsBase, OutputConfig, Text
 import type { Provider, Turn } from "./provider";
 import { rememberCatalogLimits } from "./model";
 import { claudeCatalogEfforts, rememberCatalogEfforts } from "./model";
+import { callTrace } from "./usage";
 
 export const CLAUDE_BETAS = "claude-code-20250219,oauth-2025-04-20";
 
@@ -35,14 +36,15 @@ export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolic
         ],
         ...(req.tools.length > 0 ? { tools: req.tools } : {}),
       };
-      const recovery = completionRecovery();
+      const recovery = completionRecovery(), trace = callTrace();
+      trace.cacheTtl(options.promptCache === true ? "5m" : null);
       return providerRequest(options.recovery, async (started, scope) => {
         const active = scope !== undefined ? client.withOptions({ maxRetries: 0, logLevel: "off" }) : client;
         const complete = async () => {
           const stream = active.messages.stream(params, { maxRetries: 0,
             middleware: [recovery.middleware(scope)], signal: scope?.signal ?? req.signal,
             ...(req.settings?.fast === true && req.model !== "claude-opus-5-5" ? { headers: { "anthropic-beta": fastBetas } } : {}) });
-          stream.on("streamEvent", started);
+          stream.on("streamEvent", event => { observe(event.type, started, trace.firstToken); });
           stream.on("text", req.onText);
           const message = await stream.finalMessage();
           return completedTurn(message);
@@ -82,6 +84,11 @@ export function anthropic(client: Anthropic, options: { recovery?: RecoveryPolic
       return all.sort((a, b) => b.created_at.localeCompare(a.created_at)).map((m) => m.id);
     },
   };
+}
+
+function observe(type: string, started: () => void, firstToken: () => void): void {
+  started();
+  if (type === "content_block_delta") firstToken();
 }
 
 function completionRecovery() {

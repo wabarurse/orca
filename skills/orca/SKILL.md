@@ -18,6 +18,7 @@ Common tasks and their command. Run it with bash as written; for these there is 
 | Change them (when asked) | `orca model <id>`, `orca effort <level>`, `orca fast on` |
 | Keep a preference for every agent | `orca prompt add "<line>"` (`orca prompt show` prints the file) |
 | Where the time went | `orca spans` (`--json`) |
+| Tokens, TTFT, cache hits, round trips of every chat | `~/.orca/traces.jsonl` (`orca traces path`); fields and jq/DuckDB queries: `skill({name: "orca/traces"})` |
 | List conversations, bubbles, accounts | `orca list`, `orca bubbles`, `orca accounts` |
 | MCP servers | `orca mcp` (`orca mcp test [name]`) |
 | Leftover storage | `orca clean --preview` |

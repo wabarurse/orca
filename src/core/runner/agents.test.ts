@@ -357,6 +357,31 @@ describe("end to end through the CLI", () => {
     expect(total(report.kinds)).toBe(report.wallMs);
     for (const agent of report.agents) expect(total(agent.kinds)).toBe(agent.wallMs);
     expect(report.agents.map(agent => agent.agent).sort()).toEqual(["orchestrator", "worker-fix"]);
+
+    const TraceRow = z.looseObject({ v: z.literal(2), kind: z.string(), traceId: z.string().nullable(), spanId: z.string().nullable(), parentSpanId: z.string().nullable(),
+      agent: z.string().nullable(), conversation: z.string().nullable(), toolNames: z.array(z.string()).optional(), tool: z.string().optional() });
+    const traces = (): z.infer<typeof TraceRow>[] => (existsSync(paths.traces) ? readFileSync(paths.traces, "utf8") : "").split("\n").filter(line => line.length > 0)
+      .map(line => TraceRow.parse(JSON.parse(line))).filter(row => row.conversation === c.id);
+    for (let i = 0; i < 50 && !traces().some(row => row.kind === "agent" && row.agent === "worker-fix"); i++) await Bun.sleep(100);
+    const rows = traces();
+    const find = (match: (row: z.infer<typeof TraceRow>) => boolean) => {
+      const row = rows.find(match);
+      if (row === undefined) throw new Error(`no trace line matches; have ${JSON.stringify(rows)}`);
+      return row;
+    };
+    const spawner = find(row => row.kind === "model" && row.agent === "orchestrator" && row.toolNames?.[0] === "subagent");
+    const turn = find(row => row.kind === "agent" && row.agent === "orchestrator" && row.traceId === spawner.traceId);
+    const spawn = find(row => row.kind === "tool" && row.tool === "subagent");
+    const worker = find(row => row.kind === "agent" && row.agent === "worker-fix");
+    const writer = find(row => row.kind === "model" && row.agent === "worker-fix" && row.toolNames?.[0] === "write");
+    const write = find(row => row.kind === "tool" && row.tool === "write");
+    expect(turn.parentSpanId).toBeNull();
+    expect(spawner.parentSpanId).toBe(turn.spanId);
+    expect(spawn).toMatchObject({ spanId: "o1", parentSpanId: spawner.spanId, traceId: turn.traceId, readOnly: false, ok: true });
+    expect(worker).toMatchObject({ traceId: turn.traceId, parentSpanId: "o1", status: "done", modelCalls: 3, toolCalls: 2 });
+    expect(writer).toMatchObject({ traceId: turn.traceId, parentSpanId: worker.spanId, purpose: "agent", account: "scripted:test" });
+    expect(write).toMatchObject({ spanId: "w1", parentSpanId: writer.spanId, traceId: turn.traceId });
+    expect(spans.some(span => span.kind === "model" && span.id === spawner.spanId)).toBe(true);
   }, 30_000);
 });
 

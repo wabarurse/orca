@@ -1,9 +1,9 @@
 import { runAntigravityChat } from "./antigravity-chat";
 import { rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { provider as loadProvider } from "../api";
+import { metered, provider as loadProvider } from "../api";
 import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, modelNameProblem, prefetchContextLimits, providerFor, validateSettings, type RequestSettings } from "../api/model";
-import type { Provider } from "../api";
+import type { Provider, TraceParent } from "../api";
 import { configuredProfile } from "../api/auth";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { ensureDataDirs } from "./bubbles";
@@ -38,6 +38,7 @@ export type SessionInput = {
   effort: string | null;
   keep: { transcript: Transcript; rolling: RollingCompactor | null } | null;
   resolve: (() => Promise<Result<Resolved>>) | null;
+  trace: TraceParent | null;
 };
 
 export type Session = { assembled: Assembled; transcript: Transcript; run: () => Promise<RunResult>; rolling: RollingCompactor | null };
@@ -49,7 +50,7 @@ export async function resolveModel(conversation: string, override: string | null
   const model = override ?? chat;
   const own = model !== chat;
   const scripted = process.env.ORCA_SCRIPTED;
-  if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: scriptedProvider(scripted), settings: null, contextLimit: null });
+  if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: metered(scriptedProvider(scripted)), settings: null, contextLimit: null });
   const problem = modelNameProblem(model);
   if (problem !== null) return fail(`unknown model ${JSON.stringify(model)}${own ? "" : " saved for this chat"}: ${problem}. ${MODEL_FIX}`);
   const name = providerFor(model);
@@ -150,7 +151,7 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
     resolve,
     context: query => referenceSections({ conversation: input.conversation, role: assembled.bundle.role, cwd, trusted, pluginSkills: skills, query }),
     hooks: assembled.hooks, guard: assembled.guard, runtime: input.runtime, emit: input.emit, signal: input.signal, concurrency: config.toolConcurrency,
-    rolling, requireInput: input.requireInput, compactRequested: input.compactRequested, spans,
+    rolling, requireInput: input.requireInput, compactRequested: input.compactRequested, spans, bubble: meta.bubble, trace: input.trace,
   });
   return ok({ assembled, transcript, run: agent.run, rolling });
 }

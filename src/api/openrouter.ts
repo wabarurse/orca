@@ -10,6 +10,7 @@ import { validatedBase64 } from "./images";
 import { rememberCatalogLimits } from "./model";
 import { thinkSplit } from "./think-tags";
 import type { CompleteRequest, Provider, Turn } from "./provider";
+import { callTrace } from "./usage";
 
 function imagePart(block: ImageBlockParam): Result<ChatCompletionContentPart> {
   const image = validatedBase64(block);
@@ -101,6 +102,9 @@ function toolUses(label: string, calls: Map<number, Call>): Result<Turn["content
   return ok(blocks);
 }
 
+const streamsToken = (delta: { content?: string | null | undefined; refusal?: string | null | undefined; reasoning_content?: string | null | undefined; reasoning?: string | null | undefined; tool_calls?: unknown[] | null | undefined }): boolean =>
+  [delta.content, delta.refusal, delta.reasoning_content, delta.reasoning].some(part => typeof part === "string" && part !== "") || (delta.tool_calls ?? []).length > 0;
+
 type ToolDelta = z.infer<typeof toolDelta>;
 
 function addToolDeltas(calls: Map<number, Call>, updates: ToolDelta[]): void {
@@ -120,6 +124,7 @@ export async function readChatStream(label: string, stream: AsyncIterable<unknow
   const answer = thinkSplit(thinkTags, onText);
   let reasoning = "", refusal = "", finish: string | null = null, problem: string | null = null;
   let usage: Turn["usage"];
+  const trace = callTrace();
   for await (const raw of stream) {
     started();
     const chunk = chunkShape.safeParse(raw);
@@ -136,6 +141,7 @@ export async function readChatStream(label: string, stream: AsyncIterable<unknow
     if (choice.finish_reason !== null && choice.finish_reason !== undefined) finish = choice.finish_reason;
     const delta = choice.delta;
     if (delta === null || delta === undefined) continue;
+    if (streamsToken(delta)) trace.firstToken();
     reasoning += [delta.reasoning_content, delta.reasoning].find(part => typeof part === "string" && part !== "") ?? "";
     if (typeof delta.content === "string" && delta.content !== "") answer.feed(delta.content);
     if (typeof delta.refusal === "string" && delta.refusal !== "") { refusal += delta.refusal; onText(delta.refusal); }

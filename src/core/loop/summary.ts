@@ -142,7 +142,7 @@ async function summarizePart(provider: Provider, request: CompleteRequest, optio
     options.onRequest();
     const result = await provider.complete({ ...request, system: instruction,
       messages: repairing ? [...request.messages, { role: "user", content: repairInstruction }] : request.messages,
-      trace: { ...request.trace, purpose: repairing ? "rolling-summary-repair" : "rolling-summary" } });
+      trace: { purpose: repairing ? "rolling-summary-repair" : "rolling-summary", spanId: null } });
     request.signal?.throwIfAborted();
     const reply = replyMemory(result);
     const memory = reply.memory;
@@ -189,7 +189,7 @@ export async function summarizeOlder(messages: MessageParam[], signal: AbortSign
     }
     let summarized: Result<RollingMemory, unknown>;
     try {
-      summarized = await summarizePart(provider, { trace: { project: options.conversation, agent: "orchestrator" }, signal, model,
+      summarized = await summarizePart(provider, { signal, model,
         settings: settingsFor(model), messages: input, tools: [], maxTokens: summaryReplyCap(window, repair), format: MEMORY_FORMAT, onText() {} }, options);
     } catch (error) {
       const reason = typeof error === "object" && error !== null && "reason" in error ? error.reason : undefined;

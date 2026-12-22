@@ -15,6 +15,7 @@ import { runMcp } from "./mcp";
 import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, HEADLESS_USAGE, OPEN_USAGE, USAGE } from "./guide";
 import { runPlugin } from "./plugin";
 import { runSpans } from "./spans";
+import { runTraces } from "./traces";
 import { HEADLESS_FLAGS, MSG_FLAGS, textArgument } from "./text-argument";
 import { runPrompt } from "./prompt";
 import { listBubbles, mergeBubbles, renderMerge, setBubbleDirectory } from "../core/bubbles";
@@ -142,6 +143,7 @@ export async function main(argv: string[]): Promise<number> {
     if (!picked.ok) return refuse(picked.error);
     return runSpans(picked.data, args.includes("--json"), out);
   }
+  if (command === "traces") return runTraces(args, out, err);
   if (command === "daemon") {
     if (args[0] !== "stop") { out("usage: orca daemon stop [--conversation id]\n"); return 2; }
     const picked = await conversationArg(args.slice(1));
