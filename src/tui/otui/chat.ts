@@ -1,6 +1,6 @@
 import { BoxRenderable, RGBA, ScrollBoxRenderable, StyledText, TextAttributes, TextRenderable, type MouseEvent, type RenderContext, type TextChunk } from "@opentui/core";
 import { CollapsiblePanelRenderable, CollapsibleRootRenderable, CollapsibleTriggerRenderable } from "@tuiparts/core/collapsible";
-import { CODE_ROW, linkAt, linkSpanAt, noColour, type screens, underlineSpan, type LinkSpan } from "../components";
+import { CODE_ROW, HEADER_GAP, headerHeight, headerRows, type HeaderPiece, linkAt, linkSpanAt, noColour, type screens, underlineSpan, type LinkSpan } from "../components";
 import { applySgr, styledRows } from "./ansi";
 
 export const COLOURS = {
@@ -24,6 +24,11 @@ const chunk = (text: string, fg: string, attributes = TextAttributes.NONE, bg: s
 });
 
 const styled = (chunks: TextChunk[]): StyledText => new StyledText(chunks);
+
+const HEADER_COLOURS: Record<HeaderPiece["style"], string> = { name: COLOURS.light, where: COLOURS.faint, account: COLOURS.mid };
+
+const headerChunks = (row: HeaderPiece[]): TextChunk[] => row.map((piece, i) =>
+  chunk(`${i === 0 ? "" : HEADER_GAP}${piece.text}`, HEADER_COLOURS[piece.style], piece.style === "name" ? TextAttributes.BOLD : TextAttributes.NONE));
 
 const SGR = /^\x1b\[([0-9;:]*)m$/;
 
@@ -148,7 +153,9 @@ export class ChatView {
     this.footer.content = styledRows(screen.footer);
     this.footerHeight = Math.max(1, screen.footer.length);
     this.footer.height = this.footerHeight;
-    this.body.marginBottom = this.ctx.height >= 8 ? 1 : 0;
+    const margin = this.ctx.height >= 8 ? 1 : 0;
+    this.body.marginBottom = margin;
+    if (screen.header !== null) this.header.height = Math.min(headerHeight(screen.header, cols), Math.max(2, this.ctx.height - this.footerHeight - margin - 1));
     this.nearTop();
   }
 
@@ -189,9 +196,13 @@ export class ChatView {
     const sig = JSON.stringify([header, cols]);
     if (sig === this.headerSig) return;
     this.headerSig = sig;
-    const where = [header.directory, ...(header.bubble === null ? [] : [header.bubble])].join(" · ");
-    this.info.content = styled([chunk(header.name, COLOURS.light, TextAttributes.BOLD), chunk(`  ${where}`, COLOURS.faint)]);
-    this.side.content = styled([chunk(header.account === null ? "" : `  ${header.account}`, COLOURS.mid)]);
+    const rows = headerRows(header, cols);
+    const [first] = rows;
+    const account = rows.length === 1 ? first?.find(piece => piece.style === "account") : undefined;
+    const info = account === undefined ? rows : rows.map(row => row.filter(piece => piece !== account));
+    this.info.content = styled(info.flatMap((row, i) => [...(i === 0 ? [] : [chunk("\n", COLOURS.faint)]), ...headerChunks(row)]));
+    this.side.visible = account !== undefined;
+    this.side.content = styled(account === undefined ? [] : [chunk(HEADER_GAP, COLOURS.mid), ...headerChunks([account])]);
   }
 
   private showOverlay(overlay: screens.ScreenOverlay | null): void {
