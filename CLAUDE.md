@@ -228,6 +228,10 @@ What the core is:
   automatic tries until
   `orca traces migrate` (`--dry-run` only verifies). The 12 tools: `bash`, `read`, `write`, `edit` (orchestrator: `read` only), `subagent`, `inbox`,
   `memory`, `notebook`, `behavior`, `skill`, `web_search`, `mcp`.
+- ripgrep: `@vscode/ripgrep` (MIT) installs the platform's `rg` under `node_modules/@vscode/ripgrep-<platform>-<arch>/bin`
+  (optional dependency, no postinstall). `agentEnv` appends that folder to `PATH` when no `rg` is on it
+  (`src/core/tools/bash/ripgrep.ts`; the compiled binary finds the app folder through `ORCA_APP_DIR`, set by `build.ts`),
+  and the recursive-grep refusal suggests `git grep` when neither exists.
 - Skills: the `skill` tool returns one file in at most 32,000 bytes (`SKILL_BYTES`, `src/core/tools/skill.ts`); a
   longer one is cut at a line with a note naming the bash command that reads on. `skill({name: "<skill>/<file>"})`
   loads another `.md` file of the skill's folder (regular files only, no symlinks), so a long skill is a short

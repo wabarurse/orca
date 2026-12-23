@@ -230,6 +230,43 @@ describe("usage.jsonl becomes traces.jsonl", () => {
   });
 });
 
+describe("orca traces batching", () => {
+  let home = "", previous: string | undefined;
+  beforeEach(() => { previous = process.env.ORCA_HOME; home = mkdtempSync(join(tmpdir(), "orca-batching-")); process.env.ORCA_HOME = home; });
+  afterEach(() => {
+    if (previous === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const model = (run: string, id: string, minute: number, tools: number, extra: object = {}) =>
+    ({ v: 2, kind: "model", at: `2026-12-22T10:${String(minute).padStart(2, "0")}:00.000Z`, model: run === "r2" ? "b" : "a", purpose: "agent", ok: true, toolCalls: tools, spanId: id, parentSpanId: run, ...extra });
+  const tool = (parent: string, readOnly: boolean) => ({ v: 2, kind: "tool", at: "2026-12-22T10:00:00.000Z", parentSpanId: parent, readOnly, tool: readOnly ? "read" : "edit" });
+
+  test("counts tool calls per request and read-only batches that follow a read-only batch of the same run", async () => {
+    const lines = [
+      model("r1", "m2", 2, 1), tool("m2", true), model("r1", "m1", 1, 1), tool("m1", true),
+      model("r1", "m3", 3, 1), tool("m3", false),
+      model("r1", "m4", 4, 1), tool("m4", true),
+      model("r1", "m5", 5, 0),
+      model("r1", "m6", 6, 1), tool("m6", true),
+      model("r2", "m7", 1, 2), tool("m7", true), tool("m7", true),
+      model("r1", "m8", 7, 1, { ok: false }), model("r1", "m9", 8, 1, { purpose: "compaction" }),
+      { v: 1, kind: "model", at: "2026-11-01T00:00:00.000Z", model: "a", purpose: "agent", ok: true, toolCalls: 1, id: "old" },
+    ];
+    writeFileSync(paths.traces, lines.map(line => JSON.stringify(line)).join("\n") + "\nnot json\n");
+    const out: string[] = [];
+    expect(await runTraces(["batching", "--json"], text => { out.push(text); }, () => {})).toBe(0);
+    expect(json(out.join(""))).toEqual([
+      { model: "all", requests: 7, toolCalls: 8, perRequest: 1.143, multi: 1, batches: 6, missed: 1, missedRate: 0.167 },
+      { model: "a", requests: 6, toolCalls: 6, perRequest: 1, multi: 0, batches: 5, missed: 1, missedRate: 0.2 },
+      { model: "b", requests: 1, toolCalls: 2, perRequest: 2, multi: 1, batches: 1, missed: 0, missedRate: 0 },
+    ]);
+    const table: string[] = [];
+    expect(await runTraces(["batching"], text => { table.push(text); }, () => {})).toBe(0);
+    expect(table.join("").split("\n")[1]).toBe("all    7         1.14           14%      6        1       17%");
+  });
+});
+
 describe("a storage lock left without an owner", () => {
   let home = "", previous: string | undefined;
   beforeEach(() => { previous = process.env.ORCA_HOME; home = mkdtempSync(join(tmpdir(), "orca-lock-")); process.env.ORCA_HOME = home; });

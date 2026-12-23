@@ -8,7 +8,8 @@ import { tempHome } from "../../test/home";
 import { noLinks } from "../plugins/testing";
 import { bash } from "./bash/bash";
 import { refusal } from "./bash/guard/guard";
-import type { GuardRule } from "./bash/guard/rules";
+import { ripgrep, type GuardRule } from "./bash/guard/rules";
+import { pathWithRipgrep, ripgrepAvailable } from "./bash/ripgrep";
 import { commands } from "./bash/guard/shell";
 import { HINT_LIMIT, hintFor, limitedHints } from "./bash/hints";
 import { readOnly } from "./bash/readonly";
@@ -126,6 +127,44 @@ describe("the bash guard", () => {
       expect(parsed[5]).toMatchObject({ cwd: join(root, "src"), inner: ["git"] });
       expect(commands("cat <<'EOF' > x\nrm -rf /\nEOF\necho done", root).map(c => c.program)).toEqual(["cat", "echo"]);
     });
+  });
+});
+
+describe("ripgrep", () => {
+  const home = tempHome("rg");
+  const ctx = (): ToolContext => ({ conversation: "c-00000000", agent: "worker", role: "worker", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
+    callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+    runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks });
+
+  test("bash runs the bundled rg when none is on PATH", async () => {
+    const saved = process.env.PATH;
+    process.env.PATH = "/usr/bin:/bin";
+    try {
+      expect(await bash.run({ command: "rg --version | head -1" }, ctx())).toContain("ripgrep");
+    } finally { process.env.PATH = saved; }
+  });
+
+  test.each([
+    ["rg on PATH", true, false, "/fake/rg-dir", true],
+    ["only the bundled rg", false, true, "/fake/bin:<bundled>", true],
+    ["no rg anywhere", false, false, "/fake/bin", false],
+  ])("%s", (_name, onPath, bundled, expectedPath, available) => {
+    const root = mkdtempSync(join(tmpdir(), "orca-rg-"));
+    const bin = join(root, "bin"), rgDir = join(root, "rg-dir"), bundle = join(root, "bundle");
+    for (const dir of [bin, rgDir, bundle]) mkdirSync(dir);
+    if (onPath) writeFileSync(join(rgDir, "rg"), "");
+    if (bundled) writeFileSync(join(bundle, "rg"), "");
+    const path = onPath ? rgDir : bin;
+    expect(pathWithRipgrep(path, bundle).replace(root, "/fake").replace(bundle, "<bundled>")).toBe(expectedPath);
+    expect(ripgrepAvailable(path, bundle)).toBe(available);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("a refused recursive grep points to git grep when rg is not installed", () => {
+    const [command] = commands("grep -rn --include='*.ts' 'foo\\|bar' src", "/");
+    if (command === undefined) throw new Error("no command");
+    expect(ripgrep(command, true)).toBe("rg -n -g '*.ts' 'foo|bar' src (or git grep -n 'foo|bar' -- src)");
+    expect(ripgrep(command, false)).toBe("git grep -n 'foo|bar' -- src (rg is not installed)");
   });
 });
 

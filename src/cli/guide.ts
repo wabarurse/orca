@@ -60,7 +60,7 @@ const GUIDANCE = `How to use it as an agent:
   run orca reload. It is allowed on your own conversation: the chat's plugin host restarts at once with the installed
   plugins and the TUI follows by itself; the daemon, transcript, queued inbox, memory and running agents stay.
   It answers "reloaded: N plugins (changed: ...)".
-- Read-only, safe any time: help, skill, version, prompt (show, path), list, bubbles, bubble merge --dry-run, spans, traces path, traces migrate --dry-run, plugin list/show/check/help,
+- Read-only, safe any time: help, skill, version, prompt (show, path), list, bubbles, bubble merge --dry-run, spans, traces path, traces batching, traces migrate --dry-run, plugin list/show/check/help,
   plugin config without --set/--unset, mcp, mcp test, clean --preview, and model, effort, fast, accounts, mux or
   notifications without an argument (they list the choices, the current one marked *).
 - Change state; only when the user asks: model/effort/fast/accounts/mux/notifications with an argument, compact, stop,

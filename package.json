@@ -28,6 +28,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@opentui/core": "0.9.3",
     "@tuiparts/core": "0.0.6",
+    "@vscode/ripgrep": "1.18.0",
     "openai": "^7.39.0",
     "zod": "^4.6.7"
   },
