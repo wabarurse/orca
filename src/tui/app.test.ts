@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { main } from "../cli/main";
@@ -30,11 +30,13 @@ import { App, type AppDeps } from "./app";
 import { groupHeading, isHeading } from "./archive";
 import { toolLabel } from "../core/toolview";
 import { keyLogRedacted, type Key, type screens, selectionMarks, tabTitle, directoryReport, type Terminal } from "./components";
+import { cleanTabLinks, handOff, RELAUNCH_CODE, superviseTabs, tabLink, tabMode, tabName, takeRunning, type Relaunch, type Running, type TabMode } from "./tab-link";
 import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
 import { paletteSelected } from "./orcs";
 
-const NO_TAB: Pick<AppDeps, "conversation" | "newTab"> = { conversation: null, newTab: async () => ({ ok: false, error: "no tab here" }) };
+const OUTSIDE_REX: AppDeps["tab"] = { rex: false, running: { name: null, drafts: {}, fresh: false, handoff: null, failed: false }, relaunch: () => ({ ok: false, error: "not in Rex" }) };
+const NO_TAB: Pick<AppDeps, "conversation" | "newTab" | "tab"> = { conversation: null, newTab: async () => ({ ok: false, error: "no tab here" }), tab: OUTSIDE_REX };
 
 describe("the app", () => {
   const home = tempHome("tui");
@@ -96,14 +98,14 @@ for await (const line of console) {
     return { terminal, press, type, text, shows, act, dismiss, header, command, titles, directories, screen: (): screens.Screen | null => state.screen };
   }
 
-  async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab) {
+  async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab, tab: AppDeps["tab"] = OUTSIDE_REX) {
     const t = fakeTerminal();
     const started: string[] = [];
     const stopped: string[] = [];
     const exits: number[] = [];
     const copied: string[] = [];
     const a = new App({ terminal: t.terminal, directory: dir, now: () => now, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; }, pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
-      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab });
+      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab, tab });
     await a.start();
     await t.dismiss();
     return { ...t, app: a, started, stopped, exits, copied };
@@ -223,7 +225,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await saveConfig({ plugins: [], approved: [] });
     });
 
-    test("the tab title is )\\ with the chat's name and its folder for every chat, in Rex too, and follows a rename", async () => {
+    test("outside Rex the tab title is )\\ with the chat's name and its folder and follows a rename", async () => {
       const titles: [string, string, string][] = [
         ["my-chat", "/work/orca", ")\\ my-chat orca"],
         ["orca", "/work/orca", ")\\ orca"],
@@ -242,14 +244,140 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.app.refresh();
       expect(t.titles.at(-1)).toBe(`)\\ my-chat ${basename(dir)}`);
       expect(t.directories.at(-1)).toBe(dir);
-      const outside = { ...process.env };
-      process.env.REX_SESSION = "session:test";
-      expect((await renameConversation(id, basename(dir))).ok).toBe(true);
-      await t.app.refresh();
-      process.env = outside;
-      expect(t.titles.at(-1)).toBe(`)\\ ${basename(dir)}`);
       t.app.stop();
     });
+
+    test("in Rex the tab is named by the link orca runs through: )\\ <name>, cut to 80 characters, with / swapped", () => {
+      const long = "x".repeat(100);
+      const names: [string, string, string][] = [
+        ["my-chat", "/work/orca", ")\\ my-chat"],
+        ["orca", "/work/orca", ")\\ orca"],
+        ["", "/work/orca", ")\\ orca"],
+        ["a/b", "/work/orca", ")\\ a∕b"],
+        ["", "/", ")\\"],
+        [long, "/work/orca", `)\\ ${"x".repeat(80)}`],
+      ];
+      for (const [name, directory, shown] of names) expect(tabName(name, directory)).toBe(shown);
+      const modes: [boolean, string | null, boolean, string, TabMode][] = [
+        [false, null, false, "my-chat", { kind: "plain" }],
+        [true, null, false, "my-chat", { kind: "relaunch", name: ")\\ my-chat" }],
+        [true, ")\\ my-chat", false, "my-chat", { kind: "named" }],
+        [true, ")\\ my-chat", false, "renamed", { kind: "relaunch", name: ")\\ renamed" }],
+        [true, null, true, "my-chat", { kind: "plain" }],
+      ];
+      for (const [rex, running, failed, name, mode] of modes) expect(tabMode(rex, running, failed, name, "/work/orca")).toEqual(mode);
+    });
+
+    test("in Rex a supervisor runs each TUI from a clone of orca named )\\ <name> as `open <id>`, hands the next chat and its drafts on, and stops renaming after quick loops", async () => {
+      const folder = mkdtempSync(join(tmpdir(), "orca-tab-names-"));
+      const bin = mkdtempSync(join(tmpdir(), "orca-bin-"));
+      const orca = join(bin, "orca");
+      writeFileSync(orca, "build one");
+      const clones: string[] = [];
+      const clone = (source: string, destination: string): void => { clones.push(source); cpSync(source, destination); };
+      const shelf = (): string => join(folder, readdirSync(folder).filter(name => !name.startsWith("."))[0] ?? "");
+      expect(tabLink(")\\ my-chat", orca, folder, clone).ok).toBe(true);
+      expect(tabLink(")\\ my-chat", orca, folder, clone)).toEqual({ ok: true, data: join(shelf(), ")\\ my-chat") });
+      expect(clones).toEqual([realpathSync(orca)]);
+      expect(tabLink(")\\ broken", orca, folder, () => { throw new Error("no clones on this disk"); })).toEqual({ ok: false, error: "no clones on this disk" });
+      const self = [orca, "/app/src/cli/main.ts"];
+      const seen: { argv: string[]; running: Running }[] = [];
+      let clock = 0;
+      const tick = (): number => { clock += 5000; return clock; };
+      const next: Relaunch[] = [{ id: "c-2", name: ")\\ side", fresh: false, drafts: { "c-1": "half typed" } }];
+      const child = async (argv: string[], env: Record<string, string | undefined>): Promise<number> => {
+        const copy = { ...env };
+        const running = takeRunning(copy);
+        seen.push({ argv, running });
+        expect(Object.keys(copy)).toEqual(["HOME", "ORCA_SELF"]);
+        expect(copy.ORCA_SELF).toBe(JSON.stringify(self));
+        const handed = next.shift();
+        if (handed === undefined) return 0;
+        expect(handOff(running.handoff, handed).ok).toBe(true);
+        return RELAUNCH_CODE;
+      };
+      const code = await superviseTabs({ id: "c-1", name: ")\\ my-chat", fresh: true, drafts: {} }, self, child, { HOME: "/home/me" }, tick, folder, clone);
+      expect(code).toBe(0);
+      const link = (name: string): string => join(shelf(), name);
+      expect(seen.map(s => s.argv)).toEqual([[link(")\\ my-chat"), "/app/src/cli/main.ts", "open", "c-1"], [link(")\\ side"), "/app/src/cli/main.ts", "open", "c-2"]]);
+      expect(seen.map(s => ({ ...s.running, handoff: s.running.handoff !== null }))).toEqual([
+        { name: ")\\ my-chat", drafts: {}, fresh: true, handoff: true, failed: false },
+        { name: ")\\ side", drafts: { "c-1": "half typed" }, fresh: false, handoff: true, failed: false },
+      ]);
+      expect(readFileSync(link(")\\ side"), "utf8")).toBe("build one");
+      expect(readdirSync(folder)).toEqual([basename(shelf())]);
+      expect(readdirSync(shelf()).sort()).toEqual([")\\ my-chat", ")\\ side"]);
+      seen.length = 0;
+      const looping = async (argv: string[], env: Record<string, string | undefined>): Promise<number> => {
+        const running = takeRunning({ ...env });
+        seen.push({ argv, running });
+        if (running.failed) return 0;
+        handOff(running.handoff, { id: "c-1", name: ")\\ my-chat", fresh: false, drafts: {} });
+        return RELAUNCH_CODE;
+      };
+      expect(await superviseTabs({ id: "c-1", name: ")\\ my-chat", fresh: false, drafts: {} }, self, looping, {}, () => clock, folder, clone)).toBe(0);
+      expect(seen.map(s => s.running.failed)).toEqual([false, false, false, true]);
+      expect(seen.at(-1)?.argv).toEqual([orca, "/app/src/cli/main.ts", "open", "c-1"]);
+      expect(seen.at(-1)?.running.name).toBe(null);
+      expect(await superviseTabs({ id: "c-1", name: ")\\ my-chat", fresh: false, drafts: {} }, self, async () => RELAUNCH_CODE, {}, tick, folder, clone)).toBe(RELAUNCH_CODE);
+      seen.length = 0;
+      const refusing = async (argv: string[], env: Record<string, string | undefined>): Promise<number> => {
+        const running = takeRunning({ ...env });
+        seen.push({ argv, running });
+        if (!running.failed) throw new Error("EACCES");
+        return 0;
+      };
+      expect(await superviseTabs({ id: "c-1", name: ")\\ my-chat", fresh: false, drafts: {} }, self, refusing, {}, tick, folder, clone)).toBe(0);
+      expect(seen.map(s => [s.argv[0], s.running.failed, s.running.name])).toEqual([[link(")\\ my-chat"), false, ")\\ my-chat"], [orca, true, null]]);
+      const old = shelf();
+      writeFileSync(orca, "build two, longer");
+      cleanTabLinks(Date.now(), orca, folder);
+      expect(existsSync(old)).toBe(false);
+      expect(tabLink(")\\ my-chat", orca, folder, clone).ok).toBe(true);
+      expect(readFileSync(join(shelf(), ")\\ my-chat"), "utf8")).toBe("build two, longer");
+      cleanTabLinks(Date.now() + 8 * 86_400_000, orca, folder);
+      expect(readdirSync(shelf())).toEqual([]);
+    });
+    test("in Rex the TUI asks its supervisor for a relaunch at start, on a switch and on a rename, keeps the drafts, and falls back to the plain title when that fails", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-rex-"));
+      const asked: Relaunch[] = [];
+      const rex = (name: string | null, drafts: Record<string, string>, answer: Result<null> = { ok: true, data: null }, failed = false): AppDeps["tab"] =>
+        ({ rex: true, running: { name, drafts, fresh: false, handoff: "/tmp/handoff", failed }, relaunch: request => { asked.push(request); return answer; } });
+      const first = await app(dir, 0, NO_TAB.newTab, rex(null, {}));
+      const id = first.app["conversation"].id;
+      const name = first.app["conversation"].name;
+      expect(asked).toEqual([{ id, name: `)\\ ${name}`, fresh: true, drafts: {} }]);
+      expect(first.exits).toEqual([RELAUNCH_CODE]);
+      const named = await app(dir, 0, NO_TAB.newTab, rex(`)\\ ${name}`, { [id]: "half typed" }));
+      expect(named.titles.at(-1)).toBe("");
+      expect(named.directories.at(-1)).toBe(dir);
+      expect(named.text()).toContain("half typed");
+      await named.type(" more");
+      expect((await renameConversation(id, "my-chat")).ok).toBe(true);
+      await named.app.refresh();
+      expect(asked.at(-1)).toEqual({ id, name: ")\\ my-chat", fresh: false, drafts: { [id]: "half typed more" } });
+      expect(named.exits).toEqual([RELAUNCH_CODE]);
+      const side = await createConversation(dir, "side");
+      const switching = await app(dir, 0, NO_TAB.newTab, rex(")\\ my-chat", {}));
+      await openOrc(switching, switching.app, side.id);
+      expect(asked.at(-1)).toEqual({ id: side.id, name: ")\\ side", fresh: false, drafts: {} });
+      expect(switching.exits).toEqual([RELAUNCH_CODE]);
+      const count = asked.length;
+      const broken = await app(dir, 0, NO_TAB.newTab, rex(")\\ my-chat", {}, { ok: false, error: "disk full" }));
+      expect((await renameConversation(side.id, "again")).ok).toBe(true);
+      await broken.app.refresh();
+      expect(broken.titles.at(-1)).toBe(`)\\ again ${basename(dir)}`);
+      expect((await renameConversation(side.id, "third")).ok).toBe(true);
+      await broken.app.refresh();
+      expect(asked.length).toBe(count + 1);
+      expect(broken.titles.at(-1)).toBe(`)\\ third ${basename(dir)}`);
+      expect(broken.exits).toEqual([]);
+      broken.app.stop();
+      const plain = await app(dir, 0, NO_TAB.newTab, rex(null, {}, { ok: true, data: null }, true));
+      expect(plain.titles.at(-1)).toBe(`)\\ third ${basename(dir)}`);
+      expect(asked.length).toBe(count + 1);
+      plain.app.stop();
+    }, 20_000);
 
     test("a new folder opens without a trust question; a plugin tab, its count and its command work", async () => {
       registerBuiltins([EXAMPLE]);

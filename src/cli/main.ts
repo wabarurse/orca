@@ -187,8 +187,8 @@ export async function main(argv: string[]): Promise<number> {
 
 async function startTerminal(command: string | undefined, args: string[]): Promise<number> {
   if (command === "open") return openConversation(args);
-  const { startTui } = await import("../tui/app");
-  return startTui(command === "start" ? args[0] ?? process.cwd() : command ?? process.cwd(), null);
+  const { launchTui } = await import("../tui/launch");
+  return launchTui(command === "start" ? args[0] ?? process.cwd() : command ?? process.cwd(), null);
 }
 
 async function openConversation(args: string[]): Promise<number> {
@@ -196,8 +196,8 @@ async function openConversation(args: string[]): Promise<number> {
   if (id === undefined || rest.length > 0) return misuse("open takes one conversation id", OPEN_USAGE);
   const conversation = await readConversation(id);
   if (conversation === null || await deleting(id)) return refuse(`no conversation ${id}`);
-  const { startTui } = await import("../tui/app");
-  return startTui(conversation.directory, conversation.id);
+  const { launchTui } = await import("../tui/launch");
+  return launchTui(conversation.directory, conversation.id);
 }
 
 function legacyHandoff(): boolean {

@@ -22,6 +22,7 @@ import { hostRegistry, pluginCounts } from "../core/host/remote";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin, settleBubble } from "../core/bubbles";
 import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
+import { openingConversation, RELAUNCH_CODE, tabMode, type Drafts, type Relaunch, type Running } from "./tab-link";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
@@ -106,7 +107,10 @@ export type AppDeps = {
   exit: (code: number) => void;
   conversation: string | null;
   newTab: (argv: string[], directory: string) => Promise<Result<string>>;
+  tab: TabDeps;
 };
+
+export type TabDeps = { rex: boolean; running: Running; relaunch: (request: Relaunch) => Result<null> };
 
 const POLL_MS = 250;
 const FRAME_MS = 40;
@@ -179,17 +183,21 @@ export class App {
   private readonly seen = new Map<string, number>();
   private bubbles: Awaited<ReturnType<typeof bubbleEntries>> = { entries: [], loose: [] };
   private readonly alerts: Alerts;
+  private tabFailed = false;
+  private relaunching = false;
+  private startingFresh = false;
 
   constructor(private readonly deps: AppDeps) {
     this.alerts = new Alerts(deps.terminal, process.env);
+    this.tabFailed = deps.tab.running.failed;
     this.input = this.composerInput();
   }
 
-  private composerInput(): TextInput {
+  private composerInput(initial = ""): TextInput {
     return new TextInput({ multiline: true, clipboard: this.clipboard(),
       onSubmit: () => this.submit("steer"),
       onVertical: (dir, atEdge) => this.recall(dir, atEdge),
-      onNote: (text, error) => { this.flash(text, error); } });
+      onNote: (text, error) => { this.flash(text, error); } }, initial);
   }
 
   private get composer(): editor.EditState { return this.input.state; }
@@ -229,10 +237,13 @@ export class App {
   private failed(error: unknown): void { this.flash(errorMessage(error), true); }
 
   async start(): Promise<void> {
-    const asked = this.deps.conversation === null || await deleting(this.deps.conversation) ? null : await readConversation(this.deps.conversation);
-    const existing = asked ?? (await listConversations()).find(c => c.directory === this.deps.directory);
-    this.switchTo(existing ?? await createConversation(this.deps.directory, null), "close");
-    const fresh = existing === undefined;
+    const opening = await openingConversation(this.deps.directory, this.deps.conversation);
+    const fresh = opening.fresh || this.deps.tab.running.fresh;
+    for (const [id, text] of Object.entries(this.deps.tab.running.drafts)) this.drafts.set(id, { input: this.composerInput(text), history: browsing([]) });
+    this.startingFresh = fresh;
+    this.switchTo(opening.conversation, "close");
+    this.startingFresh = false;
+    if (this.relaunching) return;
     this.deps.terminal.onKey(key => { this.key(key).catch((error: unknown) => { this.failed(error); }); });
     this.deps.terminal.onResize(() => { this.draw(); });
     this.deps.terminal.onAction(action => { this.action(action); });
@@ -266,8 +277,35 @@ export class App {
 
   private shownTab(): string | null { return this.page === null ? null : this.tabs()[this.page.tab]?.id ?? null; }
 
-  private retitle(name: string, directory: string): void {
-    this.deps.terminal.setTitle?.(tabTitle(name, directory), directory);
+  private retitle(conversation: Conversation): void {
+    const { name, directory } = conversation;
+    const mode = tabMode(this.deps.tab.rex, this.deps.tab.running.name, this.tabFailed, name, directory);
+    switch (mode.kind) {
+      case "plain": this.deps.terminal.setTitle?.(tabTitle(name, directory), directory); return;
+      case "named": this.deps.terminal.setTitle?.("", directory); return;
+      case "relaunch": this.relaunch(conversation, mode.name); return;
+    }
+  }
+
+  private relaunch(conversation: Conversation, name: string): void {
+    if (this.relaunching) return;
+    const done = this.deps.tab.relaunch({ id: conversation.id, name, fresh: this.startingFresh, drafts: this.unsent() });
+    if (done.ok) {
+      this.relaunching = true;
+      this.stop();
+      this.deps.exit(RELAUNCH_CODE);
+      return;
+    }
+    this.tabFailed = true;
+    this.retitle(conversation);
+    this.flash(`tab name: ${done.error}`, true);
+  }
+
+  private unsent(): Drafts {
+    const drafts: Drafts = {};
+    for (const [id, draft] of this.drafts) if (draft.input.value !== "") drafts[id] = draft.input.value;
+    if (this.current !== null && this.input.value !== "") drafts[this.current.conversation.id] = this.input.value;
+    return drafts;
   }
 
   private showTab(page: Page | null, id: string | null): void {
@@ -328,7 +366,7 @@ export class App {
     this.showTab(page, shown);
     this.page = page;
     this.render();
-    this.retitle(conversation.name, conversation.directory);
+    this.retitle(conversation);
     this.alerts.focus({ id: conversation.id, name: conversation.name });
     this.deps.terminal.scroll("end");
     this.draw();
@@ -548,7 +586,7 @@ export class App {
     if (meta !== null) {
       const renamed = meta.name !== this.conversation.name;
       this.current = { conversation: meta, chat: this.opened };
-      if (renamed) this.retitle(meta.name, meta.directory);
+      if (renamed) this.retitle(meta);
     }
     this.alerts.configure(config.notifications, config.notificationChannel);
     this.model = subscription === null ? meta?.model ?? config.model : subscription.model ?? "Gemini default";
@@ -1431,7 +1469,7 @@ async function openUrl(url: string): Promise<Result<null>> {
   } catch (error) { return fail(errorMessage(error)); }
 }
 
-export async function startTui(directory: string, conversation: string | null): Promise<number> {
+export async function startTui(directory: string, conversation: string | null, tab: TabDeps): Promise<number> {
   const { openTuiTerminal } = await import("./otui");
   const opened = openTuiTerminal();
   if (!opened.ok) { process.stderr.write(`orca: ${opened.error}\n`); return 1; }
@@ -1446,6 +1484,7 @@ export async function startTui(directory: string, conversation: string | null): 
       stopAgents,
       conversation,
       newTab: (argv, folder) => openInNewTab(argv, folder),
+      tab,
       open: async path => { await Bun.spawn(process.platform === "darwin" ? ["open", path] : ["xdg-open", path], { stdout: "ignore", stderr: "ignore" }).exited; },
       exit: code => { terminal.released.then(() => { resolve(code); }, () => { resolve(code); }); } });
     const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); resolve(1); };
