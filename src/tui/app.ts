@@ -22,7 +22,8 @@ import { hostRegistry, pluginCounts } from "../core/host/remote";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin, settleBubble } from "../core/bubbles";
 import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
-import { openingConversation, RELAUNCH_CODE, tabMode, type Drafts, type Relaunch, type Running } from "./tab-link";
+import { tabMode } from "./tab-link";
+import { openingConversation, RELAUNCH_CODE, type Drafts, type Relaunch, type Running } from "./tab-supervisor";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
@@ -124,6 +125,7 @@ const AGAIN_MS = 2000;
 const PICK_ROWS = 8;
 const TAIL_BLOCKS = 60;
 const KEPT_CHATS = 8;
+const TAB_PAUSE_MS = 10_000;
 const EDITING_CHORDS = new Set(["d", "e", "j", "u", "w", "y", "z"]);
 
 export class App {
@@ -185,11 +187,15 @@ export class App {
   private readonly alerts: Alerts;
   private tabFailed = false;
   private relaunching = false;
+  private held = 0;
+  private tabPausedUntil: number;
+  private tabWaiting: Conversation | null = null;
   private startingFresh = false;
 
   constructor(private readonly deps: AppDeps) {
     this.alerts = new Alerts(deps.terminal, process.env);
     this.tabFailed = deps.tab.running.failed;
+    this.tabPausedUntil = deps.tab.running.paused ? deps.now() + TAB_PAUSE_MS : 0;
     this.input = this.composerInput();
   }
 
@@ -279,7 +285,7 @@ export class App {
 
   private retitle(conversation: Conversation): void {
     const { name, directory } = conversation;
-    const mode = tabMode(this.deps.tab.rex, this.deps.tab.running.name, this.tabFailed, name, directory);
+    const mode = tabMode(this.deps.tab.rex, this.deps.tab.running.name, this.tabFailed || this.tabPausedUntil > 0, name, directory);
     switch (mode.kind) {
       case "plain": this.deps.terminal.setTitle?.(tabTitle(name, directory), directory); return;
       case "named": this.deps.terminal.setTitle?.("", directory); return;
@@ -287,8 +293,27 @@ export class App {
     }
   }
 
+  private async holding<T>(run: () => Promise<T>): Promise<T> {
+    this.held += 1;
+    try { return await run(); } finally { this.held -= 1; }
+  }
+
+  private tabBlocked(): boolean { return this.held > 0 || this.modal !== null || this.signing !== null; }
+
+  private resumeTab(): void {
+    if (this.tabPausedUntil > 0 && this.deps.now() >= this.tabPausedUntil) {
+      this.tabPausedUntil = 0;
+      this.retitle(this.conversation);
+    }
+    const waiting = this.tabWaiting;
+    if (waiting === null || this.tabBlocked() || this.relaunching) return;
+    this.tabWaiting = null;
+    if (this.current?.conversation.id === waiting.id) this.retitle(this.current.conversation);
+  }
+
   private relaunch(conversation: Conversation, name: string): void {
     if (this.relaunching) return;
+    if (this.tabBlocked()) { this.tabWaiting = conversation; this.deps.terminal.setTitle?.(tabTitle(conversation.name, conversation.directory), conversation.directory); return; }
     const done = this.deps.tab.relaunch({ id: conversation.id, name, fresh: this.startingFresh, drafts: this.unsent() });
     if (done.ok) {
       this.relaunching = true;
@@ -462,6 +487,7 @@ export class App {
 
   private async pollOnce(): Promise<void> {
     if (this.quitting) return;
+    this.resumeTab();
     const id = this.conversation.id;
     const chat = this.opened;
     const left = (): boolean => this.current?.chat !== chat;
@@ -809,7 +835,7 @@ export class App {
     this.input.setValue("");
     if (text.length > 0) await this.remember(text);
     else this.history = browsing(this.history.entries);
-    if (text.startsWith("/")) { await this.command(text); return; }
+    if (text.startsWith("/")) { await this.holding(() => this.command(text)); return; }
     try { await say(this.conversation.id, text, this.images, delivery); }
     catch (error) { this.input.setValue(text); this.failed(error); return; }
     this.images = [];
@@ -1064,7 +1090,7 @@ export class App {
       stopAgents: conversation => this.deps.stopAgents(conversation),
       write,
       openBrowser: async url => { await this.deps.openUrl(url); },
-      handOver: async argv => ok(await this.deps.terminal.handOver(argv, fallback.directory)),
+      handOver: async argv => ok(await this.holding(() => this.deps.terminal.handOver(argv, fallback.directory))),
       secret: async prompt => {
         const typed = await this.ask({ kind: "input", prompt, initial: "", secret: true });
         return typed === null ? fail("API key entry cancelled.") : ok(typed);
@@ -1343,7 +1369,7 @@ export class App {
 
   private async attach(plan: Attach): Promise<void> {
     if (plan.kind === "shown") { this.flash(plan.note); return; }
-    const code = await this.deps.terminal.handOver(plan.argv, process.cwd());
+    const code = await this.holding(() => this.deps.terminal.handOver(plan.argv, process.cwd()));
     this.render();
     this.flash(code === 0 ? "back from the window" : `the window exited ${code}`);
   }
