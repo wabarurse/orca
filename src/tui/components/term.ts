@@ -2,11 +2,9 @@ import type { Key } from "./keys";
 import type { Screen, ScreenAction } from "./screen-view";
 import { basename } from "node:path";
 
-export const tabTitle = (name: string, directory: string, rex: boolean): string => {
+export const tabTitle = (name: string, directory: string): string => {
   const folder = basename(directory);
-  const plain = name === "" || name === folder;
-  if (rex && plain) return "";
-  const parts = plain ? [folder] : [name, folder];
+  const parts = name === "" || name === folder ? [folder] : [name, folder];
   return [")\\", ...parts.filter(part => part !== "")].join(" ");
 };
 

@@ -25,7 +25,7 @@ import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runt
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
-import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
@@ -267,7 +267,7 @@ export class App {
   private shownTab(): string | null { return this.page === null ? null : this.tabs()[this.page.tab]?.id ?? null; }
 
   private retitle(name: string, directory: string): void {
-    this.deps.terminal.setTitle?.(tabTitle(name, directory, inRex(process.env)), directory);
+    this.deps.terminal.setTitle?.(tabTitle(name, directory), directory);
   }
 
   private showTab(page: Page | null, id: string | null): void {

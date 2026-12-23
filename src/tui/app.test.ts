@@ -29,7 +29,7 @@ import { agentRows, type AgentRun, type Clock } from "./agents";
 import { App, type AppDeps } from "./app";
 import { groupHeading, isHeading } from "./archive";
 import { toolLabel } from "../core/toolview";
-import { keyLogRedacted, type Key, type screens, selectionMarks, tabTitle, directoryReport, inRex, type Terminal } from "./components";
+import { keyLogRedacted, type Key, type screens, selectionMarks, tabTitle, directoryReport, type Terminal } from "./components";
 import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
 import { paletteSelected } from "./orcs";
@@ -223,25 +223,31 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await saveConfig({ plugins: [], approved: [] });
     });
 
-    test("the tab title is )\\ with the chat's name and its folder, left to Rex's own name and gray folder for a chat named like its folder, and follows a rename", async () => {
-      expect(tabTitle("my-chat", "/work/orca", false)).toBe(")\\ my-chat orca");
-      expect(tabTitle("orca", "/work/orca", false)).toBe(")\\ orca");
-      expect(tabTitle("", "/work/orca", false)).toBe(")\\ orca");
-      expect(tabTitle("my-chat", "/", false)).toBe(")\\ my-chat");
-      expect(tabTitle("orca", "/work/orca", true)).toBe("");
-      expect(tabTitle("", "/work/orca", true)).toBe("");
-      expect(tabTitle("my-chat", "/work/orca", true)).toBe(")\\ my-chat orca");
+    test("the tab title is )\\ with the chat's name and its folder for every chat, in Rex too, and follows a rename", async () => {
+      const titles: [string, string, string][] = [
+        ["my-chat", "/work/orca", ")\\ my-chat orca"],
+        ["orca", "/work/orca", ")\\ orca"],
+        ["", "/work/orca", ")\\ orca"],
+        ["my-chat", "/", ")\\ my-chat"],
+      ];
+      for (const [name, directory, title] of titles) expect(tabTitle(name, directory)).toBe(title);
       expect(directoryReport("/work/my orca", "mac.lan")).toBe("\x1b]7;file://mac.lan/work/my%20orca\x07");
       expect(directoryReport("relative", "mac.lan")).toBe("");
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-title-"));
       const t = await app(dir);
       const id = t.app["conversation"].id;
-      expect(t.titles.at(-1)).toBe(tabTitle(t.app["conversation"].name, dir, inRex(process.env)));
+      expect(t.titles.at(-1)).toBe(`)\\ ${t.app["conversation"].name} ${basename(dir)}`);
       expect(t.directories.at(-1)).toBe(dir);
       expect((await renameConversation(id, "my-chat")).ok).toBe(true);
       await t.app.refresh();
       expect(t.titles.at(-1)).toBe(`)\\ my-chat ${basename(dir)}`);
       expect(t.directories.at(-1)).toBe(dir);
+      const outside = { ...process.env };
+      process.env.REX_SESSION = "session:test";
+      expect((await renameConversation(id, basename(dir))).ok).toBe(true);
+      await t.app.refresh();
+      process.env = outside;
+      expect(t.titles.at(-1)).toBe(`)\\ ${basename(dir)}`);
       t.app.stop();
     });
 
