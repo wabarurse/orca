@@ -2,6 +2,7 @@ import { errorMessage, fail, ok, type Result } from "../../config";
 import { createCliRenderer, NativeSession, type CliRenderer, type CliRendererConfig, type KeyEvent, type PasteEvent } from "@opentui/core";
 import { hostname } from "node:os";
 import { BG_REPLY_MS, directoryReport, imageProtocol, keyLog, keyLogRedacted, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
+import { silenceStderr } from "../tab-native";
 import { Display, type ScrollBy } from "./display";
 import { keyFrom, pasteFrom } from "./keys";
 
@@ -29,13 +30,14 @@ const launchNative: Launch = async config => {
 
 type Event = "SIGTERM" | "SIGHUP" | "uncaughtException";
 type Listener = (reason: unknown) => void;
-export type Proc = { on: (event: Event, listener: Listener) => unknown; off: (event: Event, listener: Listener) => unknown; exit: (code: number) => void; stderr: { write: (text: string) => unknown } };
+export type Proc = { on: (event: Event, listener: Listener) => unknown; off: (event: Event, listener: Listener) => unknown; exit: (code: number) => void; stderr: { write: (text: string) => unknown }; quiet: () => void };
 
 const realProc: Proc = {
   on: (event, listener) => process.on(event, listener),
   off: (event, listener) => process.off(event, listener),
   exit: code => { process.exit(code); },
   stderr: process.stderr,
+  quiet: silenceStderr,
 };
 
 const HEX = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i;
@@ -47,6 +49,8 @@ export function hexColor(hex: string): { r: number; g: number; b: number } | nul
   if (r === undefined || g === undefined || b === undefined) return null;
   return { r: parseInt(r, 16), g: parseInt(g, 16), b: parseInt(b, 16) };
 }
+
+export const lostTerminal = (reason: unknown): boolean => reason instanceof Error && (("code" in reason && reason.code === "EIO") || /\b(EIO|errno 5)\b/.test(reason.message));
 
 const size = (value: number | undefined, fallback: number): number => value !== undefined && value > 0 ? value : fallback;
 
@@ -195,12 +199,13 @@ class OpenTuiTerminal implements PaintingTerminal {
   }
 
   private die(code: number): void {
-    this.close();
+    try { this.close(); } catch { this.proc.exit(code); }
     this.proc.exit(code);
   }
 
   private crash(reason: unknown): void {
-    this.close();
+    if (lostTerminal(reason)) { this.proc.quiet(); this.die(1); return; }
+    try { this.close(); } catch { this.proc.exit(1); }
     this.proc.stderr.write(`${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}\n`);
     this.proc.exit(1);
   }

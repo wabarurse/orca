@@ -29,12 +29,14 @@ import { agentRows, type AgentRun, type Clock } from "./agents";
 import { App, type AppDeps } from "./app";
 import { groupHeading, isHeading } from "./archive";
 import { toolLabel } from "../core/toolview";
-import { keyLogRedacted, type Key, type screens, selectionMarks, tabTitle, directoryReport, inRex, type Terminal } from "./components";
+import { keyLogRedacted, type Key, type screens, selectionMarks, tabTitle, directoryReport, type Terminal } from "./components";
+import { RELAUNCH_CODE, type Relaunch } from "./tab-supervisor";
 import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
 import { paletteSelected } from "./orcs";
 
-const NO_TAB: Pick<AppDeps, "conversation" | "newTab"> = { conversation: null, newTab: async () => ({ ok: false, error: "no tab here" }) };
+const OUTSIDE_REX: AppDeps["tab"] = { rex: false, running: { name: null, drafts: {}, fresh: false, handoff: null, failed: false, paused: false, self: null, resume: null }, relaunch: () => ({ ok: false, error: "not in Rex" }) };
+const NO_TAB: Pick<AppDeps, "conversation" | "newTab" | "tab"> = { conversation: null, newTab: async () => ({ ok: false, error: "no tab here" }), tab: OUTSIDE_REX };
 
 describe("the app", () => {
   const home = tempHome("tui");
@@ -96,14 +98,14 @@ for await (const line of console) {
     return { terminal, press, type, text, shows, act, dismiss, header, command, titles, directories, screen: (): screens.Screen | null => state.screen };
   }
 
-  async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab) {
+  async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab, tab: AppDeps["tab"] = OUTSIDE_REX) {
     const t = fakeTerminal();
     const started: string[] = [];
     const stopped: string[] = [];
     const exits: number[] = [];
     const copied: string[] = [];
     const a = new App({ terminal: t.terminal, directory: dir, now: () => now, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; }, pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
-      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab });
+      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab, tab });
     await a.start();
     await t.dismiss();
     return { ...t, app: a, started, stopped, exits, copied };
@@ -223,20 +225,20 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await saveConfig({ plugins: [], approved: [] });
     });
 
-    test("the tab title is )\\ with the chat's name and its folder, left to Rex's own name and gray folder for a chat named like its folder, and follows a rename", async () => {
-      expect(tabTitle("my-chat", "/work/orca", false)).toBe(")\\ my-chat orca");
-      expect(tabTitle("orca", "/work/orca", false)).toBe(")\\ orca");
-      expect(tabTitle("", "/work/orca", false)).toBe(")\\ orca");
-      expect(tabTitle("my-chat", "/", false)).toBe(")\\ my-chat");
-      expect(tabTitle("orca", "/work/orca", true)).toBe("");
-      expect(tabTitle("", "/work/orca", true)).toBe("");
-      expect(tabTitle("my-chat", "/work/orca", true)).toBe(")\\ my-chat orca");
+    test("outside Rex the tab title is )\\ with the chat's name and its folder and follows a rename", async () => {
+      const titles: [string, string, string][] = [
+        ["my-chat", "/work/orca", ")\\ my-chat orca"],
+        ["orca", "/work/orca", ")\\ orca"],
+        ["", "/work/orca", ")\\ orca"],
+        ["my-chat", "/", ")\\ my-chat"],
+      ];
+      for (const [name, directory, title] of titles) expect(tabTitle(name, directory)).toBe(title);
       expect(directoryReport("/work/my orca", "mac.lan")).toBe("\x1b]7;file://mac.lan/work/my%20orca\x07");
       expect(directoryReport("relative", "mac.lan")).toBe("");
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-title-"));
       const t = await app(dir);
       const id = t.app["conversation"].id;
-      expect(t.titles.at(-1)).toBe(tabTitle(t.app["conversation"].name, dir, inRex(process.env)));
+      expect(t.titles.at(-1)).toBe(`)\\ ${t.app["conversation"].name} ${basename(dir)}`);
       expect(t.directories.at(-1)).toBe(dir);
       expect((await renameConversation(id, "my-chat")).ok).toBe(true);
       await t.app.refresh();
@@ -244,6 +246,58 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(t.directories.at(-1)).toBe(dir);
       t.app.stop();
     });
+
+    test("in Rex the TUI asks its supervisor for a relaunch at start, on a switch and on a rename, waits while a question is open, keeps the drafts, and falls back to the plain title when that fails", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-rex-"));
+      const asked: Relaunch[] = [];
+      const rex = (name: string | null, drafts: Record<string, string>, answer: Result<null> = { ok: true, data: null }, failed = false): AppDeps["tab"] =>
+        ({ rex: true, running: { name, drafts, fresh: false, handoff: "/tmp/handoff", failed, paused: false, self: null, resume: null }, relaunch: request => { asked.push(request); return answer; } });
+      const first = await app(dir, 0, NO_TAB.newTab, rex(null, {}));
+      const id = first.app["conversation"].id;
+      const name = first.app["conversation"].name;
+      expect(asked).toEqual([{ id, name: `)\\ ${name}`, fresh: true, drafts: {} }]);
+      expect(first.exits).toEqual([RELAUNCH_CODE]);
+      const named = await app(dir, 0, NO_TAB.newTab, rex(`)\\ ${name}`, { [id]: "half typed" }));
+      expect(named.titles.at(-1)).toBe("");
+      expect(named.directories.at(-1)).toBe(dir);
+      expect(named.text()).toContain("half typed");
+      await named.type(" more");
+      expect((await renameConversation(id, "my-chat")).ok).toBe(true);
+      await named.app.refresh();
+      expect(asked.at(-1)).toEqual({ id, name: ")\\ my-chat", fresh: false, drafts: { [id]: "half typed more" } });
+      expect(named.exits).toEqual([RELAUNCH_CODE]);
+      const side = await createConversation(dir, "side");
+      const switching = await app(dir, 0, NO_TAB.newTab, rex(")\\ my-chat", {}));
+      await openOrc(switching, switching.app, side.id);
+      expect(asked.at(-1)).toEqual({ id: side.id, name: ")\\ side", fresh: false, drafts: {} });
+      expect(switching.exits).toEqual([RELAUNCH_CODE]);
+      const asking = await app(dir, 0, NO_TAB.newTab, rex(")\\ side", {}));
+      await asking.press({ name: "k", ctrl: true }, { name: "r", ctrl: true });
+      expect(await asking.shows("rename the orc")).toContain("rename the orc");
+      expect((await renameConversation(side.id, "while asked")).ok).toBe(true);
+      await asking.app.refresh();
+      expect(asking.exits).toEqual([]);
+      expect(asking.titles.at(-1)).toBe(`)\\ while asked ${basename(dir)}`);
+      await asking.press({ name: "escape" });
+      await asking.app.refresh();
+      expect(asked.at(-1)).toEqual({ id: side.id, name: ")\\ while asked", fresh: false, drafts: {} });
+      expect(asking.exits).toEqual([RELAUNCH_CODE]);
+      const count = asked.length;
+      const broken = await app(dir, 0, NO_TAB.newTab, rex(")\\ my-chat", {}, { ok: false, error: "disk full" }));
+      expect((await renameConversation(side.id, "again")).ok).toBe(true);
+      await broken.app.refresh();
+      expect(broken.titles.at(-1)).toBe(`)\\ again ${basename(dir)}`);
+      expect((await renameConversation(side.id, "third")).ok).toBe(true);
+      await broken.app.refresh();
+      expect(asked.length).toBe(count + 1);
+      expect(broken.titles.at(-1)).toBe(`)\\ third ${basename(dir)}`);
+      expect(broken.exits).toEqual([]);
+      broken.app.stop();
+      const plain = await app(dir, 0, NO_TAB.newTab, rex(null, {}, { ok: true, data: null }, true));
+      expect(plain.titles.at(-1)).toBe(`)\\ third ${basename(dir)}`);
+      expect(asked.length).toBe(count + 1);
+      plain.app.stop();
+    }, 20_000);
 
     test("a new folder opens without a trust question; a plugin tab, its count and its command work", async () => {
       registerBuiltins([EXAMPLE]);
