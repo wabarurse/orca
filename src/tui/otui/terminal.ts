@@ -73,6 +73,7 @@ class OpenTuiTerminal implements PaintingTerminal {
   private shut = false;
   private latest: screens.Screen | null = null;
   private title = "";
+  private titled = false;
   private directory = "";
   private readonly keyHandlers: ((key: Key) => void)[] = [];
   private readonly resizeHandlers: (() => void)[] = [];
@@ -95,6 +96,7 @@ class OpenTuiTerminal implements PaintingTerminal {
 
   setTitle(title: string, directory: string): void {
     this.title = plainText(title);
+    this.titled = true;
     this.directory = directory;
     if (this.live !== null) this.applyTab(this.live, true);
   }
@@ -176,7 +178,7 @@ class OpenTuiTerminal implements PaintingTerminal {
     this.live = { renderer, display, raw };
     this.cols = renderer.width;
     this.rows = renderer.height;
-    this.applyTab(this.live, false);
+    this.applyTab(this.live, this.titled);
     if (this.latest !== null) display.show(this.latest);
     await this.detect(renderer);
   }

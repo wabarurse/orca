@@ -22,12 +22,11 @@ import { hostRegistry, pluginCounts } from "../core/host/remote";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin, settleBubble } from "../core/bubbles";
 import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
-import { tabMode } from "./tab-link";
-import { openingConversation, RELAUNCH_CODE, type Drafts, type Relaunch, type Running } from "./tab-supervisor";
+import { tabHolder, tabName, type Hold } from "./tab-holder";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
-import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
@@ -108,10 +107,8 @@ export type AppDeps = {
   exit: (code: number) => void;
   conversation: string | null;
   newTab: (argv: string[], directory: string) => Promise<Result<string>>;
-  tab: TabDeps;
+  tab: Hold | null;
 };
-
-export type TabDeps = { rex: boolean; running: Running; relaunch: (request: Relaunch) => Result<null> };
 
 const POLL_MS = 250;
 const FRAME_MS = 40;
@@ -125,7 +122,6 @@ const AGAIN_MS = 2000;
 const PICK_ROWS = 8;
 const TAIL_BLOCKS = 60;
 const KEPT_CHATS = 8;
-const TAB_PAUSE_MS = 10_000;
 const EDITING_CHORDS = new Set(["d", "e", "j", "u", "w", "y", "z"]);
 
 export class App {
@@ -186,24 +182,19 @@ export class App {
   private bubbles: Awaited<ReturnType<typeof bubbleEntries>> = { entries: [], loose: [] };
   private readonly alerts: Alerts;
   private tabFailed = false;
-  private relaunching = false;
-  private held = 0;
-  private tabPausedUntil: number;
-  private tabWaiting: Conversation | null = null;
-  private startingFresh = false;
+  private tabHeld: string | null = null;
+  private handing = 0;
 
   constructor(private readonly deps: AppDeps) {
     this.alerts = new Alerts(deps.terminal, process.env);
-    this.tabFailed = deps.tab.running.failed;
-    this.tabPausedUntil = deps.tab.running.paused ? deps.now() + TAB_PAUSE_MS : 0;
     this.input = this.composerInput();
   }
 
-  private composerInput(initial = ""): TextInput {
+  private composerInput(): TextInput {
     return new TextInput({ multiline: true, clipboard: this.clipboard(),
       onSubmit: () => this.submit("steer"),
       onVertical: (dir, atEdge) => this.recall(dir, atEdge),
-      onNote: (text, error) => { this.flash(text, error); } }, initial);
+      onNote: (text, error) => { this.flash(text, error); } });
   }
 
   private get composer(): editor.EditState { return this.input.state; }
@@ -243,13 +234,10 @@ export class App {
   private failed(error: unknown): void { this.flash(errorMessage(error), true); }
 
   async start(): Promise<void> {
-    const opening = await openingConversation(this.deps.directory, this.deps.conversation);
-    const fresh = opening.fresh || this.deps.tab.running.fresh;
-    for (const [id, text] of Object.entries(this.deps.tab.running.drafts)) this.drafts.set(id, { input: this.composerInput(text), history: browsing([]) });
-    this.startingFresh = fresh;
-    this.switchTo(opening.conversation, "close");
-    this.startingFresh = false;
-    if (this.relaunching) return;
+    const asked = this.deps.conversation === null || await deleting(this.deps.conversation) ? null : await readConversation(this.deps.conversation);
+    const existing = asked ?? (await listConversations()).find(c => c.directory === this.deps.directory);
+    this.switchTo(existing ?? await createConversation(this.deps.directory, null), "close");
+    const fresh = existing === undefined;
     this.deps.terminal.onKey(key => { this.key(key).catch((error: unknown) => { this.failed(error); }); });
     this.deps.terminal.onResize(() => { this.draw(); });
     this.deps.terminal.onAction(action => { this.action(action); });
@@ -283,54 +271,30 @@ export class App {
 
   private shownTab(): string | null { return this.page === null ? null : this.tabs()[this.page.tab]?.id ?? null; }
 
-  private retitle(conversation: Conversation): void {
-    const { name, directory } = conversation;
-    const mode = tabMode(this.deps.tab.rex, this.deps.tab.running.name, this.tabFailed || this.tabPausedUntil > 0, name, directory);
-    switch (mode.kind) {
-      case "plain": this.deps.terminal.setTitle?.(tabTitle(name, directory), directory); return;
-      case "named": this.deps.terminal.setTitle?.("", directory); return;
-      case "relaunch": this.relaunch(conversation, mode.name); return;
-    }
+  private retitle(name: string, directory: string): void {
+    const hold = this.deps.tab;
+    if (hold === null || this.tabFailed) { this.deps.terminal.setTitle?.(tabTitle(name, directory), directory); return; }
+    this.deps.terminal.setTitle?.("", directory);
+    const wanted = tabName(name, directory);
+    if (this.handing > 0 || wanted === this.tabHeld) return;
+    this.tabHeld = wanted;
+    hold(wanted).then(held => { if (!held.ok) this.tabNameFailed(held.error); }, (error: unknown) => { this.tabNameFailed(errorMessage(error)); });
   }
 
-  private async holding<T>(run: () => Promise<T>): Promise<T> {
-    this.held += 1;
-    try { return await run(); } finally { this.held -= 1; }
-  }
-
-  private tabBlocked(): boolean { return this.held > 0 || this.modal !== null || this.signing !== null; }
-
-  private resumeTab(): void {
-    if (this.tabPausedUntil > 0 && this.deps.now() >= this.tabPausedUntil) {
-      this.tabPausedUntil = 0;
-      this.retitle(this.conversation);
-    }
-    const waiting = this.tabWaiting;
-    if (waiting === null || this.tabBlocked() || this.relaunching) return;
-    this.tabWaiting = null;
-    if (this.current?.conversation.id === waiting.id) this.retitle(this.current.conversation);
-  }
-
-  private relaunch(conversation: Conversation, name: string): void {
-    if (this.relaunching) return;
-    if (this.tabBlocked()) { this.tabWaiting = conversation; this.deps.terminal.setTitle?.(tabTitle(conversation.name, conversation.directory), conversation.directory); return; }
-    const done = this.deps.tab.relaunch({ id: conversation.id, name, fresh: this.startingFresh, drafts: this.unsent() });
-    if (done.ok) {
-      this.relaunching = true;
-      this.stop();
-      this.deps.exit(RELAUNCH_CODE);
-      return;
-    }
+  private tabNameFailed(error: string): void {
+    if (this.tabFailed) return;
     this.tabFailed = true;
-    this.retitle(conversation);
-    this.flash(`tab name: ${done.error}`, true);
+    this.retitle(this.conversation.name, this.conversation.directory);
+    this.flash(`tab name: ${error}`, true);
   }
 
-  private unsent(): Drafts {
-    const drafts: Drafts = {};
-    for (const [id, draft] of this.drafts) if (draft.input.value !== "") drafts[id] = draft.input.value;
-    if (this.current !== null && this.input.value !== "") drafts[this.current.conversation.id] = this.input.value;
-    return drafts;
+  private async handingOver(run: () => Promise<number>): Promise<number> {
+    this.handing += 1;
+    try { return await run(); } finally {
+      this.handing -= 1;
+      this.tabHeld = null;
+      if (this.handing === 0) this.retitle(this.conversation.name, this.conversation.directory);
+    }
   }
 
   private showTab(page: Page | null, id: string | null): void {
@@ -391,7 +355,7 @@ export class App {
     this.showTab(page, shown);
     this.page = page;
     this.render();
-    this.retitle(conversation);
+    this.retitle(conversation.name, conversation.directory);
     this.alerts.focus({ id: conversation.id, name: conversation.name });
     this.deps.terminal.scroll("end");
     this.draw();
@@ -487,7 +451,6 @@ export class App {
 
   private async pollOnce(): Promise<void> {
     if (this.quitting) return;
-    this.resumeTab();
     const id = this.conversation.id;
     const chat = this.opened;
     const left = (): boolean => this.current?.chat !== chat;
@@ -612,7 +575,7 @@ export class App {
     if (meta !== null) {
       const renamed = meta.name !== this.conversation.name;
       this.current = { conversation: meta, chat: this.opened };
-      if (renamed) this.retitle(meta);
+      if (renamed) this.retitle(meta.name, meta.directory);
     }
     this.alerts.configure(config.notifications, config.notificationChannel);
     this.model = subscription === null ? meta?.model ?? config.model : subscription.model ?? "Gemini default";
@@ -835,7 +798,7 @@ export class App {
     this.input.setValue("");
     if (text.length > 0) await this.remember(text);
     else this.history = browsing(this.history.entries);
-    if (text.startsWith("/")) { await this.holding(() => this.command(text)); return; }
+    if (text.startsWith("/")) { await this.command(text); return; }
     try { await say(this.conversation.id, text, this.images, delivery); }
     catch (error) { this.input.setValue(text); this.failed(error); return; }
     this.images = [];
@@ -1090,7 +1053,7 @@ export class App {
       stopAgents: conversation => this.deps.stopAgents(conversation),
       write,
       openBrowser: async url => { await this.deps.openUrl(url); },
-      handOver: async argv => ok(await this.holding(() => this.deps.terminal.handOver(argv, fallback.directory))),
+      handOver: async argv => ok(await this.handingOver(() => this.deps.terminal.handOver(argv, fallback.directory))),
       secret: async prompt => {
         const typed = await this.ask({ kind: "input", prompt, initial: "", secret: true });
         return typed === null ? fail("API key entry cancelled.") : ok(typed);
@@ -1369,7 +1332,7 @@ export class App {
 
   private async attach(plan: Attach): Promise<void> {
     if (plan.kind === "shown") { this.flash(plan.note); return; }
-    const code = await this.holding(() => this.deps.terminal.handOver(plan.argv, process.cwd()));
+    const code = await this.handingOver(() => this.deps.terminal.handOver(plan.argv, process.cwd()));
     this.render();
     this.flash(code === 0 ? "back from the window" : `the window exited ${code}`);
   }
@@ -1495,12 +1458,14 @@ async function openUrl(url: string): Promise<Result<null>> {
   } catch (error) { return fail(errorMessage(error)); }
 }
 
-export async function startTui(directory: string, conversation: string | null, tab: TabDeps): Promise<number> {
+export async function startTui(directory: string, conversation: string | null): Promise<number> {
   const { openTuiTerminal } = await import("./otui");
   const opened = openTuiTerminal();
   if (!opened.ok) { process.stderr.write(`orca: ${opened.error}\n`); return 1; }
   const terminal = opened.data;
+  const holder = inRex(process.env) ? tabHolder() : null;
   return new Promise<number>(resolve => {
+    const done = (code: number): void => { holder?.release(); resolve(code); };
     const app = new App({ terminal, directory, now: () => Date.now(),
       ensureDaemon: conversation => ensureDaemon(conversation, null),
       clipboard: async () => { const image = await readClipboardImage(); return image.ok ? ok(image.data.bytes) : image; },
@@ -1510,10 +1475,10 @@ export async function startTui(directory: string, conversation: string | null, t
       stopAgents,
       conversation,
       newTab: (argv, folder) => openInNewTab(argv, folder),
-      tab,
+      tab: holder === null ? null : name => holder.hold(name),
       open: async path => { await Bun.spawn(process.platform === "darwin" ? ["open", path] : ["xdg-open", path], { stdout: "ignore", stderr: "ignore" }).exited; },
-      exit: code => { terminal.released.then(() => { resolve(code); }, () => { resolve(code); }); } });
-    const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); resolve(1); };
+      exit: code => { terminal.released.then(() => { done(code); }, () => { done(code); }); } });
+    const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); done(1); };
     terminal.launched.then(launched => { if (!launched.ok) abandon(launched.error); }, (error: unknown) => { abandon(errorMessage(error)); });
     app.start().catch((error: unknown) => { abandon(errorMessage(error)); });
   });
