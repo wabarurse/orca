@@ -19,12 +19,7 @@ import { beginRun, held, listRuns, live, liveNow, newRun, pidPatch, readRun, run
 import { slug, workspaceFor } from "./worktree";
 import { z } from "zod";
 
-let ownCommand: string[] | null = null;
-
-export function useSelfCommand(command: string[] | null): void { ownCommand = command; }
-
 export function selfCommand(): string[] {
-  if (ownCommand !== null) return ownCommand;
   const forced = process.env.ORCA_SELF;
   if (forced !== undefined && forced.length > 0) {
     const json = parseJson(forced);
