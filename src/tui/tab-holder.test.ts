@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, openSync, closeSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, openSync, closeSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTestRenderer } from "@opentui/core/testing";
@@ -44,7 +44,7 @@ describe("the Rex tab name", () => {
   test("an empty title set before the renderer starts is still sent, so Rex drops the shell's title and shows its own name and folder", async () => {
     const titles: string[] = [];
     const raws: string[] = [];
-    const proc: Proc = { on: () => undefined, off: () => undefined, exit: () => undefined, stderr: { write: () => true }, quiet: () => undefined };
+    const proc: Proc = { on: () => undefined, off: () => undefined, exit: () => undefined, stderr: { write: () => true }, quiet: () => undefined, stop: () => undefined };
     const opened = openTuiTerminal(async () => {
       const setup = await createTestRenderer({ width: 40, height: 10 });
       setup.renderer.setTerminalTitle = (title: string): void => { titles.push(title); };
@@ -65,7 +65,10 @@ describe("the Rex tab name", () => {
     for (const [reason, lost] of cases) expect(lostTerminal(reason)).toBe(lost);
   });
 
-  test("the holder takes the terminal for each new name, keeps a live one, skips names already replaced, ends the old one and gives the terminal back on release", async () => {
+});
+
+describe("the tab holder", () => {
+  test("takes the terminal for each new name, keeps a live one, skips names already replaced, ends the old one and gives the terminal back on release", async () => {
     const { groups, seen } = fakeGroups(new Set([104]));
     const prunes: number[] = [];
     const holder = tabHolder({ folder: "/names", groups: () => ({ ok: true, data: groups }), file: files, prune: async () => { prunes.push(1); } });
@@ -90,6 +93,32 @@ describe("the Rex tab name", () => {
     expect(prunes).toEqual([1]);
   });
 
+  test("a pause (a handOver or a stop) waits for a hold in flight, which then neither spawns nor enters; the orca leaves the group and the resume brings back the last name", async () => {
+    const { groups, seen } = fakeGroups();
+    let release = (): void => undefined;
+    const made = new Promise<void>(resolve => { release = resolve; });
+    const slow: HolderFile = async (name, folder) => { if (name === ")\\ slow") await made; return { ok: true, data: join(folder, name) }; };
+    const holder = tabHolder({ folder: "/names", groups: () => ({ ok: true, data: groups }), file: slow, prune: async () => undefined });
+    expect((await holder.hold(")\\ one")).ok).toBe(true);
+    const flying = holder.hold(")\\ slow");
+    const paused = holder.pause();
+    release();
+    await paused;
+    expect(await flying).toEqual({ ok: true, data: null });
+    expect(seen.spawned).toEqual(["/names/)\\ one"]);
+    expect(seen.left).toBe(1);
+    expect((await holder.hold(")\\ while paused")).ok).toBe(true);
+    expect(seen.spawned).toEqual(["/names/)\\ one"]);
+    expect((await holder.resume()).ok).toBe(true);
+    expect(seen.spawned).toEqual(["/names/)\\ one", "/names/)\\ while paused"]);
+    await holder.pause();
+    expect(seen.left).toBe(2);
+    expect((await holder.resume()).ok).toBe(true);
+    expect(seen.spawned).toHaveLength(2);
+    expect(seen.entered).toEqual([101, 102, 102]);
+    holder.release();
+  });
+
   test("without process groups or a holder file the hold fails, so the app keeps the plain title", async () => {
     const none = tabHolder({ folder: "/names", groups: () => ({ ok: false, error: "no process groups on win32" }), file: files, prune: async () => undefined });
     expect(await none.hold(")\\ one")).toEqual({ ok: false, error: "no process groups on win32" });
@@ -100,7 +129,10 @@ describe("the Rex tab name", () => {
     expect(seen.spawned).toEqual([]);
   });
 
-  test("a holder file is a small runnable copy named after the chat, made once; it starts in its own process group and a non-terminal is refused", async () => {
+});
+
+describe("holder files", () => {
+  test("a holder file is a small runnable copy named after the chat, made once; it starts in its own process group, ignores a stop and a non-terminal is refused", async () => {
     const folder = join(mkdtempSync(join(tmpdir(), "orca-tab-holders-")), "tab-holders");
     const made = await holderFile(")\\ my chat", folder);
     if (!made.ok) throw new Error(made.error);
@@ -119,6 +151,9 @@ describe("the Rex tab name", () => {
       const group = Bun.spawnSync(["ps", "-o", "pgid=", "-p", String(pid.data)]).stdout.toString().trim();
       expect(group).toBe(String(pid.data));
       expect(native.data.alive(pid.data)).toBe(true);
+      process.kill(pid.data, "SIGTSTP");
+      await Bun.sleep(100);
+      expect(Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid.data)]).stdout.toString().trim()).not.toStartWith("T");
       expect(native.data.enter(pid.data)).toEqual({ ok: false, error: "orca is not in the terminal's foreground" });
       native.data.end(pid.data);
       for (let waited = 0; waited < 2000 && native.data.alive(pid.data); waited += 20) await Bun.sleep(20);
@@ -126,12 +161,16 @@ describe("the Rex tab name", () => {
     } finally { closeSync(sink); }
   });
 
-  test("pruning drops the old relaunch clones, stale staged copies and names unused for 30 days, and keeps the rest", async () => {
+  test("pruning drops the old relaunch clones no running orca owns, stale staged copies and names unused for 30 days, and keeps the rest", async () => {
     const root = mkdtempSync(join(tmpdir(), "orca-tab-prune-"));
     const folder = join(root, "tab-holders");
     const legacy = join(root, "tab-names");
-    mkdirSync(join(legacy, "157858002-1"), { recursive: true });
-    writeFileSync(join(legacy, "157858002-1", ")\\ old"), "clone");
+    for (const [shelf, owner] of [["157858002-1", 11], ["157858002-2", 22]] as const) {
+      mkdirSync(join(legacy, shelf), { recursive: true });
+      writeFileSync(join(legacy, shelf, ")\\ old"), "clone");
+      writeFileSync(join(legacy, shelf, `.owner-${owner}`), "");
+    }
+    writeFileSync(join(legacy, ".handoff-1-2.json"), "{}");
     mkdirSync(folder);
     const now = Date.now();
     const at = (name: string, age: number): void => { writeFileSync(join(folder, name), ""); utimesSync(join(folder, name), new Date(now - age), new Date(now - age)); };
@@ -139,8 +178,8 @@ describe("the Rex tab name", () => {
     at(")\\ stale", 31 * DAY);
     at(".staged-1-2", 2 * DAY);
     at(".staged-3-4", 1000);
-    await pruneHolders(now, folder, legacy);
-    expect(existsSync(legacy)).toBe(false);
+    await pruneHolders(now, folder, legacy, pid => pid === 22);
+    expect(readdirSync(legacy).sort()).toEqual([".handoff-1-2.json", "157858002-2"]);
     expect(readdirSync(folder).sort()).toEqual([")\\ fresh", ".staged-3-4"].sort());
   });
 });

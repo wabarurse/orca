@@ -30,7 +30,7 @@ const launchNative: Launch = async config => {
 
 type Event = "SIGTERM" | "SIGHUP" | "uncaughtException";
 type Listener = (reason: unknown) => void;
-export type Proc = { on: (event: Event, listener: Listener) => unknown; off: (event: Event, listener: Listener) => unknown; exit: (code: number) => void; stderr: { write: (text: string) => unknown }; quiet: () => void };
+export type Proc = { on: (event: Event, listener: Listener) => unknown; off: (event: Event, listener: Listener) => unknown; exit: (code: number) => void; stderr: { write: (text: string) => unknown }; quiet: () => void; stop: () => void };
 
 const realProc: Proc = {
   on: (event, listener) => process.on(event, listener),
@@ -38,6 +38,7 @@ const realProc: Proc = {
   exit: code => { process.exit(code); },
   stderr: process.stderr,
   quiet: silenceStderr,
+  stop: () => { process.kill(process.pid, "SIGSTOP"); },
 };
 
 const HEX = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i;
@@ -74,6 +75,7 @@ class OpenTuiTerminal implements PaintingTerminal {
   private latest: screens.Screen | null = null;
   private title = "";
   private titled = false;
+  private suspends = 0;
   private directory = "";
   private readonly keyHandlers: ((key: Key) => void)[] = [];
   private readonly resizeHandlers: (() => void)[] = [];
@@ -136,14 +138,22 @@ class OpenTuiTerminal implements PaintingTerminal {
   }
 
   async handOver(argv: string[], directory: string): Promise<number> {
-    const renderer = this.live?.renderer ?? null;
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "TMUX" && key !== "TMUX_PANE"));
+    return this.suspended(() => Bun.spawn(argv, { cwd: directory, stdin: "inherit", stdout: "inherit", stderr: "inherit", env }).exited);
+  }
+
+  async stopSelf(): Promise<void> {
+    await this.suspended(async () => { this.proc.stop(); });
+  }
+
+  private async suspended<T>(run: () => Promise<T>): Promise<T> {
+    const renderer = this.suspends === 0 ? this.live?.renderer ?? null : null;
+    this.suspends += 1;
     if (renderer !== null) await renderer.suspend();
-    try {
-      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "TMUX" && key !== "TMUX_PANE"));
-      return await Bun.spawn(argv, { cwd: directory, stdin: "inherit", stdout: "inherit", stderr: "inherit", env }).exited;
-    } finally {
+    try { return await run(); } finally {
+      this.suspends -= 1;
       if (renderer !== null) await renderer.resume();
-      if (this.latest !== null) this.live?.display.show(this.latest);
+      if (renderer !== null && this.latest !== null) this.live?.display.show(this.latest);
     }
   }
 
