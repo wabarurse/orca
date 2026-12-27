@@ -104,6 +104,9 @@ describe("the plugin host", () => {
     expect((await runPluginCommand(c.id, "example-host", "drop", "n1", frontend)).ok).toBe(true);
     expect((await runPluginCommand(c.id, "example-host", "add", "", frontend)).ok).toBe(true);
     expect(asked).toEqual([{ kind: "confirm", question: "drop note n1?" }, { kind: "note", text: "dropped n1" }, { kind: "input", prompt: "note", initial: "" }, { kind: "note", text: "noted n1" }]);
+    asked.length = 0;
+    expect((await runPluginCommand(c.id, "example-host", "where", "", frontend)).ok).toBe(true);
+    expect(asked).toEqual([{ kind: "attach", attach: { kind: "shown", note: "agents run in plain; tmux is off" } }, { kind: "note", text: "shown" }]);
 
     await until(() => beat(c.id).length > 0, "the timer");
     await stopHost(c.id);

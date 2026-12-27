@@ -57,6 +57,12 @@ export const activate: Activate<ExampleHostContract> = async host => {
     if (body === null || body.length === 0) return { ok: false, error: "nothing to note" };
     return { ok: true, data: `noted ${(await add(body, "user")).id}` };
   });
+  host.command("where", async (_args, ui) => {
+    const runner = await host.runner();
+    const tmux = await host.runnerNamed("tmux");
+    await ui.attach({ kind: "shown", note: `agents run in ${runner.name}; tmux is ${tmux === null ? "off" : "on"}` });
+    return { ok: true, data: "shown" };
+  });
   host.tab("notes", {
     rows: async () => (await read()).map(n => ({ id: n.id, name: n.text, status: n.by, info: n.at.slice(0, 16), tone: "normal" })),
     details: async id => { const note = (await read()).find(n => n.id === id); return note === undefined ? [] : [{ title: "Note", lines: [note.text, `by ${note.by} at ${note.at}`] }]; },

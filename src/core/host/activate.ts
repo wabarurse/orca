@@ -142,6 +142,8 @@ export async function manifestPlugin(dir: string, manifest: Manifest, source: Pl
     notify: text => env.background(name).notify(text),
     tell: (agent, text) => env.background(name).tell(agent, text),
     agents: () => env.background(name).agents(),
+    runner: () => env.background(name).links.runner(),
+    runnerNamed: runner => env.background(name).links.runnerNamed(runner),
   };
 
   let timersOn: (() => boolean) | null = null;
@@ -201,7 +203,7 @@ export async function manifestPlugin(dir: string, manifest: Manifest, source: Pl
     const values: Record<string, unknown> = Object.fromEntries(command.args.map((arg, i) => [arg.name, args[i] ?? ""]));
     return ui.confirm(fillTemplate(command.confirm, values) ?? command.confirm);
   };
-  const frontend = (ui: UiHost): Ui => ({ confirm: question => ui.confirm(question), pick: (title, options) => ui.pick(title, options), input: (prompt, initial) => ui.input(prompt, initial) });
+  const frontend = (ui: UiHost): Ui => ({ confirm: question => ui.confirm(question), pick: (title, options) => ui.pick(title, options), input: (prompt, initial) => ui.input(prompt, initial), attach: plan => ui.attach(plan) });
   const runCommand = async (command: ManifestCommand, args: string[], ui: UiHost): Promise<void> => {
     await active();
     const run = registered.commands.get(command.name);

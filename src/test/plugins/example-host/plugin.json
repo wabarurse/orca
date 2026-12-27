@@ -34,7 +34,8 @@
     "hears": ["core/agent.reported"],
     "commands": [
       { "name": "drop", "description": "drop a note by id", "args": [{ "name": "id", "type": "string" }], "confirm": "drop note {id}?" },
-      { "name": "add", "description": "add a note: /example-host add <text>", "args": [{ "name": "text", "type": "rest" }] }
+      { "name": "add", "description": "add a note: /example-host add <text>", "args": [{ "name": "text", "type": "rest" }] },
+      { "name": "where", "description": "show which runner starts agents here" }
     ],
     "tabs": [{ "id": "notes", "title": "Notes", "chord": null, "actions": [{ "key": "d", "label": "drop", "command": "drop", "args": ["{row}"] }] }],
     "status": [{ "id": "notes", "one": "{n} note", "many": "{n} notes" }],

@@ -84,7 +84,11 @@ export const activate: Activate<NotesContract> = async host => {
   one item for the manifest's fold. Views are stored next to the transcript by the host.
 - Commands: `/notes drop n1` (or `/drop n1`) in the TUI and `orca notes drop n1 [--conversation id] [--yes]` from the
   shell send the same request. `ui.confirm/pick/input` reach whichever frontend asked (TUI dialog, TTY prompt,
-  `--yes`).
+  `--yes`). `ui.attach(plan)` shows a terminal or a runner's window (a `runner.attach` answer) in that frontend.
+- `host.notify(text)` writes the orchestrator's inbox, `host.tell(agent, text)` an agent's, and `host.agents()` lists
+  the conversation's agents. `host.runner()` is the runner `/mux` chose (plain when none), `host.runnerNamed(name)` an
+  enabled runner plugin's runner or `null`: start a command in its window with `runner.start(launch)`, then `alive`,
+  `stop` and `attach` it by the launch's `agent` label.
 - Handlers get 30 s; a `tool.before` handler that throws or times out blocks the call. When the host is down (it
   crashed and cannot start) `tool.before` hooks block (fail closed), `tool.after` passes the result with a notice and
   plugin tools answer `plugin host unavailable: …`.
