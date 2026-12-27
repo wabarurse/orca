@@ -10,7 +10,7 @@ import { queueEvent } from "../events";
 import { tryStorageLock } from "../lock";
 import { CORE_EVENTS } from "../plugins/core-events";
 import { enabledNames } from "../plugins/enable";
-import { approvalProblem, availablePlugins, builtinsRevision, manifestFolders, pluginHash, pluginRoots, type PluginProblem } from "../plugins/loader";
+import { approvalOf, availablePlugins, builtinsRevision, manifestFolders, pluginHash, pluginRoots, type PluginProblem } from "../plugins/loader";
 import { backgroundContext } from "../plugins/context";
 import type { Attach, BackgroundContext, Links, PluginContext, Runner, UiHost } from "../plugins/types";
 import { plainRunner } from "../runner/plain";
@@ -150,11 +150,12 @@ export class PluginHost {
         const dir = join(root, name);
         if (this.plugins.has(name)) continue;
         if (found.some(p => p.name === name) || legacy.plugins.has(name)) { problems.push({ name, dir, problem: `a plugin named ${name} is already loaded` }); continue; }
-        const unapproved = source === "user" ? await approvalProblem(name, dir, config.approved) : null;
+        const hash = await pluginHash(dir);
+        const unapproved = source === "user" ? approvalOf(name, hash, config.approved) : null;
         if (unapproved !== null) { problems.push({ name, dir, problem: unapproved }); continue; }
         const manifest = await readManifest(dir, name);
         if (!manifest.ok) { problems.push({ name, dir, problem: manifest.error }); continue; }
-        found.push(await manifestPlugin(dir, manifest.data, source, await pluginHash(dir), this.env()));
+        found.push(await manifestPlugin(dir, manifest.data, source, hash, this.env()));
       }
     }
     this.problems = problems.filter(problem => !this.plugins.has(problem.name));

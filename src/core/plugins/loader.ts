@@ -226,7 +226,11 @@ export async function pluginRoots(directory: string | null, trusted: boolean): P
 }
 
 export async function approvalProblem(name: string, dir: string, approved: string[]): Promise<string | null> {
-  if (approved.includes(`${name}@${await pluginHash(dir)}`)) return null;
+  return approvalOf(name, await pluginHash(dir), approved);
+}
+
+export function approvalOf(name: string, hash: string, approved: string[]): string | null {
+  if (approved.includes(`${name}@${hash}`)) return null;
   const changed = approved.some(pin => pin.startsWith(`${name}@`));
   return changed ? `not approved (changed): run orca plugin update ${name}` : `not approved (new): run orca plugin enable ${name}`;
 }
