@@ -8,7 +8,7 @@ export type TraceContext = { conversation: string | null; agent: string | null; 
 export type TraceParent = { traceId: string; parentSpanId: string };
 export const NO_TRACE: TraceContext = { conversation: null, agent: null, bubble: null, traceId: null, parentSpanId: null };
 
-type ModelCall = { spanId: string; firstToken: number | null; cacheTtl: string | null; retries: number; pending: Promise<void>[] };
+type ModelCall = { spanId: string; firstToken: number | null; cacheTtl: string | null; retries: number; pending: Promise<void>[]; onFirst: (() => void) | null };
 type Scope = { trace: TraceContext; call: ModelCall | null };
 
 const scope = new AsyncLocalStorage<Scope>();
@@ -16,18 +16,30 @@ const scope = new AsyncLocalStorage<Scope>();
 export const currentTrace = (): TraceContext => scope.getStore()?.trace ?? NO_TRACE;
 export const traceScope = <T>(trace: TraceContext, action: () => Promise<T>): Promise<T> => scope.run({ trace, call: null }, action);
 
-export type CallTrace = { firstToken: () => void; cacheTtl: (ttl: string | null) => void };
+export const streamScope = <T>(onFirst: () => void, action: () => Promise<T>): Promise<T> =>
+  scope.run({ trace: NO_TRACE, call: { spanId: "", firstToken: null, cacheTtl: null, retries: 0, pending: [], onFirst } }, action);
+
+export type CallTrace = { firstToken: () => void; cacheTtl: (ttl: string | null) => void; retry: (provider: string, event: unknown) => void };
 
 export function callTrace(): CallTrace {
-  const call = scope.getStore()?.call ?? null;
+  const current = scope.getStore();
+  const call = current?.call ?? null;
   return {
-    firstToken() { if (call !== null && call.firstToken === null) call.firstToken = performance.now(); },
+    retry(provider, event) { retryIn(current, provider, event); },
+    firstToken() {
+      if (call === null || call.firstToken !== null) return;
+      call.firstToken = performance.now();
+      call.onFirst?.();
+    },
     cacheTtl(ttl) { if (call !== null) call.cacheTtl = ttl; },
   };
 }
 
 export function recordRetry(provider: string, event: unknown): void {
-  const current = scope.getStore();
+  retryIn(scope.getStore(), provider, event);
+}
+
+function retryIn(current: Scope | undefined, provider: string, event: unknown): void {
   const trace = current?.trace ?? NO_TRACE, call = current?.call ?? null;
   if (call !== null) call.retries++;
   const saved = traceEvent({ kind: "retry", ...trace, spanId: null, parentSpanId: call?.spanId ?? trace.parentSpanId, provider, event });
@@ -81,7 +93,7 @@ export function metered(provider: Provider): Provider {
     } } : {}),
     complete(request) {
       const started = performance.now(), trace = currentTrace();
-      const call: ModelCall = { spanId: request.trace?.spanId ?? crypto.randomUUID(), firstToken: null, cacheTtl: null, retries: 0, pending: [] };
+      const call: ModelCall = { spanId: request.trace?.spanId ?? crypto.randomUUID(), firstToken: null, cacheTtl: null, retries: 0, pending: [], onFirst: null };
       const line = { ...base(request, request.trace?.purpose ?? null, call.spanId), ...EMPTY };
       const timing = () => {
         const durationMs = Math.round(performance.now() - started);

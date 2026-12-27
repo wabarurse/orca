@@ -5,7 +5,8 @@ import { markSeen, saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { configuredProfile, DEFAULT_PROFILE } from "../api/auth";
-import { contextWindow, providerFor } from "../api/model";
+import { contextWindow } from "../api/model";
+import { providerOf } from "../core/providers";
 import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
 import { createConversation, deleting, listConversations, markDeleting, readConversation, type Conversation } from "../core/conversations";
 import { daemonPid, readStatus, type DaemonStatus } from "../core/daemon/channel";
@@ -599,7 +600,7 @@ export class App {
     this.bubbleName = bubbleName;
     this.noBubble = meta?.noBubble === true;
     if (subscription === null || profiles === null) {
-      const name = providerFor(this.model), profile = configuredProfile(config, name);
+      const name = await providerOf(this.conversation.id, this.model), profile = configuredProfile(config, name);
       this.account = `${name}:${profile.length > 0 ? profile : "default"}`;
     } else {
       const status = profiles.selected === subscription.profile ? "" : profiles.profiles.includes(subscription.profile) ? " (inactive)" : " (signed out)";
@@ -672,7 +673,7 @@ export class App {
   private learn(model: string): void {
     if (this.learning.has(model)) return;
     this.learning.add(model);
-    learnModel(model).then(learned => { if (learned) this.draw(); }, () => undefined);
+    learnModel(this.conversation.id, model).then(learned => { if (learned) this.draw(); }, () => undefined);
   }
 
   private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.draw(); }

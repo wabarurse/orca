@@ -12,8 +12,8 @@ import { bindHost, HelloRecord, STARTED, type PluginHost, type Serving } from ".
 import { hostLock, socketFile, socketPathFile, startingLock } from "./where";
 
 export type Frontend = (ask: UiAsk) => Promise<unknown>;
-export type CallOptions = { frontend: Frontend | null; signal: AbortSignal | null; repeat: boolean };
-const NO_OPTIONS: CallOptions = { frontend: null, signal: null, repeat: false };
+export type CallOptions = { frontend: Frontend | null; signal: AbortSignal | null; repeat: boolean; stream: ((data: unknown) => void) | null };
+const NO_OPTIONS: CallOptions = { frontend: null, signal: null, repeat: false, stream: null };
 
 export const HOST_LIMITS = { pollMs: 10, startMs: 120_000, retryMs: 3000, quickMs: 45_000, slowMs: 120_000, stopMs: 2000, cancelMs: 3000, pulseMs: 5000, misses: 6 };
 
@@ -29,7 +29,7 @@ export function outdated(host: { build: string; started: number }, client: { bui
   return host.build !== client.build && host.started < client.started;
 }
 
-type Pending = { resolve: (result: Result<unknown>) => void; frontend: Frontend | null };
+type Pending = { resolve: (result: Result<unknown>) => void; frontend: Frontend | null; stream: ((data: unknown) => void) | null };
 
 class Connection {
   private readonly socket: Socket;
@@ -95,6 +95,11 @@ class Connection {
     const parsed = raw.ok ? HostMessage.safeParse(raw.data) : null;
     if (parsed === null || !parsed.success) return;
     const message = parsed.data;
+    if (message.kind === "stream") {
+      const stream = this.pending.get(message.of)?.stream ?? null;
+      if (stream !== null) { try { stream(message.data); } catch {} }
+      return;
+    }
     if (message.kind === "ui") {
       const frontend = this.pending.get(message.of)?.frontend ?? null;
       const answer = frontend === null ? Promise.resolve(null) : frontend(message.ask);
@@ -126,7 +131,7 @@ class Connection {
       };
       if (limitMs !== null) timers.push(setTimeout(() => { this.write({ kind: "cancel", of: id }); settle(fail(`plugin host did not answer ${method} within ${seconds(limitMs)}`)); }, limitMs));
       signal?.addEventListener("abort", abort, { once: true });
-      this.pending.set(id, { resolve: settle, frontend: options.frontend });
+      this.pending.set(id, { resolve: settle, frontend: options.frontend, stream: options.stream });
       this.write({ kind: "call", id, method, params: json.data });
       if (signal !== null && signal.aborted) abort();
       this.watch();

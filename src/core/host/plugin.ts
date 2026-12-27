@@ -6,6 +6,7 @@ import type { BackgroundContext, BeforeToolResult, LinkContext, PluginContext, R
 import type { PluginSource } from "../plugins/loader";
 import { ManifestRecord, type Manifest } from "./manifest";
 import type { Part } from "./api";
+import type { ProviderIo, ProviderOp } from "./provider";
 
 export type ToolOutcomeView = { label: string | null; summary: string | null; failed: boolean; fold: string[] };
 export type ToolRun = { content: ToolResult; ok: boolean | null; view: ToolOutcomeView | null };
@@ -41,6 +42,7 @@ export type HostPlugin = {
   check: (event: string, payload: unknown) => Result<unknown> | null;
   box: (event: string, payload: unknown) => BoxData | null;
   service: (name: string, input: unknown, ctx: LinkContext) => Promise<Result<unknown>>;
+  provider: (name: string, op: ProviderOp, params: unknown, io: ProviderIo) => Promise<unknown>;
   start: (ctx: BackgroundContext, log: (text: string) => void, on: () => boolean) => Promise<void>;
   lifecycle: (which: "stop" | "remove", ctx: BackgroundContext) => Promise<void>;
   dispose: () => Promise<void>;

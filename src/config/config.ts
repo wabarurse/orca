@@ -9,9 +9,7 @@ export type Config = {
   model: string;
   account: string;
   openaiAccount: string;
-  openrouterAccount: string;
-  ollamaAccount: string;
-  externalAccount: string;
+  providerAccounts: Record<string, string>;
   anthropicPromptCache: boolean;
   smallSummaries: boolean;
   toolConcurrency: number;
@@ -29,9 +27,7 @@ export const defaults: Config = {
   model: "claude-sonnet-5-5",
   account: "",
   openaiAccount: "",
-  openrouterAccount: "",
-  ollamaAccount: "",
-  externalAccount: "",
+  providerAccounts: {},
   anthropicPromptCache: true,
   smallSummaries: true,
   toolConcurrency: 4,
@@ -54,14 +50,27 @@ const integer = (value: unknown, min: number, max: number, fallback: number): nu
 const text = (value: unknown, fallback: string): string => typeof value === "string" ? value : fallback;
 const flag = (value: unknown, fallback: boolean): boolean => typeof value === "boolean" ? value : fallback;
 
+const PROVIDER_ACCOUNT = /^([a-z][a-z0-9-]{0,39})Account$/;
+const NATIVE_ACCOUNTS = new Set(["account", "openaiAccount"]);
+
+function providerAccounts(raw: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const name = PROVIDER_ACCOUNT.exec(key)?.[1];
+    if (name !== undefined && !NATIVE_ACCOUNTS.has(key) && typeof value === "string") out[name] = value;
+  }
+  return out;
+}
+
+const accountKeys = (accounts: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(accounts).map(([name, profile]) => [`${name}Account`, profile]));
+
 export function parseConfig(raw: Record<string, unknown>): Config {
   return {
     model: text(raw.model, defaults.model),
     account: text(raw.account, defaults.account),
     openaiAccount: text(raw.openaiAccount, defaults.openaiAccount),
-    openrouterAccount: text(raw.openrouterAccount, defaults.openrouterAccount),
-    ollamaAccount: text(raw.ollamaAccount, defaults.ollamaAccount),
-    externalAccount: text(raw.externalAccount, defaults.externalAccount),
+    providerAccounts: providerAccounts(raw),
     anthropicPromptCache: flag(raw.anthropicPromptCache, defaults.anthropicPromptCache),
     smallSummaries: flag(raw.smallSummaries, defaults.smallSummaries),
     toolConcurrency: integer(raw.toolConcurrency, 1, 32, defaults.toolConcurrency),
@@ -99,9 +108,11 @@ export async function loadConfig(): Promise<Config> {
 
 export async function saveConfig(patch: Partial<Config>): Promise<Config> {
   const table = await readConfigTable();
-  const next = { ...configOf(table), ...patch };
+  const current = configOf(table);
+  const next = { ...current, ...patch, providerAccounts: { ...current.providerAccounts, ...patch.providerAccounts } };
   await mkdir(dirname(paths.config), { recursive: true, mode: 0o700 });
   if (!table.ok) await copyFile(paths.config, `${paths.config}.invalid`);
-  await Bun.write(paths.config, Bun.TOML.stringify({ ...(table.ok ? table.data : {}), ...next }));
+  const { providerAccounts: accounts, ...plain } = next;
+  await Bun.write(paths.config, Bun.TOML.stringify({ ...(table.ok ? table.data : {}), ...plain, ...accountKeys(accounts) }));
   return next;
 }

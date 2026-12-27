@@ -22,7 +22,7 @@ import { openTranscript } from "../core/transcript";
 import { setTrust } from "../core/trust";
 import { markSeen, readSeen } from "../core/viewer";
 import { tempHome } from "../test/home";
-import { fakeOllama } from "../test/ollama";
+import { fakeExternal, installExampleHost } from "../test/external";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
 import type { NewEntry } from "../core/types";
 import { agentRows, type AgentRun, type Clock } from "./agents";
@@ -429,22 +429,22 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       ));
       try {
         const t = await app(home.path());
-        await t.command("/login openrouter work --key");
-        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
+        await t.command("/login openai work --key");
+        expect(await t.shows("API key for openai:work")).toContain("API key for openai:work");
         expect(keyLogRedacted()).toBe(true);
-        await t.type("sk-or-typed");
+        await t.type("sk-typed");
         await t.press({ name: "paste", text: "-pasted" });
-        const hidden = await t.shows("•".repeat(18));
-        expect(hidden).toContain("•".repeat(18));
-        expect(hidden).not.toContain("sk-or-typed");
+        const hidden = await t.shows("•".repeat(15));
+        expect(hidden).toContain("•".repeat(15));
+        expect(hidden).not.toContain("sk-typed");
         expect(hidden).not.toContain("pasted");
         await t.press({ name: "enter" });
-        expect(await t.shows("rejected")).toContain("/login: OpenRouter rejected this API key; nothing was saved.");
+        expect(await t.shows("rejected")).toContain("/login: OpenAI rejected this API key; nothing was saved.");
         expect(keyLogRedacted()).toBe(false);
-        expect(sent).toEqual(["https://openrouter.ai/api/v1/key Bearer sk-or-typed-pasted"]);
+        expect(sent).toEqual(["https://api.openai.com/v1/models Bearer sk-typed-pasted"]);
         const logged = readFileSync(log, "utf8");
         expect(logged).toContain("modal=input");
-        expect(logged).not.toContain("sk-or");
+        expect(logged).not.toContain("sk-typed");
         expect(logged).not.toContain("pasted");
         t.app.stop();
       } finally {
@@ -453,147 +453,101 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       }
     });
 
-    test("logging in to OpenRouter switches the chat to an OpenRouter model and the header to openrouter:<name>", async () => {
-      const directory = mkdtempSync(join(home.path(), "openrouter-ui-"));
-      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
-        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
-          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
-            { id: "acme/fresh:free", supported_parameters: ["tools"] },
-            { id: "anthropic/claude-sonnet-4.5", context_length: 200000, supported_parameters: ["tools"] },
-          ] });
-          return new Response("unexpected", { status: 500 });
-        }, { preconnect: fetch.preconnect },
-      ));
+    test("logging in to a plugin provider switches the chat to one of its models and the header to <provider>:<name>", async () => {
+      await installExampleHost();
+      const directory = mkdtempSync(join(home.path(), "echo-ui-"));
+      const server = fakeExternal([{ id: "qwen3-coder", extra: { meta: { n_ctx: 200000 } } }], { key: "sk-ui", props: null, replies: [] });
       try {
         const t = await app(directory);
         expect(t.header()).toContain("anthropic:default · claude-sonnet-5-5");
-        await t.command("/login openrouter work --key");
-        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
-        await t.press({ name: "paste", text: "sk-or-ui" }, { name: "enter" });
-        expect((await t.shows("the model changed")).replace(/\s+/g, " ")).toContain("using openrouter:work; the model changed from claude-sonnet-5-5 to anthropic/claude-sonnet-4.5");
-        expect(t.header()).toContain("openrouter:work · anthropic/claude-sonnet-4.5");
-        t.app.stop();
-      } finally {
-        mock.mockRestore();
-        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
-        await saveConfig({ openrouterAccount: "" });
-      }
-    });
-
-    test("/login openrouter --key without a name saves openrouter:default; in the /login picker a blank account name means default too", async () => {
-      const directory = mkdtempSync(join(home.path(), "login-default-"));
-      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
-        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
-          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [{ id: "anthropic/claude-sonnet-4.5", context_length: 200000, supported_parameters: ["tools"] }] });
-          return new Response("unexpected", { status: 500 });
-        }, { preconnect: fetch.preconnect },
-      ));
-      try {
-        const t = await app(directory);
-        await t.command("/login openrouter --key");
-        expect(await t.shows("API key for openrouter:default")).toContain("API key for openrouter:default");
-        await t.press({ name: "paste", text: "sk-or-one" }, { name: "enter" });
-        expect(await t.shows("the model changed")).toContain("using openrouter:default");
-        expect(t.header()).toContain("openrouter:default · anthropic/claude-sonnet-4.5");
-        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "openrouter", "default.json"), "utf8")).toContain("sk-or-one");
-
-        await t.command("/login");
-        expect(await t.shows("sign in   (/login <provider> [name])")).toContain("❯ anthropic");
-        await t.type("openrouter api");
-        await t.press({ name: "enter" });
-        expect(await t.shows("Account name for openrouter (API key) [default]:")).toContain("Account name for openrouter (API key) [default]:");
-        await t.press({ name: "enter" });
-        expect(await t.shows("API key for openrouter:default")).toContain("API key for openrouter:default");
-        await t.press({ name: "paste", text: "sk-or-two" }, { name: "enter" });
-        expect(await t.shows("using openrouter:default")).toContain("using openrouter:default");
-        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "openrouter", "default.json"), "utf8")).toContain("sk-or-two");
-        t.app.stop();
-      } finally {
-        mock.mockRestore();
-        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
-        await saveConfig({ openrouterAccount: "" });
-      }
-    });
-
-    test("/login ollama from the picker asks for a name and the server address (localhost prefilled), switches the chat to an installed model and the header to ollama:<name>", async () => {
-      const directory = mkdtempSync(join(home.path(), "ollama-ui-"));
-      const server = fakeOllama([{ name: "qwen3:8b", capabilities: ["completion", "tools"], numCtx: null, maximum: 40960, loaded: 65536 }], []);
-      try {
-        const t = await app(directory);
-        await t.command("/login");
-        expect(await t.shows("sign in   (/login <provider> [name])")).toContain("❯ anthropic");
-        await t.type("ollama");
-        await t.press({ name: "enter" });
-        expect(await t.shows("Account name for ollama [default]:")).toContain("Account name for ollama [default]:");
-        await t.type("home");
-        await t.press({ name: "enter" });
-        expect(await t.shows("Ollama server address for ollama:home: http://localhost:11434")).toContain("Ollama server address for ollama:home: http://localhost:11434");
-        await t.press({ name: "u", ctrl: true }, { name: "paste", text: server.url }, { name: "enter" });
-        expect((await t.shows("the model changed")).replace(/\s+/g, " ")).toContain("using ollama:home; the model changed from claude-sonnet-5-5 to ollama:qwen3:8b");
-        expect(t.header()).toContain("ollama:home · ollama:qwen3:8b");
-        expect(server.requests.map(request => request.path)).toContain("/api/tags");
+        await t.command(`/login echo work --url ${server.url}/v1 --key`);
+        expect(await t.shows("API key for echo:work")).toContain("API key for echo:work");
+        await t.press({ name: "paste", text: "sk-ui" }, { name: "enter" });
+        expect((await t.shows("the model changed")).replace(/\s+/g, " ")).toContain("using echo:work; the model changed from claude-sonnet-5-5 to echo:qwen3-coder");
+        expect(t.header()).toContain("echo:work · echo:qwen3-coder");
         t.app.stop();
       } finally {
         await server.stop();
-        rmSync(join(paths.runtime, "auth", "api-keys", "ollama"), { recursive: true, force: true });
-        await saveConfig({ ollamaAccount: "" });
+        rmSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true, force: true });
+        await saveConfig({ providerAccounts: { echo: "" } });
+      }
+    });
+
+    test("/login <provider> without a name saves <provider>:default; in the /login picker a blank account name means default too, and the address is asked", async () => {
+      await installExampleHost();
+      const directory = mkdtempSync(join(home.path(), "login-default-"));
+      const server = fakeExternal([{ id: "qwen3-coder", extra: {} }], { key: null, props: null, replies: [] });
+      try {
+        const t = await app(directory);
+        await t.command(`/login echo --url ${server.url}/v1 --key`);
+        expect(await t.shows("API key for echo:default")).toContain("API key for echo:default");
+        await t.press({ name: "paste", text: "sk-one" }, { name: "enter" });
+        expect(await t.shows("the model changed")).toContain("using echo:default");
+        expect(t.header()).toContain("echo:default · echo:qwen3-coder");
+        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "echo", "default.json"), "utf8")).toContain("sk-one");
+
+        await t.command("/login");
+        expect(await t.shows("sign in   (/login <provider> [name])")).toContain("❯ anthropic");
+        await t.type("echo api");
+        await t.press({ name: "enter" });
+        expect(await t.shows("Account name for echo (API key) [default]:")).toContain("Account name for echo (API key) [default]:");
+        await t.press({ name: "enter" });
+        expect(await t.shows("echo server address for echo:default")).toContain("echo server address for echo:default (for example http://localhost:8080/v1):");
+        await t.press({ name: "paste", text: `${server.url}/v1` }, { name: "enter" });
+        expect(await t.shows("API key for echo:default")).toContain("API key for echo:default");
+        await t.press({ name: "paste", text: "sk-two" }, { name: "enter" });
+        expect(await t.shows("using echo:default")).toContain("using echo:default");
+        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "echo", "default.json"), "utf8")).toContain("sk-two");
+        t.app.stop();
+      } finally {
+        await server.stop();
+        rmSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true, force: true });
+        await saveConfig({ providerAccounts: { echo: "" } });
       }
     });
 
     test("a chat picker turns the composer into a / search bar: typing filters the options live, arrows move through the matches, Enter picks the original option and the › prompt returns", async () => {
+      await installExampleHost();
       const directory = mkdtempSync(join(home.path(), "picker-search-"));
       const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-opus-4.5", "openai/gpt-5", "openai/gpt-5-mini", "google/gemini-2.5-pro", "meta/llama-4", "jkl/kimi-k2", "qwen/qwen3-coder", "x/grok-4", "mistral/devstral"];
-      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
-        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
-          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: models.map(id => ({ id, context_length: 200000, supported_parameters: ["tools"] })) });
-          return new Response("unexpected", { status: 500 });
-        }, { preconnect: fetch.preconnect },
-      ));
+      const server = fakeExternal(models.map(id => ({ id, extra: { meta: { n_ctx: 200000 } } })), { key: null, props: null, replies: [] });
       const composer = (t: Awaited<ReturnType<typeof app>>): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.filter(line => line.includes("│")).join("\n")) : ""; };
       const options = (t: Awaited<ReturnType<typeof app>>): string[] => { const screen = t.screen(); return screen?.kind === "chat" ? screen.footer.map(line => Bun.stripANSI(line)).filter(line => /^(❯| ) /.test(line)).map(line => line.trimEnd()) : []; };
       try {
         const t = await app(directory);
-        await t.command("/login openrouter work --key");
-        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
-        await t.press({ name: "paste", text: "sk-or-ui" }, { name: "enter" });
-        expect(await t.shows("the model changed")).toContain("openrouter:work");
+        await t.command(`/login echo work --url ${server.url}/v1`);
+        expect(await t.shows("the model changed")).toContain("echo:work");
         expect(composer(t)).toContain("› ");
 
         await t.command("/model");
-        expect(await t.shows("openai/gpt-5-mini")).toContain("↑↓ enter   esc cancels");
+        expect(await t.shows("echo:openai/gpt-5-mini")).toContain("↑↓ enter   esc cancels");
         expect(composer(t)).toContain("/ type to filter");
         expect(composer(t)).not.toContain("› ");
         await t.type("CLAUDE 4.5");
-        expect(options(t)).toEqual(["❯ ● anthropic/claude-sonnet-4.5  openrouter", "    anthropic/claude-opus-4.5  openrouter"]);
+        expect(options(t)).toEqual(["❯ ● echo:anthropic/claude-sonnet-4.5  echo", "    echo:anthropic/claude-opus-4.5  echo"]);
         expect(composer(t)).toContain("/ CLAUDE 4.5");
         expect(t.text()).toContain("2 of 10 matches");
         await t.press({ name: "down" }, { name: "down" });
-        expect(options(t)).toEqual(["  ● anthropic/claude-sonnet-4.5  openrouter", "❯   anthropic/claude-opus-4.5  openrouter"]);
+        expect(options(t)).toEqual(["  ● echo:anthropic/claude-sonnet-4.5  echo", "❯   echo:anthropic/claude-opus-4.5  echo"]);
         await t.press({ name: "u", ctrl: true });
         expect(options(t).length).toBeGreaterThan(2);
-        expect(options(t)).toContain("❯   anthropic/claude-opus-4.5  openrouter");
+        expect(options(t)).toContain("❯   echo:anthropic/claude-opus-4.5  echo");
         await t.type("jk");
-        expect(options(t)).toEqual(["❯   jkl/kimi-k2  openrouter"]);
+        expect(options(t)).toEqual(["❯   echo:jkl/kimi-k2  echo"]);
         await t.type("zz");
         expect(options(t)).toEqual(["  no matches"]);
         await t.press({ name: "enter" });
         expect(composer(t)).toContain("/ jkzz");
         await t.press({ name: "backspace" }, { name: "backspace" }, { name: "enter" });
-        expect(await t.shows("model jkl/kimi-k2")).toContain("model jkl/kimi-k2");
+        expect(await t.shows("model echo:jkl/kimi-k2")).toContain("model echo:jkl/kimi-k2");
         expect(composer(t)).toContain("› ");
         expect(composer(t)).not.toContain("/ jk");
-        expect(t.header()).toContain("openrouter:work · jkl/kimi-k2");
+        expect(t.header()).toContain("echo:work · echo:jkl/kimi-k2");
         t.app.stop();
       } finally {
-        mock.mockRestore();
-        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
-        await saveConfig({ openrouterAccount: "" });
+        await server.stop();
+        rmSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true, force: true });
+        await saveConfig({ providerAccounts: { echo: "" } });
       }
     });
 

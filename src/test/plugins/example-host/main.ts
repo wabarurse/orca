@@ -1,12 +1,33 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { parseJson, writeAtomic, z, type Result } from "orca/plugin";
+import { chatClient, parseJson, readStored, serverAddress, writeAtomic, writeStored, z, type Result } from "orca/plugin";
 import type { Activate, ToolReply } from "orca/host";
 import type { ExampleHostContract } from "./contract";
 
 const MAX = 200;
 const Notes = z.array(z.object({ id: z.string(), text: z.string(), by: z.string(), at: z.string() }));
 type Note = z.infer<typeof Notes>[number];
+
+const SMALL = 64_000;
+const Stored = z.object({ url: z.string(), key: z.string().nullable(), context: z.number().nullable() });
+type Server = z.infer<typeof Stored>;
+const Served = z.object({ data: z.array(z.object({ id: z.string(), meta: z.object({ n_ctx: z.number() }).nullish() })) });
+
+async function server(profile: string): Promise<Server> {
+  const stored = Stored.safeParse(await readStored("echo", profile));
+  if (!stored.success) throw new Error(`echo:${profile} is not set up; /login echo ${profile} --url <address>`);
+  return stored.data;
+}
+
+async function served(at: Server, signal: AbortSignal): Promise<Result<{ id: string; context: number | null }[]>> {
+  const headers: Record<string, string> = at.key === null ? {} : { authorization: `Bearer ${at.key}` };
+  const response = await fetch(`${at.url}/models`, { headers, redirect: "error", signal }).catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
+  if (response instanceof Error) return { ok: false, error: `no server answered at ${at.url} (${response.message})` };
+  if (!response.ok) return { ok: false, error: `${at.url} answered HTTP ${String(response.status)}` };
+  const listed = Served.safeParse(await response.json().catch((): unknown => null));
+  if (!listed.success) return { ok: false, error: `${at.url}/models is not an OpenAI-compatible model list` };
+  return { ok: true, data: listed.data.data.map(model => ({ id: `echo:${model.id}`, context: at.context ?? model.meta?.n_ctx ?? null })) };
+}
 
 const reply = (text: string, fold: string | null = null): ToolReply => ({ ok: true, text, view: { summary: text.split("\n")[0] ?? "", failed: text.startsWith("refused"), fold } });
 
@@ -71,5 +92,33 @@ export const activate: Activate<ExampleHostContract> = async host => {
   host.on("core/memory.collect", async () => ({ title: "Notes", text: (await read()).map(n => `- ${n.id}: ${n.text}`).join("\n") }));
   host.on("core/retention.settled", async () => ({ items: [] }));
   host.on("core/retention.purge", async ({ ids }) => { await write((await read()).filter(n => !ids.includes(n.id))); return null; });
+  host.provider("echo", {
+    async models(profile, signal) {
+      const listed = await served(await server(profile), signal);
+      if (!listed.ok) throw new Error(listed.error);
+      return listed.data.map(model => ({ ...model, efforts: null, fast: null, detail: null, preferred: false }));
+    },
+    async complete(request, stream) {
+      const at = await server(request.profile);
+      return chatClient({ name: "echo", account: `echo:${request.profile}`, baseURL: at.url, apiKey: at.key ?? "echo", wireModel: model => model.slice("echo:".length),
+        thinkTags: true, extraBody: () => ({ cache_prompt: true }), maxTokens: () => null }, { idleMs: null, totalMs: null, backoffMs: [] }).complete(request, stream);
+    },
+    async login(login, ui) {
+      const url = serverAddress(login.url ?? "", "echo", "http://localhost:8080/v1");
+      if (!url.ok) return { ok: false, error: `${url.error}; nothing was saved.` };
+      const at = { url: url.data, key: login.key, context: login.settings.context === undefined ? null : Number(login.settings.context) };
+      ui.say(`checking ${at.url}…`);
+      const listed = await served(at, ui.signal);
+      if (!listed.ok) return { ok: false, error: `${listed.error}; nothing was saved.` };
+      const saved = await writeStored("echo", login.profile, at, ui.signal);
+      return saved.ok ? { ok: true, data: `saved (${at.url}, ${String(listed.data.length)} models)` } : saved;
+    },
+    async warning(profile, model, signal) {
+      const listed = await served(await server(profile), signal);
+      const context = listed.ok ? listed.data.find(entry => entry.id === model)?.context ?? null : null;
+      return context !== null && context < SMALL ? `${model} has a ${String(context)}-token context, too small for orca's prompt` : null;
+    },
+    search: null,
+  });
   host.every(200, async () => { await mkdir(dir, { recursive: true }); await Bun.write(join(dir, "beat"), `${String(process.pid)} ${new Date().toISOString()}`); });
 };

@@ -1,5 +1,5 @@
 import type { MessageParam, Tool as ApiTool } from "@anthropic-ai/sdk/resources/messages";
-import { contextWindow, providerFor } from "../../api/model";
+import { contextWindow, routeOf } from "../../api/model";
 import { chatReasoning } from "../../api/think-tags";
 
 export type Measured = { input: number; estimated: number; model: string };
@@ -54,7 +54,7 @@ export function replyCap(window: Window, messages: MessageParam[]): number {
 }
 
 export function summaryReplyCap(window: Window, messages: MessageParam[]): number {
-  return providerFor(window.model) === "external" ? replyRoom(window, messages) : replyCap(window, messages);
+  return routeOf(window.model)?.summaryRoom === "window" ? replyRoom(window, messages) : replyCap(window, messages);
 }
 
 export class ContextBlocked extends Error {}

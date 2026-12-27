@@ -1,13 +1,12 @@
-import type { ProviderName } from "../auth";
 import { effortRank, modelCapabilities, type Effort } from "./capabilities";
 import { catalogLimitEntries } from "./context-window";
-import { providerFor } from "./provider-for";
+import { isNative, providerFor, routeOf, type NativeProvider } from "./provider-for";
 
-const SMALL: Record<Exclude<ProviderName, "openrouter" | "ollama" | "external">, string> = { anthropic: "claude-haiku-5-5", openai: "gpt-6-luna" };
-const FAMILY: Record<Exclude<ProviderName, "openrouter" | "ollama" | "external">, string> = { anthropic: "haiku", openai: "luna" };
+const SMALL: Record<NativeProvider, string> = { anthropic: "claude-haiku-5-5", openai: "gpt-6-luna" };
+const FAMILY: Record<NativeProvider, string> = { anthropic: "haiku", openai: "luna" };
 
-export function smallModel(provider: ProviderName): string | null {
-  if (provider === "openrouter" || provider === "ollama" || provider === "external") return null;
+export function smallModel(provider: string): string | null {
+  if (!isNative(provider)) return null;
   const listed = catalogLimitEntries().map(([model]) => model).filter(model => providerFor(model) === provider);
   if (listed.length === 0 || listed.includes(SMALL[provider])) return SMALL[provider];
   return listed.find(model => model.includes(FAMILY[provider])) ?? SMALL[provider];
@@ -19,5 +18,5 @@ export function effortUpTo(model: string, wanted: Effort): Effort | undefined {
 }
 
 export function summaryEffort(model: string): Effort | undefined {
-  return effortUpTo(model, "low") ?? (providerFor(model) === "external" ? "low" : undefined);
+  return effortUpTo(model, "low") ?? routeOf(model)?.summaryEffort ?? undefined;
 }

@@ -46,6 +46,20 @@ export class ModelRequestError extends Error {
   }
 }
 
+const KINDS: readonly Kind[] = ["total-timeout", "idle-timeout", "quota", "interrupted", "exhausted", "permanent"];
+const isReason = (value: string): value is Reason => Object.hasOwn(guidance, value);
+
+export type ModelErrorFields = { message: string; kind: string | null; status: number | null; reason: string | null; oauthStatus: number | null };
+
+export function modelErrorFrom(fields: ModelErrorFields): Error {
+  const kind = KINDS.find(known => known === fields.kind);
+  if (kind === undefined) return new Error(fields.message);
+  const reason = fields.reason !== null && isReason(fields.reason) ? fields.reason : undefined;
+  const error = new ModelRequestError(kind, fields.status ?? undefined, reason, fields.message, fields.oauthStatus ?? undefined);
+  error.message = fields.message;
+  return error;
+}
+
 const outputLimited = z.object({ response: z.object({ incomplete_details: z.object({ reason: z.literal("max_output_tokens") }) }) });
 
 const RESTARTABLE: readonly Reason[] = ["response", "connection", "provider-service", "overload", "idle-timeout"];

@@ -3,7 +3,7 @@ import { z } from "zod";
 const OPEN = "<think>";
 const CLOSE = "</think>";
 const unsentReasoning = z.object({ type: z.literal("thinking"), signature: z.string() });
-const chatSignature = z.object({ provider: z.enum(["openrouter", "ollama", "external"]) });
+const chatSignature = z.object({ provider: z.string().min(1).refine(provider => provider !== "codex") });
 
 export type ThinkSplit = { feed: (delta: string) => void; end: () => void; thinking: () => string; text: () => string };
 type State = { thinking: string; text: string; pending: string; inside: boolean; opened: boolean; onText: (text: string) => void };

@@ -45,8 +45,7 @@ describe("a chat's model, effort and fast mode", () => {
     try {
       const accepted = async (): Promise<Response> => Response.json({ data: [] });
       expect(await saveApiKey("anthropic", "work", "sk-ant-test", accepted, null)).toEqual(ok(null));
-      expect(await saveApiKey("openrouter", "work", "sk-or-test", accepted, null)).toEqual(ok(null));
-      await saveConfig({ account: "work", openrouterAccount: "work" });
+      await saveConfig({ account: "work" });
       const chat = await createConversation(home.path(), null);
       const effort = await setEffort({ ...chat, model: "claude-opus-5-5" }, "xhigh");
       if (!effort.ok) throw new Error(effort.error);
@@ -65,12 +64,11 @@ describe("a chat's model, effort and fast mode", () => {
         { model: null, effort: "low", expected: { model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "low", fast: true } } },
         { model: "claude-sonnet-5-5", effort: null, expected: { model: "claude-sonnet-5-5", account: "anthropic:work", settings: null } },
         { model: "claude-sonnet-5-5", effort: "high", expected: { model: "claude-sonnet-5-5", account: "anthropic:work", settings: { effort: "high" } } },
-        { model: "anthropic/claude-sonnet-4.5", effort: null, expected: { model: "anthropic/claude-sonnet-4.5", account: "openrouter:work", settings: null } },
       ];
       for (const c of cases) expect(await resolved(c.model, c.effort)).toEqual(c.expected);
     } finally {
       catalog.mockRestore();
-      await saveConfig({ account: defaults.account, openrouterAccount: defaults.openrouterAccount });
+      await saveConfig({ account: defaults.account });
     }
   });
 

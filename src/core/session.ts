@@ -1,10 +1,9 @@
 import { runAntigravityChat } from "./antigravity-chat";
 import { rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { metered, provider as loadProvider } from "../api";
-import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, modelNameProblem, prefetchContextLimits, providerFor, validateSettings, type RequestSettings } from "../api/model";
+import { metered } from "../api";
+import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, modelNameProblem, prefetchContextLimits, validateSettings, type RequestSettings } from "../api/model";
 import type { Provider, TraceParent } from "../api";
-import { configuredProfile } from "../api/auth";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { ensureDataDirs } from "./bubbles";
 import { readConversation } from "./conversations";
@@ -20,6 +19,7 @@ import { openTranscript, type Transcript } from "./transcript";
 import { trustState } from "./trust";
 import type { AgentEvent } from "./types";
 import { scriptedProvider } from "./scripted";
+import { modelProvider } from "./providers";
 import { ensureBuiltinSkills } from "./builtin-skills";
 import { spanRecorder, type Spans } from "./spans";
 
@@ -54,8 +54,7 @@ export async function resolveModel(conversation: string, override: string | null
   if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: metered(scriptedProvider(scripted)), settings: null, contextLimit: null });
   const problem = modelNameProblem(model);
   if (problem !== null) return fail(`unknown model ${JSON.stringify(model)}${own ? "" : " saved for this chat"}: ${problem}. ${MODEL_FIX}`);
-  const name = providerFor(model);
-  const provider = await loadProvider(name, { profile: configuredProfile(config, name) });
+  const { name, provider } = await modelProvider(conversation, model, config);
   if (!provider.ok) return fail(`model ${JSON.stringify(model)} uses ${name}: ${provider.error} Or choose another model with /model.`);
   const effort = effortOverride ?? (own ? null : meta?.effort ?? null);
   const fast = !own && meta?.fast === true;

@@ -1,9 +1,8 @@
-import { provider as loadProvider } from "../api";
-import { configuredProfile } from "../api/auth";
-import { modelCapabilities, providerFor } from "../api/model";
+import { modelCapabilities } from "../api/model";
 import { errorMessage, fail, loadConfig, ok, type Result } from "../config";
 import { readConversation } from "./conversations";
 import { learnCatalog } from "./session";
+import { modelProvider } from "./providers";
 
 export type AgentModel = { model: string | null; effort: string | null };
 
@@ -31,8 +30,7 @@ export async function checkAgentModel(conversation: string, chosen: AgentModel):
   const config = await loadConfig();
   const meta = await readConversation(conversation);
   const model = chosen.model ?? meta?.model ?? config.model;
-  const name = providerFor(model);
-  const loaded = await loadProvider(name, { profile: configuredProfile(config, name) });
+  const { name, provider: loaded } = await modelProvider(conversation, model, config);
   if (!loaded.ok) return fail(`${model} needs a ${name} account: ${loaded.error}`);
   const account = loaded.data.account ?? name;
   if (chosen.model !== null) {

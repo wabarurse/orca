@@ -2,8 +2,10 @@ import type { Result } from "../../config";
 import type { Role } from "../types";
 import type { Attach, Row, Runner, Section, StorageScope, Tone } from "../plugins/types";
 import type { AgentInfo, ToolResult } from "../tools/registry";
+import type { ProviderRequest, ProviderStream, RetryEvent, Turn } from "../../api/provider";
+import type { SearchRequest, SearchResult } from "../../api/search";
 
-export type { Attach, Result, Role, Row, Runner, Section, StorageScope, Tone };
+export type { Attach, ProviderRequest, ProviderStream, Result, RetryEvent, Role, Row, Runner, Section, StorageScope, Tone, Turn };
 
 export type Disposable = { dispose: () => void };
 
@@ -96,6 +98,19 @@ export type Host<C extends Contract> = {
   agents: () => Promise<AgentInfo[]>;
   runner: () => Promise<Runner>;
   runnerNamed: (name: string) => Promise<Runner | null>;
+  provider: (name: string, handlers: ProviderHandlers) => Disposable;
+};
+
+export type ProviderModel = { id: string; context: number | null; efforts: string[] | null; fast: boolean | null; detail: string | null; preferred: boolean };
+export type ProviderLogin = { profile: string; kind: "key" | "oauth" | "url"; url: string | null; key: string | null; settings: Record<string, string> };
+export type LoginUi = { say: (text: string) => void; browse: (url: string) => Promise<void>; signal: AbortSignal };
+export type ProviderSearch = Omit<SearchRequest, "signal"> & { profile: string; signal: AbortSignal };
+export type ProviderHandlers = {
+  models: (profile: string, signal: AbortSignal) => Promise<ProviderModel[]>;
+  complete: (request: ProviderRequest, stream: ProviderStream) => Promise<Turn>;
+  login: (login: ProviderLogin, ui: LoginUi) => Promise<Result<string>>;
+  warning: ((profile: string, model: string, signal: AbortSignal) => Promise<string | null>) | null;
+  search: ((request: ProviderSearch) => Promise<SearchResult>) | null;
 };
 
 export type Activate<C extends Contract> = (host: Host<C>) => Promise<void>;

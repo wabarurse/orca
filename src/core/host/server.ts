@@ -26,6 +26,7 @@ import { legacyPlugin } from "./legacy";
 import { HOOK_EVENTS, ManifestRecord, readManifest } from "./manifest";
 import type { BoxData, Count, HostPlugin, Registry } from "./plugin";
 import { registryPlugin } from "./plugin";
+import { PROVIDER_OPS, type ProviderIo, type ProviderOp } from "./provider";
 import { CallerRecord, ClientMessage, ToolResultRecord, lines, type CallerInfo, type HostMessage, type StoredView, type UiAsk } from "./protocol";
 import { socketFile, socketPathFile, hostLock } from "./where";
 
@@ -34,7 +35,7 @@ export type Delivered = { event: string; listeners: number; boxed: boolean };
 export type BoxEntry = { id: string; plugin: string; kind: string; title: string | null; model: string | null; data: unknown; parts: BoxData["parts"] };
 
 type Frontend = (ask: UiAsk) => Promise<unknown>;
-type Call = { params: unknown; frontend: Frontend; signal: AbortSignal };
+type Call = { params: unknown; frontend: Frontend; signal: AbortSignal; stream: (data: unknown) => void };
 type Method = (call: Call) => Promise<unknown>;
 
 const IDLE_MS = 30_000;
@@ -323,6 +324,12 @@ export class PluginHost {
     return null;
   }
 
+  async provider(name: string, provider: string, op: ProviderOp, params: unknown, io: ProviderIo): Promise<unknown> {
+    const plugin = await this.enabledPlugin(name);
+    if (plugin === null) throw new Error(`plugin ${name} is not on in this bubble, so provider ${provider} is unavailable; orca plugin enable ${name} turns it on`);
+    return plugin.provider(provider, op, params, io);
+  }
+
   async memory(name: string): Promise<string | null> {
     return (await this.plugin(name)).memory(this.background(name));
   }
@@ -483,6 +490,10 @@ function methods(host: PluginHost, control: HostControl): Record<string, Method>
     status: async () => host.counts(),
     command: async ({ params, frontend }) => { const p = paramsOf(Named.extend({ name: z.string(), args: z.string() }), params); return host.command(p.plugin, p.name, p.args, frontend); },
     memory: async ({ params }) => host.memory(paramsOf(Named, params).plugin),
+    provider: async ({ params, frontend, signal, stream }) => {
+      const p = paramsOf(Named.extend({ provider: z.string(), op: z.enum(PROVIDER_OPS), params: z.unknown() }), params);
+      return host.provider(p.plugin, p.provider, p.op, p.params, { stream, frontend, signal });
+    },
     runners: async () => (await host.runners()).map(r => r.name),
     runner: async ({ params }) => { const p = paramsOf(z.object({ name: z.string(), op: z.string() }).loose(), params); return host.runner(p.name, p.op, p); },
     retention: async ({ params }) => { const p = paramsOf(Ops.extend({ tab: z.string() }), params); return host.retention(p.plugin, p.tab, p.op, p); },
@@ -527,7 +538,8 @@ export function serve(host: PluginHost, socket: string, control: HostControl): P
         asks.set(id, resolve);
         send({ kind: "ui", id, of: m.id, ask });
       });
-      void method({ params: m.params, frontend, signal: abort.signal }).then(
+      const stream = (data: unknown): void => { const json = z.json().safeParse(data); if (json.success) send({ kind: "stream", of: m.id, data: json.data }); };
+      void method({ params: m.params, frontend, signal: abort.signal, stream }).then(
         data => { const json = z.json().safeParse(data ?? null); send(json.success ? { kind: "answer", id: m.id, ok: true, data: json.data } : { kind: "answer", id: m.id, ok: false, error: `${m.method} answered something that is not JSON` }); },
         (error: unknown) => { send({ kind: "answer", id: m.id, ok: false, error: errorMessage(error) }); },
       ).finally(() => { calls.delete(m.id); });

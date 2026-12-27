@@ -6,7 +6,6 @@ import Anthropic from "@anthropic-ai/sdk";
 import type { Tool as ApiTool, MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import type { ResponseFunctionToolCall, ResponseOutputItem } from "openai/resources/responses/responses";
 import { z } from "zod";
-import { ok } from "../config";
 import type { Result } from "../config/result";
 import { codexSSE, fakeCodexTokens } from "../test/codex";
 import { fakeProvider, text } from "../test/fake-provider";
@@ -19,14 +18,7 @@ import { ModelRequestError } from "./errors/bounded-request";
 import { modelCapabilities } from "./model/capabilities";
 import { clearCatalogLimits, contextWindow } from "./model/context-window";
 import { CODEX_CLIENT_VERSION, codexRequestSettings, fromResponses, openai, openaiApiKey, toResponses, toResponseTools } from "./openai";
-import { contextWarning, ollama, ollamaModels, ollamaToolSupport } from "./ollama";
-import { chatMessages, openrouter, readChatStream } from "./openrouter";
-import { closedPort, fakeOllama, ollamaToolReply } from "../test/ollama";
-import { external, externalContextWarning, externalModels, IMAGE_LEFT_OUT } from "./external";
-import { ModelRequestError as RequestFailure } from "./errors";
-import { fakeExternal, textReply, type FakeReply } from "../test/external";
-import { providerFor } from "./model";
-import type { ProviderName } from "./auth";
+import { chatClient, chatMessages, readChatStream } from "./chat-completions";
 import type { CompleteRequest, Turn } from "./provider";
 import { callTrace, metered, recordRetry, traceScope } from "./usage";
 
@@ -984,7 +976,6 @@ describe("OpenRouter chat completions", () => {
   const delta = (value: object, finish: string | null = null) => ({ choices: [{ delta: value, finish_reason: finish }] });
   const call = (index: number, id: string | null, name: string | null, args: string) => delta({ tool_calls: [{ index, ...(id === null ? {} : { id }), function: { ...(name === null ? {} : { name }), arguments: args } }] });
   const usage = { choices: [], usage: { prompt_tokens: 120, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 100 }, completion_tokens_details: { reasoning_tokens: 3 } } };
-  const recovery = { enabled: true as const, account: "openrouter:work" };
 
   const cases: [string, unknown[], { stop: Turn["stop"]; tools: string[]; text: string; completion: string | null }][] = [
     ["text that stops", [delta({ content: "hel" }), delta({ content: "lo" }, "stop"), usage], { stop: "end", tools: [], text: "hello", completion: "completed" }],
@@ -1038,351 +1029,26 @@ describe("OpenRouter chat completions", () => {
     expect(broken.ok).toBe(false);
   });
 
-  test("requests go to openrouter.ai over https with the key, streamed usage and tools; models keep tool-capable ids and cap output", async () => {
+  test("the plugin chat client sends one streamed request with the key, usage and tools, caps output and reports the first token", async () => {
     const seen: Request[] = [];
-    intercept(async request => {
-      seen.push(request);
-      if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
-        { id: "acme/coder", context_length: 100000, top_provider: { max_completion_tokens: 4096 }, supported_parameters: ["tools", "temperature"], pricing: {} },
-        { id: "acme/chat-only", context_length: 8000, supported_parameters: ["temperature"] },
-      ] });
-      return sse([delta({ content: "hi" }), call(0, "call_a", "bash", '{"command":"pwd"}'), delta({}, "tool_calls"), usage]);
-    });
-    const provider = openrouter("sk-or-test-key", { recovery, retry: null });
-    expect(provider.name).toBe("openrouter");
-    expect(provider.search).toBeUndefined();
-    expect(await provider.models()).toEqual(["acme/coder"]);
-    expect(contextWindow({}, "acme/coder")).toEqual({ limit: 100000, estimated: false });
-    const turn = await provider.complete({ model: "acme/coder", system: "sys", messages: [{ role: "user", content: "hi" }], maxTokens: 20000, onText() {},
-      tools: [{ name: "bash", description: "run", input_schema: { type: "object", properties: { command: { type: "string" } } } }] });
+    intercept(async request => { seen.push(request); return sse([delta({ content: "hi" }), call(0, "call_a", "bash", '{"command":"pwd"}'), delta({}, "tool_calls"), usage]); });
+    const client = chatClient({ name: "acme", account: "acme:work", baseURL: "https://chat.example/v1", apiKey: "sk-test-key", wireModel: model => model.slice("acme:".length),
+      thinkTags: false, extraBody: () => ({ cache_prompt: true }), maxTokens: () => 4096 }, { idleMs: null, totalMs: null, backoffMs: null });
+    const events: string[] = [];
+    const turn = await client.complete({ model: "acme:coder", profile: "work", system: "sys", messages: [{ role: "user", content: "hi" }], maxTokens: 20000, format: null, settings: null, cacheScope: null,
+      signal: new AbortController().signal, tools: [{ name: "bash", description: "run", input_schema: { type: "object", properties: { command: { type: "string" } } } }] },
+      { text: t => { events.push(`text:${t}`); }, token: () => { events.push("token"); }, notice: n => { events.push(`notice:${n}`); }, retry: () => { events.push("retry"); } });
     expect(turn.stop).toBe("tool_use");
     expect(turn.usage?.input).toBe(120);
+    expect(events).toEqual(["token", "text:hi"]);
     const sent = seen.at(-1);
     if (sent === undefined) throw new Error("no request");
-    expect(sent.url).toBe("https://openrouter.ai/api/v1/chat/completions");
+    expect(sent.url).toBe("https://chat.example/v1/chat/completions");
     expect(sent.redirect).toBe("error");
-    expect(sent.headers.get("authorization")).toBe("Bearer sk-or-test-key");
-    const body = z.record(z.string(), z.unknown()).parse(await sent.json());
-    expect(body).toMatchObject({ model: "acme/coder", stream: true, stream_options: { include_usage: true }, max_tokens: 4096,
-      tools: [{ type: "function", function: { name: "bash", description: "run" } }] });
-    expect(JSON.stringify(body)).not.toContain("sk-or-test-key");
-  });
-});
-
-describe("Ollama models", () => {
-  afterEach(() => { clearCatalogLimits(); });
-  const recovery = { enabled: true as const, account: "ollama:work" };
-
-  test("models come live from the server: tool-capable and unknown ones are listed, tool-less ones hidden, the window is the loaded context", async () => {
-    const server = fakeOllama([
-      { name: "qwen3:8b", capabilities: ["completion", "tools"], numCtx: null, maximum: 40960, loaded: 8192 },
-      { name: "gemma3:4b", capabilities: ["completion", "vision"], numCtx: null, maximum: 131072, loaded: null },
-      { name: "llama3.1:8b", capabilities: null, numCtx: 65536, maximum: 131072, loaded: null },
-    ], []);
-    try {
-      const provider = ollama(server.url, { recovery, retry: null });
-      expect(provider.name).toBe("ollama");
-      expect(await provider.models()).toEqual(["ollama:qwen3:8b", "ollama:llama3.1:8b"]);
-      expect(ollamaToolSupport("ollama:qwen3:8b")).toBe(true);
-      expect(ollamaToolSupport("ollama:llama3.1:8b")).toBeNull();
-      expect(contextWindow({}, "ollama:qwen3:8b")).toEqual({ limit: 8192, estimated: false });
-      expect(contextWindow({}, "ollama:llama3.1:8b")).toEqual({ limit: 65536, estimated: false });
-      await provider.models();
-      expect(server.requests.filter(request => request.path === "/api/tags")).toHaveLength(2);
-      expect(server.requests.filter(request => request.path === "/api/show").map(request => request.body)).toContainEqual({ model: "gemma3:4b" });
-    } finally { await server.stop(); }
-  });
-
-  test("a turn goes to <address>/v1/chat/completions with the bare model name, streams tools and reads tool calls back", async () => {
-    const server = fakeOllama([{ name: "qwen3:8b", capabilities: ["tools"], numCtx: null, maximum: 40960, loaded: null }], ollamaToolReply("bash", '{"command":"pwd"}'));
-    try {
-      const provider = ollama(server.url, { recovery, retry: null });
-      const turn = await provider.complete({ model: "ollama:qwen3:8b", system: "sys", messages: [{ role: "user", content: "where am I" }], maxTokens: 2000, onText() {},
-        tools: [{ name: "bash", description: "run", input_schema: { type: "object", properties: { command: { type: "string" } } } }] });
-      expect(turn.stop).toBe("tool_use");
-      expect(turn.usage?.input).toBe(120);
-      expect(turn.content).toEqual([{ type: "tool_use", id: "call_1", name: "bash", input: { command: "pwd" }, caller: { type: "direct" } }]);
-      const sent = server.requests.find(request => request.path === "/v1/chat/completions");
-      expect(sent?.body).toMatchObject({ model: "qwen3:8b", stream: true, stream_options: { include_usage: true }, max_tokens: 2000,
-        messages: [{ role: "system", content: "sys" }, { role: "user", content: "where am I" }], tools: [{ type: "function", function: { name: "bash", description: "run" } }] });
-    } finally { await server.stop(); }
-  });
-
-  test("a server that is not running fails model listing with how to start Ollama", async () => {
-    const down = await closedPort();
-    const listed = await ollamaModels(down, AbortSignal.timeout(5000));
-    expect(listed.ok).toBe(false);
-    if (!listed.ok) expect(listed.error).toContain("start Ollama");
-    await expect(ollama(down, { recovery, retry: null }).models()).rejects.toThrow(`Ollama is not running at ${down}`);
-  });
-
-  test.each([
-    [{ name: "qwen3:8b", tools: true, context: 4096, maximum: 40960 }, "Ollama runs qwen3:8b with a 4096-token context, which silently cuts orca's prompt; set OLLAMA_CONTEXT_LENGTH=64000 (or the context length slider in Ollama's settings) and restart Ollama."],
-    [{ name: "qwen3:8b", tools: true, context: null, maximum: 40960 }, "Ollama may run qwen3:8b with a small default context (4096 tokens below 24 GB of VRAM), which silently cuts orca's prompt; set OLLAMA_CONTEXT_LENGTH=64000 (or the context length slider in Ollama's settings) and restart Ollama."],
-    [{ name: "qwen3:8b", tools: true, context: 64000, maximum: 131072 }, null],
-    [{ name: "qwen3:8b", tools: null, context: 131072, maximum: 131072 }, null],
-  ])("context warning for %p", (model, expected) => {
-    expect(contextWarning(model)).toBe(expected);
-  });
-});
-
-describe("external server models", () => {
-  afterEach(() => { clearCatalogLimits(); });
-  const recovery = { enabled: true as const, account: "external:gpu" };
-  const noKey = (url: string) => ({ url: `${url}/v1`, apiKey: null, context: null });
-
-  test.each<[string, ProviderName]>([
-    ["external:qwen", "external"], ["external:Qwen/Qwen4-35B-A3B", "external"], ["ollama:qwen3:8b", "ollama"],
-    ["external:/models/Qwen4-35B-A3B-UD-Q4_K_M.gguf", "external"], ["qwen/qwen3", "openrouter"], ["claude-sonnet-5-5", "anthropic"], ["gpt-6-sol", "openai"],
-  ])("providerFor(%p) routes to %p", (model, expected) => {
-    expect(providerFor(model)).toBe(expected);
-  });
-
-  test.each([
-    ["vLLM max_model_len", [{ id: "Qwen/Qwen4-35B-A3B", extra: { max_model_len: 131072 } }], null, 131072],
-    ["Strata meta.n_ctx", [{ id: "qwen4", extra: { meta: { n_ctx: 65536, n_ctx_train: 262144 } } }], null, 65536],
-    ["context_length", [{ id: "qwen4", extra: { context_length: 32768 } }], null, 32768],
-    ["llama-server /props per-slot n_ctx", [{ id: "qwen4.gguf", extra: { meta: { n_ctx_train: 262144 } } }], { default_generation_settings: { n_ctx: 40960 }, total_slots: 1 }, 40960],
-    ["top-level /props n_ctx", [{ id: "qwen4.gguf", extra: {} }], { n_ctx: 98304 }, 98304],
-    ["llama-server -c 98304 for a 1M-trained model, never n_ctx_train",
-      [{ id: "/workspace/models/q4/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", extra: { meta: { vocab_type: 2, n_vocab: 248320, n_ctx_train: 1048576, n_embd: 2048, n_params: 34660610688, size: 21307645952 } } }],
-      { default_generation_settings: { n_ctx: 98304 }, total_slots: 1 }, 98304],
-    ["meta.n_ctx beside a larger n_ctx_train", [{ id: "qwen4.gguf", extra: { meta: { n_ctx: 98304, n_ctx_train: 1048576 } } }], { default_generation_settings: { n_ctx: 98304 } }, 98304],
-    ["nothing reported", [{ id: "qwen4", extra: {} }], null, null],
-    ["a file path id on a single-model llama-server", [{ id: "/models/Qwen4-35B-A3B-UD-Q4_K_M.gguf", extra: {} }], { default_generation_settings: { n_ctx: 65536 } }, 65536],
-  ])("the context window comes from the server (%s)", async (_label, models, props, context) => {
-    const server = fakeExternal(models, { key: null, props, replies: [] });
-    try {
-      const id = models[0]?.id ?? "";
-      expect(await externalModels(noKey(server.url), AbortSignal.timeout(5000))).toEqual(ok([{ name: id, context, vision: null }]));
-      expect(await external(noKey(server.url), { recovery, retry: null }).models()).toEqual([`external:${id}`]);
-      expect(contextWindow({}, `external:${id}`)).toEqual(context === null ? { limit: 128000, estimated: true } : { limit: context, estimated: false });
-    } finally { await server.stop(); }
-  });
-
-  test("a turn goes to {base}/chat/completions with the bare model id and the key as Bearer", async () => {
-    const server = fakeExternal([{ id: "Qwen/Qwen4-35B-A3B", extra: { max_model_len: 65536 } }], { key: "sk-local", props: null, replies: [textReply("hi there")] });
-    try {
-      const provider = external({ url: `${server.url}/v1`, apiKey: "sk-local", context: null }, { recovery, retry: null });
-      expect(provider.name).toBe("external");
-      const turn = await provider.complete({ model: "external:Qwen/Qwen4-35B-A3B", system: "sys", messages: [{ role: "user", content: "hello" }], maxTokens: 2000, onText() {}, tools: [] });
-      expect(turn.stop).toBe("end");
-      expect(turn.content).toEqual([{ type: "text", text: "hi there", citations: null }]);
-      expect(turn.usage?.input).toBe(50);
-      const sent = server.requests.find(request => request.path === "/v1/chat/completions");
-      expect(sent?.authorization).toBe("Bearer sk-local");
-      expect(sent?.body).toMatchObject({ model: "Qwen/Qwen4-35B-A3B", stream: true, messages: [{ role: "system", content: "sys" }, { role: "user", content: "hello" }] });
-    } finally { await server.stop(); }
-  });
-
-  test("a server that is down fails model listing with its address", async () => {
-    const down = await closedPort();
-    await expect(external(noKey(down), { recovery, retry: null }).models()).rejects.toThrow(`the server at ${down}/v1 did not list its models`);
-  });
-
-  test.each([
-    [{ name: "qwen4", context: 32768, vision: null }, "the server runs qwen4 with a 32768-token context, too small for orca's prompt; start it with at least 64000 tokens (llama-server -c 64000, vLLM --max-model-len 64000, or the context length in LM Studio)."],
-    [{ name: "qwen4", context: null, vision: null }, "the server does not say how much context qwen4 has; if it is under 64000 tokens orca's prompt does not fit, so start it with at least 64000 tokens (llama-server -c 64000, vLLM --max-model-len 64000, or the context length in LM Studio), or log in again with --context <tokens>."],
-    [{ name: "qwen4", context: 64000, vision: null }, null],
-    [{ name: "qwen4", context: 131072, vision: null }, null],
-  ])("context warning for %p", (model, expected) => {
-    expect(externalContextWarning(model)).toBe(expected);
-  });
-});
-
-describe("external server turns", () => {
-  afterEach(() => { clearCatalogLimits(); });
-  const recovery = { enabled: true as const, account: "external:turns" };
-  const quick = { recovery, retry: { backoffMs: [5, 5, 5] } };
-  const MODEL = "qwen4-35b-a3b";
-  const stream = (...chunks: unknown[]): FakeReply => ({ kind: "stream", chunks });
-  const delta = (fields: Record<string, unknown>, finish: string | null = null) => ({ choices: [{ index: 0, delta: fields, finish_reason: finish }] });
-  const call = (index: number, id: string | null, name: string | null, args: string) =>
-    delta({ tool_calls: [{ index, ...(id === null ? {} : { id, type: "function" }), function: { ...(name === null ? {} : { name }), arguments: args } }] });
-  const request = (messages: CompleteRequest["messages"], onText: (text: string) => void = () => {}): CompleteRequest => ({
-    model: `external:${MODEL}`, system: "sys", messages, maxTokens: 2000, onText,
-    tools: [{ name: "bash", description: "run", input_schema: { type: "object", properties: { command: { type: "string" } } } },
-      { name: "read", description: "read", input_schema: { type: "object", properties: { path: { type: "string" } } } }] });
-  async function turnOf(replies: FakeReply[], messages: CompleteRequest["messages"] = [{ role: "user", content: "go" }]) {
-    const server = fakeExternal([{ id: MODEL, extra: { max_model_len: 65536 } }], { key: null, props: null, replies });
-    const streamed: string[] = [];
-    try {
-      const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, quick);
-      const turn = await provider.complete(request(messages, text => { streamed.push(text); }));
-      return { turn, streamed: streamed.join(""), sent: server.requests.filter(entry => entry.path === "/v1/chat/completions").map(entry => entry.body) };
-    } finally { await server.stop(); }
-  }
-
-  test("parallel tool calls stream in pieces: id and name only in the first delta, arguments split across chunks, indexes interleaved", async () => {
-    const { turn } = await turnOf([stream(
-      call(0, "call_a", "bash", ""), call(1, "call_b", "read", '{"pa'), call(0, null, null, '{"comm'), call(1, null, null, 'th":"a.ts"}'),
-      call(0, null, null, 'and":"ls -la"}'), delta({}, "tool_calls"), { choices: [], usage: { prompt_tokens: 10, completion_tokens: 4 } })]);
-    expect(turn.stop).toBe("tool_use");
-    expect(turn.content).toEqual([
-      { type: "tool_use", id: "call_a", name: "bash", input: { command: "ls -la" }, caller: { type: "direct" } },
-      { type: "tool_use", id: "call_b", name: "read", input: { path: "a.ts" }, caller: { type: "direct" } },
-    ]);
-  });
-
-  test("malformed tool arguments end the turn with a clear error and run nothing, and a stream cut mid-call does too", async () => {
-    const bad = await turnOf([stream(call(0, "call_a", "bash", '{"command": "ls'), delta({}, "tool_calls"))]);
-    expect(bad.turn).toMatchObject({ stop: "error", completion: "external returned invalid arguments for bash; no tools were run." });
-    const cut = await turnOf([stream(call(0, "call_a", "bash", '{"command": "ls'))]);
-    expect(cut.turn).toMatchObject({ stop: "error", completion: "external returned invalid arguments for bash; no tools were run." });
-  });
-
-  test.each([
-    ["reasoning_content (llama-server)", [delta({ reasoning_content: "let me " }), delta({ reasoning_content: "think" }), delta({ content: "the answer" }), delta({}, "stop")]],
-    ["reasoning (vLLM, OpenRouter)", [delta({ reasoning: "let me think" }), delta({ content: "the answer" }), delta({}, "stop")]],
-    ["inline tags split across chunks", [delta({ content: "<thi" }), delta({ content: "nk>let me" }), delta({ content: " think</th" }), delta({ content: "ink>\n\nthe answer" }), delta({}, "stop")]],
-    ["only a closing tag (the template opened it)", [delta({ content: "let me think" }), delta({ content: "</think>\n\nthe answer" }), delta({}, "stop")]],
-  ])("reasoning is kept as a thinking block, never in the answer: %s", async (_label, chunks) => {
-    const { turn, streamed } = await turnOf([stream(...chunks)]);
-    expect(turn.stop).toBe("end");
-    expect(turn.content).toEqual([
-      { type: "thinking", thinking: "let me think", signature: JSON.stringify({ provider: "external" }) },
-      { type: "text", text: "the answer", citations: null },
-    ]);
-    if (!_label.startsWith("only")) expect(streamed).toBe(_label.startsWith("inline") ? "\n\nthe answer" : "the answer");
-  });
-
-  test.each([
-    ["a less-than sign or a partial tag", [delta({ content: "a <th" }), delta({ content: "ing> b < c" })], "a <thing> b < c"],
-    ["a literal <think> in the middle of the answer", [delta({ content: "Use the <thi" }), delta({ content: "nk> tag like this: <think>x</think>" })], "Use the <think> tag like this: <think>x</think>"],
-    ["a <think> after the answer started in an earlier chunk", [delta({ content: "Use the " }), delta({ content: "<think> tag" })], "Use the <think> tag"],
-  ])("%s stays in the answer", async (_label, chunks, text) => {
-    const { turn, streamed } = await turnOf([stream(...chunks, delta({}, "stop"))]);
-    expect(turn.content).toEqual([{ type: "text", text, citations: null }]);
-    expect(streamed).toBe(text);
-  });
-
-  test("an empty reasoning_content does not hide a reasoning field", async () => {
-    const { turn } = await turnOf([stream(delta({ reasoning_content: "", reasoning: "let me think" }), delta({ content: "the answer" }), delta({}, "stop"))]);
-    expect(turn.content[0]).toEqual({ type: "thinking", thinking: "let me think", signature: JSON.stringify({ provider: "external" }) });
-  });
-
-  test("structured replies and reasoning effort are sent only when asked; agent turns send neither", async () => {
-    const server = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: null, replies: [textReply("{}")] });
-    try {
-      const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, quick);
-      await provider.complete(request([{ role: "user", content: "go" }]));
-      await provider.complete({ ...request([{ role: "user", content: "go" }]), tools: [], format: { name: "memo", schema: null }, settings: { fast: false, effort: "low" } });
-      const sent = server.requests.filter(entry => entry.path === "/v1/chat/completions").map(entry => z.record(z.string(), z.unknown()).parse(entry.body));
-      expect(sent[0]).toMatchObject({ cache_prompt: true });
-      expect(Object.keys(sent[0] ?? {})).not.toContain("response_format");
-      expect(Object.keys(sent[0] ?? {})).not.toContain("chat_template_kwargs");
-      expect(sent[1]).toMatchObject({ cache_prompt: true, response_format: { type: "json_object" }, chat_template_kwargs: { reasoning_effort: "low" } });
-    } finally { await server.stop(); }
-  });
-
-  test("thinking from an external server is not resent to it and is dropped before a Claude request", async () => {
-    const thought = { type: "thinking" as const, thinking: "hmm", signature: JSON.stringify({ provider: "external" }) };
-    const history: CompleteRequest["messages"] = [{ role: "user", content: "hi" }, { role: "assistant", content: [thought, { type: "text", text: "hello" }] }, { role: "user", content: "again" }];
-    const { sent } = await turnOf([textReply("ok")], history);
-    expect(sent[0]).toMatchObject({ messages: [{ role: "system" }, { role: "user", content: "hi" }, { role: "assistant", content: "hello" }, { role: "user", content: "again" }] });
-    expect(claudeMessages(history)[1]).toEqual({ role: "assistant", content: [{ type: "text", text: "hello" }] });
-  });
-
-  test("the request asks for usage and cache_prompt, and its system prompt and tools are byte-identical from turn to turn", async () => {
-    const server = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: null, replies: [textReply("one"), textReply("two")] });
-    try {
-      const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, quick);
-      const first: CompleteRequest["messages"] = [{ role: "user", content: "go" }];
-      await provider.complete(request(first));
-      await provider.complete(request([...first, { role: "assistant", content: [{ type: "text", text: "one" }] }, { role: "user", content: "more" }]));
-      const sent = server.requests.filter(entry => entry.path === "/v1/chat/completions").map(entry => z.object({ messages: z.array(z.unknown()), tools: z.unknown() }).loose().parse(entry.body));
-      expect(sent[0]).toMatchObject({ cache_prompt: true, stream: true, stream_options: { include_usage: true }, model: MODEL });
-      const [one, two] = sent;
-      expect(JSON.stringify(two?.tools)).toBe(JSON.stringify(one?.tools));
-      expect(JSON.stringify(two?.messages.slice(0, 2))).toBe(JSON.stringify(one?.messages));
-    } finally { await server.stop(); }
-  });
-
-  test.each([
-    ["no usage at all", [delta({ content: "hi" }), delta({}, "stop")]],
-    ["usage without completion tokens", [delta({ content: "hi" }), delta({}, "stop"), { choices: [], usage: { prompt_tokens: 7 } }]],
-  ])("a turn without full usage still ends normally: %s", async (_label, chunks) => {
-    const { turn } = await turnOf([stream(...chunks)]);
-    expect(turn).toMatchObject({ stop: "end", content: [{ type: "text", text: "hi", citations: null }] });
-    expect(turn.usage).toBeUndefined();
-  });
-
-  test("503 while the model loads is retried with backoff until the server answers", async () => {
-    const loading: FakeReply = { kind: "status", status: 503, body: { error: { code: 503, message: "Loading model", type: "unavailable_error" } } };
-    const { turn, sent } = await turnOf([loading, loading, textReply("ready")]);
-    expect(turn.content).toEqual([{ type: "text", text: "ready", citations: null }]);
-    expect(sent).toHaveLength(3);
-  });
-
-  test("a server that stays down fails with a connection error after the retries, and a stalled stream fails at the idle deadline", async () => {
-    const down = await closedPort();
-    const refused = external({ url: `${down}/v1`, apiKey: null, context: null }, quick).complete(request([{ role: "user", content: "go" }]));
-    await expect(refused).rejects.toThrow(`The external server at ${down}/v1 could not be reached.`);
-    const server = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: null, replies: [{ kind: "stall", chunks: [delta({ content: "partial" })] }] });
-    try {
-      const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, { recovery: { ...recovery, idleMs: 300 }, retry: { backoffMs: [] } });
-      const stalled = provider.complete(request([{ role: "user", content: "go" }]));
-      const error = await stalled.then(() => null, (failure: unknown) => failure);
-      expect(error).toBeInstanceOf(RequestFailure);
-      expect(error instanceof Error ? error.message : "").toContain("idle deadline");
-    } finally { await server.stop(); }
-  });
-
-  test("an override from login wins over what the server reports, and images go only to a model that takes them", async () => {
-    const image = { type: "image" as const, source: { type: "base64" as const, media_type: "image/png" as const, data: png().toString("base64") } };
-    const withImage: CompleteRequest["messages"] = [{ role: "user", content: [{ type: "text", text: "what is this" }, image] }];
-    const blind = fakeExternal([{ id: MODEL, extra: { max_model_len: 32768 } }], { key: null, props: { modalities: { vision: false } }, replies: [textReply("ok")] });
-    try {
-      const provider = external({ url: `${blind.url}/v1`, apiKey: null, context: 131072 }, quick);
-      expect(await externalModels({ url: `${blind.url}/v1`, apiKey: null, context: 131072 }, AbortSignal.timeout(5000))).toEqual(ok([{ name: MODEL, context: 131072, vision: false }]));
-      await provider.models();
-      expect(contextWindow({}, `external:${MODEL}`)).toEqual({ limit: 131072, estimated: false });
-      await provider.complete(request(withImage));
-      const sent = blind.requests.find(entry => entry.path === "/v1/chat/completions");
-      expect(JSON.stringify(sent?.body)).not.toContain("image_url");
-      expect(JSON.stringify(sent?.body)).toContain(IMAGE_LEFT_OUT);
-    } finally { await blind.stop(); }
-    const seeing = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: { modalities: { vision: true } }, replies: [textReply("a cat")] });
-    try {
-      const provider = external({ url: `${seeing.url}/v1`, apiKey: null, context: null }, quick);
-      await provider.models();
-      await provider.complete(request(withImage));
-      expect(JSON.stringify(seeing.requests.find(entry => entry.path === "/v1/chat/completions")?.body)).toContain("data:image/png;base64,");
-    } finally { await seeing.stop(); }
-  });
-
-  test.each<[string, FakeReply]>([
-    ["a 400 about the context size", { kind: "status", status: 400, body: { error: { code: 400, message: "the request exceeds the available context size, try increasing it", type: "exceed_context_size_error" } } }],
-    ["a 404", { kind: "status", status: 404, body: { error: { message: "model not found" } } }],
-  ])("%s with images attached is not taken for an image refusal", async (_label, failure) => {
-    const image = { type: "image" as const, source: { type: "base64" as const, media_type: "image/png" as const, data: png().toString("base64") } };
-    const server = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: null, replies: [failure, textReply("ok")] });
-    try {
-      const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, quick);
-      const withImage = request([{ role: "user", content: [{ type: "text", text: "look" }, image] }]);
-      await expect(provider.complete(withImage)).rejects.toBeInstanceOf(RequestFailure);
-      await provider.complete(withImage);
-      const sent = server.requests.filter(entry => entry.path === "/v1/chat/completions").map(entry => JSON.stringify(entry.body));
-      expect(sent.every(body => body.includes("image_url"))).toBe(true);
-    } finally { await server.stop(); }
-  });
-
-  test("a server that refuses images with a 400 is asked again without them, with a notice", async () => {
-    const image = { type: "image" as const, source: { type: "base64" as const, media_type: "image/png" as const, data: png().toString("base64") } };
-    const refusal: FakeReply = { kind: "status", status: 400, body: { error: { code: 400, message: "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj", type: "invalid_request_error" } } };
-    const server = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: null, replies: [refusal, textReply("ok")] });
-    try {
-      const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, quick);
-      const notices: string[] = [];
-      const turn = await provider.complete({ ...request([{ role: "user", content: [{ type: "tool_result", tool_use_id: "call_a", content: [{ type: "text", text: "shot" }, image] }] }]), onNotice: text => { notices.push(text); } });
-      expect(turn.content).toEqual([{ type: "text", text: "ok", citations: null }]);
-      const sent = server.requests.filter(entry => entry.path === "/v1/chat/completions").map(entry => JSON.stringify(entry.body));
-      expect(sent).toHaveLength(2);
-      expect(sent[0]).toContain("image_url");
-      expect(sent[1]).not.toContain("image_url");
-      expect(sent[1]).toContain(IMAGE_LEFT_OUT);
-      expect(notices).toContain("the external server refused the request with images; asking again with the images left out");
-    } finally { await server.stop(); }
+    expect(sent.headers.get("authorization")).toBe("Bearer sk-test-key");
+    const body = await sent.text();
+    expect(body).toBe(JSON.stringify({ model: "coder", messages: [{ role: "system", content: "sys" }, { role: "user", content: "hi" }], stream: true, stream_options: { include_usage: true }, max_tokens: 4096,
+      tools: [{ type: "function", function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } }, description: "run" } }], cache_prompt: true }));
   });
 });
 
@@ -1455,16 +1121,12 @@ describe("time to first token", () => {
   const claudeStart = { type: "message_start", message: { id: "m", type: "message", role: "assistant", content: [], model: "claude-test", stop_reason: null, stop_sequence: null, usage: { input_tokens: 3, output_tokens: 0 } } };
   const claudeRest = [{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "OK" } },
     { type: "content_block_stop", index: 0 }, { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } }, { type: "message_stop" }];
-  const chatStart = { choices: [{ delta: { role: "assistant" }, finish_reason: null }] };
-  const chatRest = [{ choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] }, { choices: [], usage: { prompt_tokens: 3, completion_tokens: 5 } }];
   const codexDone = { type: "response.completed", response: { status: "completed", usage: { input_tokens: 3, output_tokens: 5 },
     output: [{ type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "OK", annotations: [] }] }] } };
   const codexRest = [{ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: "OK" }, codexDone];
   const cases: [string, () => Parameters<typeof metered>[0], () => Response, string | null][] = [
     ["anthropic messages", () => anthropic(new Anthropic({ apiKey: "test-only", baseURL: "https://api.anthropic.test" }), { promptCache: true }),
       () => slow(sse([claudeStart], true), sse(claudeRest, true)), "5m"],
-    ["chat completions (openrouter, ollama)", () => openrouter("sk-or-test", { recovery: { enabled: true, account: "openrouter:work" }, retry: null }),
-      () => slow(sse([chatStart], false), [...sse(chatRest, false), "data: [DONE]\n\n"]), null],
     ["openai responses (codex)", () => openai(async () => fakeCodexTokens()),
       () => slow(sse([{ type: "response.created", response: { id: "r" } }], false), sse(codexRest, false)), null],
   ];

@@ -1,7 +1,6 @@
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import type { Provider } from "../../api";
-import { EXTERNAL_LIMITS } from "../../api/external";
-import { providerFor, smallModel } from "../../api/model";
+import { providerFor, routeNamed, smallModel } from "../../api/model";
 import { archiveTranscript } from "../archive";
 import { paired, type Transcript } from "../transcript";
 import type { RollingMemory } from "../types";
@@ -14,7 +13,7 @@ export const TAIL_TOKENS = 50_000;
 const MIN_MESSAGE_TOKENS = 16_000;
 const RETRY_MS = 30_000;
 const PART_TIMEOUT_MS = 300_000;
-const partTimeout = (provider: Provider): number => provider.name === "external" ? EXTERNAL_LIMITS.totalMs : PART_TIMEOUT_MS;
+const partTimeout = (provider: Provider): number => routeNamed(provider.name)?.slowMs ?? PART_TIMEOUT_MS;
 
 export type MemorySection = { title: string; text: () => Promise<string> };
 
