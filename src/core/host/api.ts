@@ -1,9 +1,9 @@
 import type { Result } from "../../config";
 import type { Role } from "../types";
-import type { Row, Section, StorageScope, Tone } from "../plugins/types";
+import type { Attach, Row, Runner, Section, StorageScope, Tone } from "../plugins/types";
 import type { AgentInfo, ToolResult } from "../tools/registry";
 
-export type { Result, Role, Row, Section, StorageScope, Tone };
+export type { Attach, Result, Role, Row, Runner, Section, StorageScope, Tone };
 
 export type Disposable = { dispose: () => void };
 
@@ -73,6 +73,7 @@ export type Ui = {
   confirm: (question: string) => Promise<boolean>;
   pick: (title: string, options: string[]) => Promise<number | null>;
   input: (prompt: string, initial: string) => Promise<string | null>;
+  attach: (plan: Attach) => Promise<void>;
 };
 
 export type TabProvider = { rows: () => Promise<Row[]>; details: (row: string) => Promise<Section[]> };
@@ -93,6 +94,8 @@ export type Host<C extends Contract> = {
   notify: (text: string) => Promise<void>;
   tell: (agent: string, text: string) => Promise<void>;
   agents: () => Promise<AgentInfo[]>;
+  runner: () => Promise<Runner>;
+  runnerNamed: (name: string) => Promise<Runner | null>;
 };
 
 export type Activate<C extends Contract> = (host: Host<C>) => Promise<void>;

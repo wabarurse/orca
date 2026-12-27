@@ -51,7 +51,7 @@ Names: lowercase letters, digits and dashes (`pr-watch`); the folder name and `n
 
 main.ts imports orca only through `orca/plugin` (helpers: `z`, `ok`/`fail`, `parseJson`, `writeAtomic`,
 `withStorageLock`, `exec`, `which`, `paths`, ...) and `orca/host` (types only: `Activate`, `Host`, `Caller`,
-`ToolReply`, `Box`, `Part`, `CoreEvents`, `Disposable`).
+`ToolReply`, `Box`, `Part`, `CoreEvents`, `Disposable`, `Runner`, `Attach`).
 
 ## Configuration
 
