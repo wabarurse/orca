@@ -70,15 +70,11 @@ const GUIDANCE = `How to use it as an agent:
   pull, login, logout (orca reload is the exception above: use it, not daemon stop, to load plugins). They end agents, remove data, replace the binary or change sign-in.
 - orca login gemini <name> saves a Google account label. Select it with
   orca accounts gemini:<name>. orca model lists its available models.
-- orca login openrouter [name] signs in to OpenRouter in the browser and saves the key it issues. orca login
-  openrouter|openai|anthropic [name] --key saves an API key typed on the terminal, so only the user runs it. The name
-  defaults to default. Select either with orca accounts <provider>:<name>.
-- orca login ollama [name] [--url <address>] adds the Ollama server on this device (default http://localhost:11434;
-  plain http only for localhost). orca accounts ollama:<name> selects it and orca model lists the installed models.
-- orca login external [name] --url <address> [--key] [--context <tokens>] adds an OpenAI-compatible server (llama.cpp
-  llama-server, vLLM, LM Studio), for example http://localhost:8080/v1 (/v1 is added when missing; plain http only for
-  localhost). --key asks for an optional API key on the terminal; --context sets the context window when the server
-  does not report it. orca accounts external:<name> selects it; its models are external:<id>.
+- orca login openai|anthropic [name] --key saves an API key typed on the terminal, so only the user runs it. The name
+  defaults to default. Select it with orca accounts <provider>:<name>.
+- Other model providers (OpenRouter, Ollama, OpenAI-compatible servers) are plugins: orca plugin list shows which are
+  on; orca login <provider> [name] [--key] [--url <address>] signs in to one from inside a chat, and its models carry
+  its prefix (ollama:<model>, external:<id>) or are vendor/model ids (OpenRouter).
 - Do not start the TUI (orca or orca start): it needs the user's terminal. orca -p runs a headless task and may
   spend model usage; use it only when asked.
 - The system prompt: orca's built-in prompt (the environment only), then the user's ~/.orca/system-prompt.md, then

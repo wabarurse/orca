@@ -20,6 +20,7 @@ export { ModelRequestError } from "../../api/errors";
 export { apiKey, apiKeyProfiles, readStored, serverAddress, writeStored } from "../../api/auth";
 export { loginOAuth, parseProfile, type Fetch, type LoginOptions, type OAuthLoginConfig } from "../../api/auth/oauth";
 export type { ProviderRequest, ProviderStream, RetryEvent, Turn } from "../../api/provider";
+export type { ContentBlock, MessageParam, Tool as ApiTool } from "@anthropic-ai/sdk/resources/messages";
 export { writeAtomic } from "../conversations";
 export { withStorageLock } from "../lock";
 export { exec, launchCommand, which } from "../runner/launch";

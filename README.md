@@ -61,12 +61,12 @@ cd orca
 orca login anthropic <account name>          # Claude subscription; add --key for an API key
 orca login openai <account name>             # ChatGPT subscription; add --key for an API key
 orca login gemini <account name>             # Google subscription
-orca login openrouter <account name>         # in the browser; add --key for an API key
-orca login ollama [name] [--url <address>]   # Ollama on this device (default http://localhost:11434)
-orca login external [name] --url <address>   # OpenAI-compatible server (llama.cpp, vLLM, LM Studio); --key, --context <tokens>
 ```
 
-For Google subscriptions, install [Google’s Antigravity CLI](https://antigravity.google/docs/install/) (`agy`). For Ollama, keep it running and give it a context window of at least 64k (`OLLAMA_CONTEXT_LENGTH=64000`).
+For Google subscriptions, install [Google’s Antigravity CLI](https://antigravity.google/docs/install/) (`agy`).
+
+Other providers (OpenRouter, Ollama, an OpenAI-compatible server like llama.cpp, vLLM or LM Studio) are plugins: with
+one on, `orca login <provider> [name]` signs in from a chat and its accounts show up in `/accounts` and `/model`.
 
 ### Run
 

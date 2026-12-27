@@ -61,6 +61,7 @@ export function describeManifest(manifest: Manifest, dir: string): string[] {
     `  storage: ${c.storage.length > 0 ? c.storage.map(s => `${s.scope}: ${s.about}`).join("; ") : "none"}`,
     `  ui: tabs ${listed(c.tabs.map(t => t.title))}; commands ${listed(c.commands.map(x => `/${manifest.name} ${x.name}`))}; status ${String(c.status.length)}`,
     `  background: ${c.memory === null ? "" : `memory section "${c.memory.title}"; `}${c.runner === null ? "no runner" : `runner ${c.runner.name}`}; activation ${activationEvents(manifest).join(", ")}`,
+    `  providers: ${listed(c.providers.map(p => `${p.name} (${p.prefix === null ? "vendor/model ids" : `${p.prefix}<model>`}; login ${p.login.join(", ")})`))}`,
     `  folder: ${dir}`,
   ];
 }

@@ -130,33 +130,31 @@ What the core is:
   and commands); a host that answers nothing for 30 s while a call waits is killed and the next call starts a new
   one; a host of another build is stopped only by a client that started after it; hooks other than `tool.after`
   and reads are asked again when the host restarted mid-call; the host exits when its `meta.json` is gone.
-- Accounts (`src/api/auth/`): a named account is `<provider>:<name>`. Subscriptions (Claude, Codex OAuth) and API
-  keys (`orca login openrouter|openai|anthropic <name> --key`; `src/api/auth/api-keys.ts`, stored 0600 under
-  `.runtime/auth/api-keys/<provider>/`, checked once on save). `orca login openrouter <name>` gets that key through
-  OpenRouter's OAuth PKCE flow (`loginOpenRouter`, sharing `loginOAuth`'s callback server; it overwrites the same
-  file). All share `/accounts`, `/model` and the
-  per-provider selection in config.toml (`account`, `openaiAccount`, `openrouterAccount`, `ollamaAccount`, `externalAccount`). The model
-  picks the provider (`providerFor`): `ollama:*` Ollama, `external:*` the external server, `claude*` Anthropic, ids with a `/` OpenRouter, the rest
-  OpenAI. Anthropic keys use the native Messages client, OpenAI keys the Responses API on api.openai.com, OpenRouter,
-  Ollama and external servers the one Chat Completions client (`chatCompletions` in `src/api/openrouter.ts`, given a base URL).
-  `orca login ollama <name> [--url]` (`src/api/auth/ollama.ts`) stores only the server address (same folder, 0600,
-  http only for loopback hosts), checked once with `/api/tags`; `/model` lists the server's models live
-  (`src/api/ollama.ts`: `/api/tags`, `/api/show` capabilities, tool-less models hidden). Ollama's OpenAI endpoint
-  cannot set `num_ctx`, so login and `/model` warn when `/api/ps` or the model's `num_ctx` shows (or cannot show) a
-  context under 64k and suggest `OLLAMA_CONTEXT_LENGTH`. `orca login external <name> --url <base> [--key]`
-  (`src/api/auth/external.ts`) adds any OpenAI-compatible server (llama-server, vLLM, LM Studio): the base is
-  normalised to end in `/v1` (same http rule), stored with an optional Bearer key, checked once with `GET {base}/models`;
-  `src/api/external.ts` lists `{base}/models` live as `external:<id>` and reads the context from `max_model_len`
-  (vLLM), `meta.n_ctx` or `context_length`, else llama-server's `/props` `n_ctx` (`--context` on login overrides it);
-  login and `/model` warn when it is unknown or under 64k. Requests add `cache_prompt: true` (summaries also `response_format` json_schema from `CompleteRequest.format`,
-  `chat_template_kwargs.reasoning_effort` from the effort, `low` via `summaryEffort`, and the whole remaining window as
-  `max_tokens`; a rolling part may take 30 min there; rejected summaries go to `logs/summary-rejected.jsonl`), split a leading (or
-  template-opened) `<think>` block out of the answer (`src/api/think-tags.ts`; `reasoning_content`/`reasoning` deltas
-  become thinking blocks for every Chat Completions provider, signed `{"provider": ...}` so the Anthropic client drops
-  them and `estimate` in `src/core/loop/budget.ts` skips them, since they are never resent), allow 5 idle minutes and
-  30 total, and retry 5xx/connection failures with backoff up to 30 s. Images go only to a model whose server reports
-  vision (`/props` `modalities.vision` or `capabilities`); unknown ones are tried and asked again without images
-  after a 400 that mentions images.
+- Accounts (`src/api/auth/`): a named account is `<provider>:<name>`. Only Claude and OpenAI are built in:
+  subscriptions (Claude, Codex OAuth) and API keys (`orca login openai|anthropic <name> --key`; `src/api/auth/api-keys.ts`,
+  stored 0600 under `.runtime/auth/api-keys/<provider>/`, checked once on save). Anthropic keys use the native Messages
+  client, OpenAI keys the Responses API on api.openai.com. The selection is `account`/`openaiAccount` in config.toml.
+- Every other model provider is a plugin (`providers` in plugin.json, `host.provider(name, { models, complete, login,
+  warning, search })`; the user's `openrouter`, `ollama` and `external`). The model picks the provider (`providerFor`,
+  `src/api/model/provider-for.ts`): a plugin `prefix` (`ollama:`), else an id with a `/` to the `namespaced` plugin,
+  else `claude*` Anthropic and the rest OpenAI; an id that only a plugin could serve and none that is on does is
+  `none` and is refused with what to turn on. Ids that look native (no `/`, no `<word>:` prefix but `ft:`) never ask the
+  plugin host, so the native path is unchanged. `src/core/providers.ts` loads the routes from the host registry
+  (`loadRoutes`, remembered for the sync callers: budget, rolling, `listedForm`, `summaryEffort`), lists plugin
+  accounts from `.runtime/auth/api-keys/<name>/` (the `account` template over the stored JSON) and wraps a plugin
+  provider: `complete` is one `provider` host call whose `stream` messages (`{"kind":"stream","of":id,"data":…}`,
+  text/token/notice/retry deltas) reach `onText`, the trace's first token and retry events; the `Turn` comes back as
+  the answer, a `ModelRequestError` keeps its kind/reason/status (`modelErrorFrom`), and a host that does not answer is
+  `<name> (plugin <plugin>) did not answer: …`. `metered` runs in the agent, so traces are the same for both. The
+  selection of a plugin provider is `<name>Account` in config.toml (`providerAccounts`; `saveConfig` writes it back
+  as that key), so accounts saved before the providers moved (`openrouterAccount`, `ollamaAccount`,
+  `externalAccount`, their key files) keep working once the plugin is on. `orca login <plugin provider> …` and `/login`
+  parse `--key`, `--url` and the declared `settings` flags, ask for the url and key, and call the plugin's `login`
+  in the chat's host (`ui.say`, `ui.browse` for OAuth). The Chat Completions client (`chatClient` in
+  `src/api/chat-completions.ts`: streaming, tool calls, `<think>`/`reasoning_content` as thinking blocks signed
+  `{"provider": ...}` that the Anthropic client drops and `estimate` skips, images, retries and deadlines) and the
+  storage helpers (`readStored`, `writeStored`, `serverAddress`, `loginOAuth`) are exported from `orca/plugin` for
+  them.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% of the window by default (~50k verbatim tail). `[[compaction.overrides]]` in config.toml (`model` exact id,
   optional `account` `<provider>:<name>`, `trigger` 0.05–0.9; `src/config/compaction.ts`, resolved at every boundary by
