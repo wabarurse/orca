@@ -245,6 +245,10 @@ describe("a model provider from a plugin", () => {
       mkdirSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true });
       writeFileSync(join(paths.runtime, "auth", "api-keys", "echo", "work.json"), JSON.stringify({ url: `${server.url}/v1`, key: null, context: null }), { mode: 0o600 });
       await saveConfig({ providerAccounts: { echo: "work" } });
+      await install("provider-only", "provider-only");
+      const shape = await shaped(c.id, "orchestrator", "orchestrator", home.path());
+      expect(shape.system).toContain("- example-host: ");
+      expect(shape.system).not.toContain("provider-only");
       const resolved = settled(await resolveModel(c.id, "echo:coder", null));
       expect([resolved.provider.name, resolved.provider.account]).toEqual(["echo", "echo:work"]);
       const pieces: string[] = [];

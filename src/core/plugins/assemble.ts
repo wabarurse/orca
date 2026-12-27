@@ -31,6 +31,11 @@ export type Assembled = {
 
 export type AssembleInput = { conversation: string; agent: string; bundle: string; branch: string | null; cwd: string; directory: string; trusted: boolean };
 
+function providerOnly(plugin: RegistryPlugin): boolean {
+  const c = plugin.manifest.contributes;
+  return c.providers.length > 0 && c.tools.length === 0 && c.prompt.length === 0 && c.skills.length === 0 && c.storage.length === 0 && c.hooks.length === 0 && c.commands.length === 0;
+}
+
 export async function assemble(input: AssembleInput): Promise<Result<Assembled>> {
   const registry = await hostRegistry(input.conversation);
   const problems: PluginProblem[] = registry.ok ? [...registry.data.problems] : [{ name: "host", dir: "", problem: registry.error }];
@@ -61,7 +66,7 @@ export async function assemble(input: AssembleInput): Promise<Result<Assembled>>
   const hooks = remoteHooks(input.conversation, used, role, plugin => remoteContext(input.conversation, plugin, input.agent, role, input.branch, input.cwd));
   const additions = used.flatMap(plugin => [...new Set(plugin.manifest.contributes.prompt.filter(p => p.role === role).map(p => p.text))].map(text => `[${plugin.name}] ${text}`));
   const storage = used.flatMap(plugin => plugin.manifest.contributes.storage.map(s => `- ${plugin.name} (${s.scope}): ${s.about}`));
-  const roster = used.map(plugin => `- ${plugin.name}: ${plugin.manifest.description}`);
+  const roster = used.filter(plugin => !providerOnly(plugin)).map(plugin => `- ${plugin.name}: ${plugin.manifest.description}`);
   const parts: SystemParts = { prompt: bundle.prompt, plugins: [
     ...(roster.length > 0 ? [`Plugins on in this bubble (${roster.length}; the user turns them on or off with Ctrl+P):`, ...roster] : []),
     ...(additions.length > 0 ? ["Plugin instructions:", ...additions] : []), ...(storage.length > 0 ? ["Plugin data under $ORCA_DATA:", ...storage] : [])].join("\n\n") };
