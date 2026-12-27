@@ -101,6 +101,19 @@ export const MANIFEST_FILE = "plugin.json";
 
 const issues = (error: z.ZodError): string => error.issues.map(issue => `${issue.path.join(".")}: ${issue.message}`).join("; ");
 
+function providerProblems(providers: Contributes["providers"]): string[] {
+  const out: string[] = [];
+  const names = new Set<string>();
+  for (const entry of providers) {
+    if (names.has(entry.name)) out.push(`provider ${entry.name} is declared twice`);
+    names.add(entry.name);
+    if (NATIVE_PROVIDERS.includes(entry.name)) out.push(`provider ${entry.name} has a name the core keeps`);
+    if ((entry.prefix === null) === !entry.namespaced) out.push(`provider ${entry.name} needs exactly one of prefix (like "${entry.name}:") or namespaced: true (ids like vendor/model)`);
+    if (entry.login.includes("oauth") && entry.login.includes("url")) out.push(`provider ${entry.name}: login is oauth or url, not both`);
+  }
+  return out;
+}
+
 export function manifestProblems(manifest: Manifest, folder: string | null): string[] {
   const out: string[] = [];
   const c = manifest.contributes;
@@ -124,14 +137,7 @@ export function manifestProblems(manifest: Manifest, folder: string | null): str
   for (const command of c.commands) { if (commands.has(command.name)) out.push(`command ${command.name} is declared twice`); commands.add(command.name); }
   for (const tab of c.tabs) for (const action of tab.actions) if (action.command !== null && !commands.has(action.command)) out.push(`tab ${tab.id} action ${action.key} runs command ${action.command}, which is not declared`);
   for (const retention of c.retention) if (!c.tabs.some(tab => tab.id === retention.tab) && manifest.main !== null) out.push(`retention names tab ${retention.tab}, which is not declared`);
-  const providers = new Set<string>();
-  for (const entry of c.providers) {
-    if (providers.has(entry.name)) out.push(`provider ${entry.name} is declared twice`);
-    providers.add(entry.name);
-    if (NATIVE_PROVIDERS.includes(entry.name)) out.push(`provider ${entry.name} has a name the core keeps`);
-    if ((entry.prefix === null) === !entry.namespaced) out.push(`provider ${entry.name} needs exactly one of prefix (like "${entry.name}:") or namespaced: true (ids like vendor/model)`);
-    if (entry.login.includes("oauth") && entry.login.includes("url")) out.push(`provider ${entry.name}: login is oauth or url, not both`);
-  }
+  out.push(...providerProblems(c.providers));
   for (const event of manifest.activation ?? []) if (!/^on(Start|Tool:.+|Event:.+|Tab:.+|Command:.+|Status:.+|Provider:.+)$/.test(event)) out.push(`activation ${event} is not onStart, onTool:, onEvent:, onTab:, onCommand:, onStatus: or onProvider:`);
   return out;
 }

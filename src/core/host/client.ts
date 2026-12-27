@@ -95,11 +95,7 @@ class Connection {
     const parsed = raw.ok ? HostMessage.safeParse(raw.data) : null;
     if (parsed === null || !parsed.success) return;
     const message = parsed.data;
-    if (message.kind === "stream") {
-      const stream = this.pending.get(message.of)?.stream ?? null;
-      if (stream !== null) { try { stream(message.data); } catch {} }
-      return;
-    }
+    if (message.kind === "stream") { this.stream(message.of, message.data); return; }
     if (message.kind === "ui") {
       const frontend = this.pending.get(message.of)?.frontend ?? null;
       const answer = frontend === null ? Promise.resolve(null) : frontend(message.ask);
@@ -108,6 +104,12 @@ class Connection {
       return;
     }
     this.pending.get(message.id)?.resolve(message.ok ? ok(message.data) : fail(message.error));
+  }
+
+  private stream(of: number, data: unknown): void {
+    const stream = this.pending.get(of)?.stream ?? null;
+    if (stream === null) return;
+    try { stream(data); } catch { return; }
   }
 
   call(method: string, params: unknown, options: CallOptions, limitMs: number | null): Promise<Result<unknown>> {

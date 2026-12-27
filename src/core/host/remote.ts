@@ -14,7 +14,18 @@ import { AttachRecord, ToolAnswerRecord, ToolResultRecord, type CallerInfo } fro
 
 const registryFile = (conversation: string): string => join(paths.host(conversation), "registry.json");
 
-export async function hostRegistry(conversation: string): Promise<Result<Registry>> {
+const asking = new Map<string, Promise<Result<Registry>>>();
+
+export function hostRegistry(conversation: string): Promise<Result<Registry>> {
+  const key = `${paths.root}\0${conversation}`;
+  const pending = asking.get(key);
+  if (pending !== undefined) return pending;
+  const asked = registryNow(conversation).finally(() => { asking.delete(key); });
+  asking.set(key, asked);
+  return asked;
+}
+
+async function registryNow(conversation: string): Promise<Result<Registry>> {
   const live = await hostCall(conversation, "registry", {}, RegistryRecord);
   if (live.ok) return live;
   const raw = parseJson(await Bun.file(registryFile(conversation)).text().catch(() => ""));

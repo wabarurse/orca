@@ -4,7 +4,8 @@ import { metered, provider as loadProvider, type CompleteRequest, type Provider,
 import { accounts, configuredProfile, readStored, type Account, type AccountRef, type StoredAccount } from "../api/auth";
 import { modelErrorFrom, ModelRequestError } from "../api/errors";
 import { isNative, looksNative, providerFor, rememberCatalogEfforts, rememberCatalogFast, rememberCatalogLimits, rememberRoutes, UNROUTED, type ModelRoute } from "../api/model";
-import { callTrace } from "../api/usage";
+import { callTrace, type CallTrace } from "../api/usage";
+import type { SearchResult } from "../api/search";
 import { fail, loadConfig, ok, type Config, type Result } from "../config";
 import { hostCall, type Frontend } from "./host/client";
 import type { ManifestProvider } from "./host/manifest";
@@ -67,19 +68,20 @@ type Listed = z.infer<typeof ModelRecord>;
 const details = new Map<string, Listed>();
 export const listedModel = (id: string): Listed | null => details.get(id) ?? null;
 
+function usageOf(used: z.infer<typeof UsageRecord>): NonNullable<Turn["usage"]> {
+  const usage: NonNullable<Turn["usage"]> = { input: used.input, output: used.output };
+  if (typeof used.cachedInput === "number") usage.cachedInput = used.cachedInput;
+  if (typeof used.cacheWriteInput === "number") usage.cacheWriteInput = used.cacheWriteInput;
+  if (typeof used.reasoning === "number") usage.reasoning = used.reasoning;
+  return usage;
+}
+
 function turnOf(raw: z.infer<typeof TurnRecord>): Turn {
-  const usage = raw.usage === null || raw.usage === undefined ? null : {
-    input: raw.usage.input, output: raw.usage.output,
-    ...(raw.usage.cachedInput !== null && raw.usage.cachedInput !== undefined ? { cachedInput: raw.usage.cachedInput } : {}),
-    ...(raw.usage.cacheWriteInput !== null && raw.usage.cacheWriteInput !== undefined ? { cacheWriteInput: raw.usage.cacheWriteInput } : {}),
-    ...(raw.usage.reasoning !== null && raw.usage.reasoning !== undefined ? { reasoning: raw.usage.reasoning } : {}),
-  };
-  return {
-    content: raw.content, stop: raw.stop,
-    ...(usage !== null ? { usage } : {}),
-    ...(raw.inputTokens !== null && raw.inputTokens !== undefined ? { inputTokens: raw.inputTokens } : {}),
-    ...(raw.completion !== null && raw.completion !== undefined ? { completion: raw.completion } : {}),
-  };
+  const turn: Turn = { content: raw.content, stop: raw.stop };
+  if (raw.usage !== null && raw.usage !== undefined) turn.usage = usageOf(raw.usage);
+  if (typeof raw.inputTokens === "number") turn.inputTokens = raw.inputTokens;
+  if (typeof raw.completion === "string") turn.completion = raw.completion;
+  return turn;
 }
 
 const unreachable = (route: PluginRoute, error: string): Error =>
@@ -98,22 +100,36 @@ function call<T>(conversation: string, route: PluginRoute, op: ProviderOp, param
 
 const NOTHING = { signal: null, frontend: null, stream: null };
 
+function deltaSink(name: string, request: CompleteRequest, trace: CallTrace): (data: unknown) => void {
+  return data => {
+    const delta = ProviderDeltaRecord.safeParse(data);
+    if (!delta.success) return;
+    switch (delta.data.kind) {
+      case "text": request.onText(delta.data.text); return;
+      case "token": trace.firstToken(); return;
+      case "notice": request.onNotice?.(delta.data.text); return;
+      case "retry": trace.retry(name, delta.data.event); return;
+    }
+  };
+}
+
+const sourceOf = (source: z.infer<typeof SearchAnswer>["sources"][number]): SearchResult["sources"][number] =>
+  ({ url: source.url, ...(source.title !== undefined ? { title: source.title } : {}), ...(source.excerpt !== undefined ? { excerpt: source.excerpt } : {}) });
+
+function searchOf(conversation: string, route: PluginRoute, profile: string): NonNullable<Provider["search"]> {
+  return async request => {
+    const answer = await call(conversation, route, "search", { profile, model: request.model, query: request.query, maxResults: request.maxResults, settings: request.settings ?? null }, SearchAnswer, { ...NOTHING, signal: request.signal });
+    if (!answer.ok) throw new Error(answer.error);
+    return { sources: answer.data.sources.map(sourceOf) };
+  };
+}
+
 export function pluginProvider(conversation: string, route: PluginRoute, profile: string): Provider {
   const name = route.entry.name;
   return metered({
     name, account: `${name}:${profile}`,
     async complete(request) {
-      const trace = callTrace();
-      const stream = (data: unknown): void => {
-        const delta = ProviderDeltaRecord.safeParse(data);
-        if (!delta.success) return;
-        switch (delta.data.kind) {
-          case "text": request.onText(delta.data.text); return;
-          case "token": trace.firstToken(); return;
-          case "notice": request.onNotice?.(delta.data.text); return;
-          case "retry": trace.retry(name, delta.data.event); return;
-        }
-      };
+      const stream = deltaSink(name, request, callTrace());
       const answer = await call(conversation, route, "complete", wireRequest(request, profile), CompleteAnswer, { signal: request.signal ?? null, frontend: null, stream });
       if (!answer.ok) throw unreachable(route, answer.error);
       if (!answer.data.ok) throw modelErrorFrom(answer.data.error);
@@ -128,11 +144,7 @@ export function pluginProvider(conversation: string, route: PluginRoute, profile
       rememberCatalogFast(answer.data.map(model => [model.id, model.fast]));
       return answer.data.map(model => model.id);
     },
-    ...(route.entry.search ? { search: async request => {
-      const answer = await call(conversation, route, "search", { profile, model: request.model, query: request.query, maxResults: request.maxResults, settings: request.settings ?? null }, SearchAnswer, { ...NOTHING, signal: request.signal });
-      if (!answer.ok) throw new Error(answer.error);
-      return { sources: answer.data.sources.map(source => ({ url: source.url, ...(source.title !== undefined ? { title: source.title } : {}), ...(source.excerpt !== undefined ? { excerpt: source.excerpt } : {}) })) };
-    } } : {}),
+    ...(route.entry.search ? { search: searchOf(conversation, route, profile) } : {}),
   });
 }
 
@@ -169,28 +181,34 @@ export async function allAccounts(conversation: string | null, selected?: Accoun
 
 export type LoginInput = { profile: string; kind: "key" | "oauth" | "url"; url: string | null; key: boolean; settings: Record<string, string> };
 
+type LoginFlags = { key: boolean; url: string | null; settings: Record<string, string> };
+
+function loginFlag(entry: ManifestProvider, flags: string[], at: number, seen: LoginFlags, usage: string): Result<number> {
+  const flag = flags[at] ?? "";
+  if (flag === "--key" && entry.login.includes("key") && !seen.key) { seen.key = true; return ok(1); }
+  const value = flags[at + 1];
+  if (value === undefined || value.trim() === "") return fail(usage);
+  if (flag === "--url" && entry.login.includes("url") && seen.url === null) { seen.url = value; return ok(2); }
+  const setting = entry.settings.find(s => `--${s.name}` === flag);
+  if (setting === undefined || seen.settings[setting.name] !== undefined) return fail(usage);
+  if (setting.type === "integer" && !/^\d+$/.test(value.trim())) return fail(`--${setting.name} takes a whole number (got ${JSON.stringify(value)})`);
+  seen.settings[setting.name] = value.trim();
+  return ok(2);
+}
+
 export function parsePluginLogin(route: PluginRoute, args: string[], usage: string): Result<LoginInput> {
   const { entry } = route;
   const [first, ...after] = args;
   const named = first !== undefined && !first.startsWith("--");
-  const profile = named ? first : "default";
   const flags = named ? after : args;
-  let key = false, url: string | null = null;
-  const settings: Record<string, string> = {};
-  for (let at = 0; at < flags.length; at++) {
-    const flag = flags[at] ?? "";
-    if (flag === "--key" && entry.login.includes("key") && !key) { key = true; continue; }
-    const value = flags[at + 1];
-    if (value === undefined || value.trim() === "") return fail(usage);
-    if (flag === "--url" && entry.login.includes("url") && url === null) { url = value; at++; continue; }
-    const setting = entry.settings.find(s => `--${s.name}` === flag);
-    if (setting === undefined || settings[setting.name] !== undefined) return fail(usage);
-    if (setting.type === "integer" && !/^\d+$/.test(value.trim())) return fail(`--${setting.name} takes a whole number (got ${JSON.stringify(value)})`);
-    settings[setting.name] = value.trim();
-    at++;
+  const seen: LoginFlags = { key: false, url: null, settings: {} };
+  for (let at = 0; at < flags.length;) {
+    const step = loginFlag(entry, flags, at, seen, usage);
+    if (!step.ok) return step;
+    at += step.data;
   }
-  const kind = entry.login.includes("url") ? "url" : key ? "key" : entry.login[0] ?? "key";
-  return ok({ profile, kind, url, key: kind === "key" || key, settings });
+  const kind = entry.login.includes("url") ? "url" : seen.key ? "key" : entry.login[0] ?? "key";
+  return ok({ profile: named ? first : "default", kind, url: seen.url, key: kind === "key" || seen.key, settings: seen.settings });
 }
 
 export type LoginIo = {
