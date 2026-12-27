@@ -22,7 +22,7 @@ import { hostRegistry, pluginCounts } from "../core/host/remote";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin, settleBubble } from "../core/bubbles";
 import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
-import { tabHolder, tabName, type Hold } from "./tab-holder";
+import { tabHolder, tabName, type Holder } from "./tab-holder";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
@@ -107,8 +107,10 @@ export type AppDeps = {
   exit: (code: number) => void;
   conversation: string | null;
   newTab: (argv: string[], directory: string) => Promise<Result<string>>;
-  tab: Hold | null;
+  tab: TabName | null;
 };
+
+export type TabName = Pick<Holder, "hold" | "pause" | "resume">;
 
 const POLL_MS = 250;
 const FRAME_MS = 40;
@@ -184,6 +186,7 @@ export class App {
   private tabFailed = false;
   private tabHeld: string | null = null;
   private handing = 0;
+  private pausing: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: AppDeps) {
     this.alerts = new Alerts(deps.terminal, process.env);
@@ -272,13 +275,17 @@ export class App {
   private shownTab(): string | null { return this.page === null ? null : this.tabs()[this.page.tab]?.id ?? null; }
 
   private retitle(name: string, directory: string): void {
-    const hold = this.deps.tab;
-    if (hold === null || this.tabFailed) { this.deps.terminal.setTitle?.(tabTitle(name, directory), directory); return; }
+    const tab = this.deps.tab;
+    if (tab === null || this.tabFailed) { this.deps.terminal.setTitle?.(tabTitle(name, directory), directory); return; }
     this.deps.terminal.setTitle?.("", directory);
     const wanted = tabName(name, directory);
-    if (this.handing > 0 || wanted === this.tabHeld) return;
+    if (wanted === this.tabHeld) return;
     this.tabHeld = wanted;
-    hold(wanted).then(held => { if (!held.ok) this.tabNameFailed(held.error); }, (error: unknown) => { this.tabNameFailed(errorMessage(error)); });
+    this.watchTab(tab.hold(wanted));
+  }
+
+  private watchTab(held: Promise<Result<null>>): void {
+    held.then(result => { if (!result.ok) this.tabNameFailed(result.error); }, (error: unknown) => { this.tabNameFailed(errorMessage(error)); });
   }
 
   private tabNameFailed(error: string): void {
@@ -288,13 +295,21 @@ export class App {
     this.flash(`tab name: ${error}`, true);
   }
 
-  private async handingOver(run: () => Promise<number>): Promise<number> {
+  private async handingOver<T>(run: () => Promise<T>): Promise<T> {
+    const tab = this.deps.tab;
     this.handing += 1;
-    try { return await run(); } finally {
+    if (this.handing === 1 && tab !== null) this.pausing = tab.pause();
+    try {
+      await this.pausing;
+      return await run();
+    } finally {
       this.handing -= 1;
-      this.tabHeld = null;
-      if (this.handing === 0) this.retitle(this.conversation.name, this.conversation.directory);
+      if (this.handing === 0 && tab !== null && !this.tabFailed) this.watchTab(tab.resume());
     }
+  }
+
+  async suspend(): Promise<void> {
+    await this.handingOver(async () => { await this.deps.terminal.stopSelf?.(); });
   }
 
   private showTab(page: Page | null, id: string | null): void {
@@ -1465,7 +1480,8 @@ export async function startTui(directory: string, conversation: string | null): 
   const terminal = opened.data;
   const holder = inRex(process.env) ? tabHolder() : null;
   return new Promise<number>(resolve => {
-    const done = (code: number): void => { holder?.release(); resolve(code); };
+    const stop = (): void => { app.suspend().catch(() => undefined); };
+    const done = (code: number): void => { process.off("SIGTSTP", stop); holder?.release(); resolve(code); };
     const app = new App({ terminal, directory, now: () => Date.now(),
       ensureDaemon: conversation => ensureDaemon(conversation, null),
       clipboard: async () => { const image = await readClipboardImage(); return image.ok ? ok(image.data.bytes) : image; },
@@ -1475,10 +1491,11 @@ export async function startTui(directory: string, conversation: string | null): 
       stopAgents,
       conversation,
       newTab: (argv, folder) => openInNewTab(argv, folder),
-      tab: holder === null ? null : name => holder.hold(name),
+      tab: holder,
       open: async path => { await Bun.spawn(process.platform === "darwin" ? ["open", path] : ["xdg-open", path], { stdout: "ignore", stderr: "ignore" }).exited; },
       exit: code => { terminal.released.then(() => { done(code); }, () => { done(code); }); } });
     const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); done(1); };
+    if (holder !== null) process.on("SIGTSTP", stop);
     terminal.launched.then(launched => { if (!launched.ok) abandon(launched.error); }, (error: unknown) => { abandon(errorMessage(error)); });
     app.start().catch((error: unknown) => { abandon(errorMessage(error)); });
   });

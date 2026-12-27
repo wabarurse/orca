@@ -35,5 +35,6 @@ export type Terminal = {
   signal(sequence: string): boolean;
   answersStatus(): boolean;
   handOver(argv: string[], directory: string): Promise<number>;
+  stopSelf?(): Promise<void>;
   released?: Promise<void>;
 };

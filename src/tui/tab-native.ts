@@ -2,7 +2,9 @@ import { errorMessage, fail, ok, type Result } from "../config";
 import { dlopen, FFIType, ptr, type Pointer } from "bun:ffi";
 import { closeSync, openSync } from "node:fs";
 
+const SIGTTIN = 21;
 const SIGTTOU = 22;
+const SIGTSTP: Partial<Record<NodeJS.Platform, number>> = { darwin: 18, linux: 20 };
 const SIG_IGN = 1n;
 const WNOHANG = 1;
 const REAP_TRIES = 20;
@@ -66,8 +68,18 @@ function libc(): Result<Loaded> {
 const cstring = (text: string, kept: Buffer[]): Pointer => { const bytes = Buffer.from(`${text}\0`); kept.push(bytes); return ptr(bytes); };
 
 function withoutStops<T>(c: Libc, run: () => T): T {
-  const previous = c.signal(SIGTTOU, SIG_IGN);
-  try { return run(); } finally { c.signal(SIGTTOU, previous); }
+  const output = c.signal(SIGTTOU, SIG_IGN);
+  const input = c.signal(SIGTTIN, SIG_IGN);
+  try { return run(); } finally {
+    c.signal(SIGTTIN, input);
+    c.signal(SIGTTOU, output);
+  }
+}
+
+function closeInherited(library: string, actions: Uint8Array): void {
+  if (process.platform !== "linux") return;
+  try { dlopen(library, { posix_spawn_file_actions_addclosefrom_np: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 } }).symbols.posix_spawn_file_actions_addclosefrom_np(ptr(actions), 3); }
+  catch { return; }
 }
 
 function openPipe(library: string): Result<number> {
@@ -81,7 +93,7 @@ function openPipe(library: string): Result<number> {
   } catch (error) { return fail(`pipe: ${errorMessage(error)}`); }
 }
 
-function spawnGrouped(c: Libc, path: string, stdin: number): Result<number> {
+function spawnGrouped({ library, c }: Loaded, path: string, stdin: number): Result<number> {
   const attr = new Uint8Array(OPAQUE_BYTES);
   const actions = new Uint8Array(OPAQUE_BYTES);
   const mask = new Uint8Array(SIGSET_BYTES);
@@ -94,6 +106,7 @@ function spawnGrouped(c: Libc, path: string, stdin: number): Result<number> {
     c.sigemptyset(ptr(mask));
     c.sigemptyset(ptr(defaults));
     for (const signal of DEFAULT_SIGNALS) c.sigaddset(ptr(defaults), signal);
+    for (const signal of [SIGTSTP[process.platform] ?? 0, SIGTTIN, SIGTTOU]) if (signal > 0) c.sigaddset(ptr(mask), signal);
     c.posix_spawnattr_setflags(ptr(attr), SETPGROUP | SETSIGDEF | SETSIGMASK | (process.platform === "darwin" ? CLOEXEC_DEFAULT_DARWIN : 0));
     c.posix_spawnattr_setpgroup(ptr(attr), 0);
     c.posix_spawnattr_setsigmask(ptr(attr), ptr(mask));
@@ -101,6 +114,7 @@ function spawnGrouped(c: Libc, path: string, stdin: number): Result<number> {
     c.posix_spawn_file_actions_adddup2(ptr(actions), stdin, 0);
     c.posix_spawn_file_actions_addopen(ptr(actions), 1, cstring("/dev/null", kept), O_WRONLY, 0);
     c.posix_spawn_file_actions_addopen(ptr(actions), 2, cstring("/dev/null", kept), O_WRONLY, 0);
+    closeInherited(library, actions);
     const argv = new BigUint64Array([BigInt(cstring(path, kept)), 0n]);
     const envp = new BigUint64Array([0n]);
     const code = c.posix_spawn(ptr(pid), cstring(path, kept), ptr(actions), ptr(attr), ptr(argv), ptr(envp));
@@ -121,8 +135,9 @@ function enterGroup(c: Libc, terminal: number, pid: number): Result<null> {
 }
 
 function leaveGroup(c: Libc, terminal: number, home: number): void {
-  if (c.getpgrp() === home || c.tcgetpgrp(terminal) !== c.getpgrp()) return;
-  if (c.setpgid(0, home) === 0) c.tcsetpgrp(terminal, home);
+  if (c.getpgrp() === home) return;
+  const front = c.tcgetpgrp(terminal) === c.getpgrp();
+  if (c.setpgid(0, home) === 0 && front) c.tcsetpgrp(terminal, home);
 }
 
 const gone = (c: Libc, pid: number): boolean => c.waitpid(pid, ptr(new Int32Array(1)), WNOHANG) !== 0;
@@ -143,7 +158,7 @@ export function nativeGroups(terminal = 0): Result<Groups> {
   return ok({
     spawn: path => {
       stdin ??= openPipe(library);
-      return stdin.ok ? spawnGrouped(c, path, stdin.data) : stdin;
+      return stdin.ok ? spawnGrouped(opened.data, path, stdin.data) : stdin;
     },
     enter: pid => withoutStops(c, () => enterGroup(c, terminal, pid)),
     leave: () => { withoutStops(c, () => { leaveGroup(c, terminal, home); }); },

@@ -245,12 +245,17 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       t.app.stop();
     });
 
-    test("in Rex the tab is named )\\ <chat> in place, without a relaunch: at start, on a rename and on a switch; a failure falls back to the plain title for good", async () => {
+    test("in Rex the tab is named )\\ <chat> in place, without a relaunch: at start, on a rename and on a switch; a stop (SIGTSTP) leaves the tab's group first; a failure falls back to the plain title for good", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-rex-"));
       const held: string[] = [];
       let answer: Result<null> = { ok: true, data: null };
-      const hold: AppDeps["tab"] = async name => { held.push(name); return answer; };
-      const t = await app(dir, 0, NO_TAB.newTab, hold);
+      const steps: string[] = [];
+      const tab: AppDeps["tab"] = {
+        hold: async name => { held.push(name); return answer; },
+        pause: async () => { steps.push("pause"); },
+        resume: async () => { steps.push("resume"); return answer; },
+      };
+      const t = await app(dir, 0, NO_TAB.newTab, tab);
       const id = t.app["conversation"].id;
       expect(held).toEqual([`)\\ ${t.app["conversation"].name}`]);
       expect(t.titles.at(-1)).toBe("");
@@ -266,6 +271,9 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(t.exits).toEqual([]);
       await openOrc(t, t.app, id);
       expect(t.text()).toContain("half typed");
+      t.terminal.stopSelf = async () => { steps.push("stopped"); };
+      await t.app.suspend();
+      expect(steps).toEqual(["pause", "stopped", "resume"]);
       answer = { ok: false, error: "no tty" };
       expect((await renameConversation(id, "again")).ok).toBe(true);
       await t.app.refresh();

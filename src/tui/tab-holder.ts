@@ -44,17 +44,36 @@ const olderThan = (path: string, now: number, ms: number): boolean => {
   try { return now - statSync(path).mtimeMs > ms; } catch { return false; }
 };
 
-export async function pruneHolders(now: number, folder: string = holderFolder(), legacy: string = legacyFolder()): Promise<void> {
-  await rm(legacy, { recursive: true, force: true });
-  const names = existsSync(folder) ? readdirSync(folder) : [];
-  for (const name of names) {
+const OWNER = ".owner-";
+
+export type Alive = (pid: number) => boolean;
+
+const pidAlive: Alive = pid => {
+  try { process.kill(pid, 0); return true; } catch (error) { return error instanceof Error && "code" in error && error.code === "EPERM"; }
+};
+
+const entries = (folder: string): string[] => {
+  try { return statSync(folder).isDirectory() ? readdirSync(folder) : []; } catch { return []; }
+};
+
+async function pruneLegacy(legacy: string, alive: Alive): Promise<void> {
+  for (const shelf of entries(legacy)) {
+    const path = join(legacy, shelf);
+    if (!statSync(path).isDirectory()) continue;
+    const owned = entries(path).some(name => name.startsWith(OWNER) && alive(Number(name.slice(OWNER.length))));
+    if (!owned) await rm(path, { recursive: true, force: true });
+  }
+}
+
+export async function pruneHolders(now: number, folder: string = holderFolder(), legacy: string = legacyFolder(), alive: Alive = pidAlive): Promise<void> {
+  if (existsSync(legacy)) await pruneLegacy(legacy, alive).catch(() => undefined);
+  for (const name of entries(folder)) {
     const path = join(folder, name);
     if (olderThan(path, now, name.startsWith(STAGED) ? DAY_MS : KEEP_MS)) await rm(path, { force: true });
   }
 }
 
-export type Hold = (name: string) => Promise<Result<null>>;
-export type Holder = { hold: Hold; release: () => void };
+export type Holder = { hold: (name: string) => Promise<Result<null>>; pause: () => Promise<void>; resume: () => Promise<Result<null>>; release: () => void };
 export type HolderDeps = { folder: string; groups: () => Result<Groups>; file: HolderFile; prune: () => Promise<void> };
 
 const realDeps = (): HolderDeps => ({ folder: holderFolder(), groups: nativeGroups, file: holderFile, prune: () => pruneHolders(Date.now()) });
@@ -62,6 +81,8 @@ const realDeps = (): HolderDeps => ({ folder: holderFolder(), groups: nativeGrou
 class TabHolder implements Holder {
   private groups: Result<Groups> | null = null;
   private current: { name: string; pid: number } | null = null;
+  private joined = false;
+  private paused = false;
   private wanted: string | null = null;
   private chain: Promise<unknown> = Promise.resolve();
   private pruned = false;
@@ -75,12 +96,29 @@ class TabHolder implements Holder {
     return run;
   }
 
+  async pause(): Promise<void> {
+    this.paused = true;
+    await this.chain;
+    this.leave();
+  }
+
+  resume(): Promise<Result<null>> {
+    this.paused = false;
+    return this.wanted === null ? Promise.resolve(ok(null)) : this.hold(this.wanted);
+  }
+
   release(): void {
     this.wanted = null;
+    this.leave();
     const groups = this.groups;
-    if (groups === null || !groups.ok) return;
+    if (groups !== null && groups.ok) this.endCurrent(groups.data);
+  }
+
+  private leave(): void {
+    const groups = this.groups;
+    if (!this.joined || groups === null || !groups.ok) return;
     groups.data.leave();
-    this.endCurrent(groups.data);
+    this.joined = false;
   }
 
   private endCurrent(groups: Groups): void {
@@ -88,14 +126,23 @@ class TabHolder implements Holder {
     this.current = null;
   }
 
+  private stale(name: string): boolean { return this.paused || this.wanted !== name; }
+
   private async apply(name: string): Promise<Result<null>> {
-    if (this.wanted !== name) return ok(null);
+    if (this.stale(name)) return ok(null);
     const groups = this.groups ??= this.deps.groups();
     if (!groups.ok) return groups;
-    if (this.current?.name === name && groups.data.alive(this.current.pid)) return ok(null);
+    if (this.current?.name === name && groups.data.alive(this.current.pid)) return this.rejoin(groups.data, this.current.pid);
     const file = await this.deps.file(name, this.deps.folder);
     if (!file.ok) return file;
-    return this.wanted === name ? this.take(groups.data, name, file.data) : ok(null);
+    return this.stale(name) ? ok(null) : this.take(groups.data, name, file.data);
+  }
+
+  private rejoin(groups: Groups, pid: number): Result<null> {
+    if (this.joined) return ok(null);
+    const entered = groups.enter(pid);
+    if (entered.ok) this.joined = true;
+    return entered;
   }
 
   private take(groups: Groups, name: string, file: string): Result<null> {
@@ -103,6 +150,7 @@ class TabHolder implements Holder {
     if (!pid.ok) return pid;
     const entered = groups.enter(pid.data);
     if (!entered.ok) { groups.end(pid.data); return entered; }
+    this.joined = true;
     this.endCurrent(groups);
     this.current = { name, pid: pid.data };
     if (!this.pruned) { this.pruned = true; this.deps.prune().catch(() => undefined); }
