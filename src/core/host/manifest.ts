@@ -70,6 +70,8 @@ const ContributesRecord = z.object({
   providers: z.array(ProviderRecord).default([]),
 });
 
+const UI_FILE = /^(?!.*(?:^|\/)\.\.?(?:\/|$))[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}\.tsx?$/;
+
 export const RepoRecord = z.object({
   url: z.string().regex(/^(?:https:\/\/|ssh:\/\/|git@)[^\s]+$/),
   commit: z.string().regex(/^[0-9a-f]{40}$/),
@@ -82,6 +84,7 @@ export const ManifestRecord = z.object({
   version: z.string().default("0.0.0"),
   description: z.string().min(1),
   main: z.string().nullable().default(null),
+  ui: z.string().regex(UI_FILE).nullable().default(null),
   contributes: ContributesRecord.prefault({}),
   activation: z.array(z.string()).nullable().default(null),
   repos: z.array(RepoRecord).default([]),
@@ -138,6 +141,7 @@ export function manifestProblems(manifest: Manifest, folder: string | null): str
   for (const tab of c.tabs) for (const action of tab.actions) if (action.command !== null && !commands.has(action.command)) out.push(`tab ${tab.id} action ${action.key} runs command ${action.command}, which is not declared`);
   for (const retention of c.retention) if (!c.tabs.some(tab => tab.id === retention.tab) && manifest.main !== null) out.push(`retention names tab ${retention.tab}, which is not declared`);
   out.push(...providerProblems(c.providers));
+  if (manifest.ui !== null && manifest.ui === manifest.main) out.push(`ui ${manifest.ui} is also main: the TUI imports ui and the plugin host imports main, so they must be different files`);
   for (const event of manifest.activation ?? []) if (!/^on(Start|Tool:.+|Event:.+|Tab:.+|Command:.+|Status:.+|Provider:.+)$/.test(event)) out.push(`activation ${event} is not onStart, onTool:, onEvent:, onTab:, onCommand:, onStatus: or onProvider:`);
   return out;
 }
@@ -233,7 +237,7 @@ export function deriveManifest(loaded: LoadedPlugin, ui: PluginUi | null, backgr
   for (const contract of p.emits) events[contract.name] = { about: contract.about, payload: {}, answer: null, box: contract.display !== null };
   const memory = background?.memory ?? null, runner = background?.runner ?? null;
   return {
-    name: p.name, version: "legacy", description: p.description, main: null, activation: null, repos: [],
+    name: p.name, version: "legacy", description: p.description, main: null, ui: null, activation: null, repos: [],
     contributes: {
       tools: p.tools.map(entry => {
         const fold = folds[entry.tool.spec.name];

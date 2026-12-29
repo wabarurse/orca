@@ -226,3 +226,12 @@ export async function memoryText(conversation: string, plugin: string): Promise<
   if (!answer.ok) return `(${plugin}: ${errorMessage(answer.error)})`;
   return answer.data ?? "";
 }
+
+export async function uiTool(conversation: string, plugin: RegistryPlugin, tool: string, input: Record<string, unknown>, cwd: string): Promise<Result<string>> {
+  if (!plugin.manifest.contributes.tools.some(entry => entry.name === tool)) return fail(`${plugin.name} has no tool ${tool}`);
+  const from: CallerInfo = { conversation, agent: "user", role: "orchestrator", branch: null, cwd, data: paths.data(conversation), trusted: false, pluginSkills: [], callId: `ui-${crypto.randomUUID()}`, model: "" };
+  const answer = await hostCall(conversation, "tool", { plugin: plugin.name, tool, input, caller: from }, ToolAnswerRecord);
+  if (!answer.ok) return answer;
+  const text = typeof answer.data.content === "string" ? answer.data.content : answer.data.content.map(block => block.type === "text" ? block.text : "[image]").join("\n");
+  return answer.data.ok === false ? fail(text) : ok(text);
+}

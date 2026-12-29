@@ -1,10 +1,15 @@
+import type { Renderable, RenderContext } from "@opentui/core";
+
 export type OpenTab = string;
 
 export type ScreenItem =
   | { kind: "rows"; key: string; gap: boolean; rows: string[] }
   | { kind: "user"; key: string; gap: boolean; rows: string[]; fill: string | null; open: boolean; more: number }
   | { kind: "fold"; key: string; gap: boolean; title: string; failed: string; open: boolean; rows: string[]; opens: OpenTab | null }
-  | { kind: "block"; key: string; gap: boolean; title: string; rows: string[] };
+  | { kind: "block"; key: string; gap: boolean; title: string; rows: string[]; custom: CustomBox | null };
+
+export type CustomBox = { key: string; mount: (ctx: RenderContext) => Renderable | null };
+export type PageComponent = { key: string; top: number; height: number; mount: (ctx: RenderContext, width: number, height: number) => Renderable | null };
 
 export type ScreenHeader = {
   name: string;
@@ -26,7 +31,7 @@ export type ChatScreen = {
   overlay: ScreenOverlay | null;
 };
 
-export type PageScreen = { kind: "page"; rows: string[]; cursor: number; col: number };
+export type PageScreen = { kind: "page"; rows: string[]; cursor: number; col: number; component: PageComponent | null };
 
 export type Screen = ChatScreen | PageScreen;
 
