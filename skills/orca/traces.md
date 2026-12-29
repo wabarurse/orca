@@ -28,7 +28,7 @@ call id; a model call's `spanId` is also the id of its `model` span in the chat'
 | `agent` | `role`, `status`, `durationMs`, `modelCalls`, `toolCalls` (one line when an agent run ends) |
 
 - `usage.input` counts the whole prompt, cached part included: cache hit rate is `cachedInput / input`.
-- `ttftMs`: from the start of the call (retries and their backoff included) to the first streamed text, reasoning or tool-call delta, measured in the Anthropic, OpenAI Responses (Codex) and Chat Completions (OpenRouter, Ollama) clients; `null` when nothing streamed (and for web search and Gemini chats). `decodeTps` is `usage.output / (durationMs - ttftMs)`.
+- `ttftMs`: from the start of the call (retries and their backoff included) to the first streamed text, reasoning or tool-call delta, measured in the Anthropic and OpenAI Responses (Codex) clients and, for plugin providers, at the first token the plugin reports (`stream.token()`, the Chat Completions client does it); `null` when nothing streamed (and for web search and Gemini chats). `decodeTps` is `usage.output / (durationMs - ttftMs)`.
 - `cacheTtl`: `5m` when orca set Anthropic's ephemeral cache breakpoint, else `null` (the provider decides).
 - `readOnly` is the tool's own parallel-safe check (the same one that lets calls run in parallel).
 

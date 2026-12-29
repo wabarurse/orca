@@ -1,15 +1,14 @@
 import { antigravityModels } from "../api/antigravity-models";
 import { checkAntigravityProfile, readAntigravityProfiles } from "../api/auth/antigravity-profiles";
-import { provider, type Provider } from "../api";
-import { accountPatch, accounts, configuredProfile, readApiKey, readExternal, readOllamaUrl, type Account, type ProviderName } from "../api/auth";
-import { modelCapabilities, modelContextLimit, modelNameProblem, offersModel, EXTERNAL_PREFIX, OLLAMA_PREFIX, providerFor, someOf } from "../api/model";
-import { externalContextWarning, externalModel } from "../api/external";
-import { contextWarning, ollamaModel, ollamaToolSupport } from "../api/ollama";
+import type { Provider } from "../api";
+import { accountPatch, configuredProfile, readApiKey, type Account, type ProviderName } from "../api/auth";
+import { isNative, UNROUTED, modelCapabilities, modelContextLimit, modelNameProblem, offersModel, providerFor, someOf } from "../api/model";
 import { errorMessage, loadConfig, ok, fail, paths, saveConfig, type Result } from "../config";
 import { busy } from "./daemon/client";
 import { readConversation, saveConversation, type Conversation } from "./conversations";
 import { withStorageLock } from "./lock";
 import { learnCatalog } from "./session";
+import { allAccounts, listedModel, loadRoutes, modelProvider, pluginRoute, pluginRoutes, preferredModel, providerNamed, providerOf, providerWarning, unservedModel } from "./providers";
 
 export type Choice<T> = { value: T; label: string; detail: string; current: boolean };
 
@@ -20,16 +19,16 @@ export function recentModels(ids: string[], current: string): string[] {
   return ids.includes(current) && !head.includes(current) ? [...head, current] : head;
 }
 
-export async function selectedAccount(model: string): Promise<{ provider: ProviderName; profile: string }> {
+export async function selectedAccount(model: string, conversation: string | null = null): Promise<{ provider: ProviderName; profile: string }> {
   const config = await loadConfig();
-  const name = providerFor(model);
+  const name = conversation === null ? providerFor(model) : await providerOf(conversation, model);
   const configured = configuredProfile(config, name);
   return { provider: name, profile: configured.length > 0 ? configured : "default" };
 }
 
 type Listed = { account: string; ids: Result<string[]> };
 
-const PROVIDERS: readonly ProviderName[] = ["anthropic", "openai", "openrouter", "ollama", "external"];
+const NATIVE: readonly ProviderName[] = ["anthropic", "openai"];
 export const MODEL_LIST_WAIT_MS = 15_000;
 
 async function listModels(loaded: Provider): Promise<Result<string[]>> {
@@ -41,10 +40,11 @@ async function listModels(loaded: Provider): Promise<Result<string[]>> {
   return result;
 }
 
-async function signedIn(): Promise<Listed[]> {
+async function signedIn(conversation: string): Promise<Listed[]> {
   const config = await loadConfig();
-  const all = await Promise.all(PROVIDERS.map(async (name): Promise<Listed[]> => {
-    const loaded = await provider(name, { profile: configuredProfile(config, name) });
+  const names = [...NATIVE, ...(await loadRoutes(conversation)).map(route => route.entry.name)];
+  const all = await Promise.all(names.map(async (name): Promise<Listed[]> => {
+    const loaded = await providerNamed(conversation, name, configuredProfile(config, name));
     return loaded.ok ? [{ account: loaded.data.account ?? name, ids: await listModels(loaded.data) }] : [];
   }));
   return all.flat();
@@ -53,14 +53,13 @@ async function signedIn(): Promise<Listed[]> {
 const MODEL_LIST_HINT = "orca model list shows the available models.";
 const refused = (model: string, why: string): Result<string> => fail(`model not changed: ${JSON.stringify(model)} ${why}`);
 
-export async function checkModel(model: string): Promise<Result<string>> {
+export async function checkModel(conversation: string, model: string): Promise<Result<string>> {
   const problem = modelNameProblem(model);
   if (problem !== null) return refused(model, `is not a model (${problem}). ${MODEL_LIST_HINT}`);
   const scripted = process.env.ORCA_SCRIPTED;
   if (scripted !== undefined && scripted.length > 0) return ok(model);
-  const name = providerFor(model);
-  const loaded = await provider(name, { profile: configuredProfile(await loadConfig(), name) });
-  if (!loaded.ok) return refused(model, `would use ${name}, and ${loaded.error} ${MODEL_LIST_HINT}`);
+  const { name, provider: loaded } = await modelProvider(conversation, model);
+  if (!loaded.ok) return refused(model, name === UNROUTED ? `${unservedModel(model)}.` : `would use ${name}, and ${loaded.error} ${MODEL_LIST_HINT}`);
   if (modelContextLimit(model) !== undefined) return ok(model);
   const account = loaded.data.account ?? name;
   const listed = await listModels(loaded.data);
@@ -93,59 +92,46 @@ async function subscriptionListing(subscription: Subscription): Promise<Result<s
 export async function modelListing(conversation: Conversation, filter: string): Promise<Result<string>> {
   if (conversation.antigravity !== null) return subscriptionListing(conversation.antigravity);
   const current = conversation.model ?? (await loadConfig()).model;
-  const accounts = await signedIn();
+  const accounts = await signedIn(conversation.id);
   if (accounts.length === 0) return fail("no account is signed in; orca login <provider> signs in");
   const lines = accounts.flatMap(({ account, ids }) => ids.ok ? accountLines(account, ids.data, current, filter) : [`${account}: no model list (${ids.error})`]);
   const known = accounts.some(({ ids }) => ids.ok && offersModel(ids.data, current));
   return ok([...lines, known ? SWITCH_HINT : `the chat's model ${JSON.stringify(current)} is not in these lists; ${SWITCH_HINT}`].join("\n"));
 }
 
-export async function everyModelChoice(current: string): Promise<Choice<string>[]> {
-  const accounts = await signedIn();
+export async function everyModelChoice(conversation: string, current: string): Promise<Choice<string>[]> {
+  const accounts = await signedIn(conversation);
   return accounts.flatMap(({ account, ids }) => ids.ok ? ids.data.map(id => ({ value: id, label: id, detail: account, current: id === current })) : []);
 }
 
-export async function learnModel(model: string): Promise<boolean> {
-  const account = await selectedAccount(model);
-  const loaded = await provider(account.provider, { profile: account.profile });
+export async function learnModel(conversation: string, model: string): Promise<boolean> {
+  const account = await selectedAccount(model, conversation);
+  const loaded = await providerNamed(conversation, account.provider, account.profile);
   return loaded.ok ? learnCatalog(model, loaded.data, true) : false;
 }
 
-export async function modelChoices(model: string): Promise<Result<Choice<string>[]>> {
-  const account = await selectedAccount(model);
-  const loaded = await provider(account.provider, { profile: account.profile });
+export async function modelChoices(conversation: string, model: string): Promise<Result<Choice<string>[]>> {
+  const account = await selectedAccount(model, conversation);
+  const loaded = await providerNamed(conversation, account.provider, account.profile);
   if (!loaded.ok) return loaded;
   try {
     const ids = await loaded.data.models();
-    const everything = account.provider === "openrouter" || account.provider === "ollama" || account.provider === "external";
+    const everything = !isNative(account.provider);
     const listed = everything ? (ids.includes(model) ? ids : [...ids, model]) : recentModels(ids, model);
     return ok(listed.map(id => ({ value: id, label: id, detail: modelDetail(account.provider, id, ids), current: id === model })));
   } catch (error) { return fail(`${account.provider}: ${error instanceof Error ? error.message : String(error)}`); }
 }
 
 function modelDetail(name: ProviderName, id: string, offered: string[]): string {
-  if (name !== "ollama") return name;
-  if (!offered.includes(id)) return "ollama (not installed)";
-  return ollamaToolSupport(id) === null ? "ollama (tool support unknown)" : "ollama";
+  if (isNative(name)) return name;
+  if (!offered.includes(id)) return `${name} (not listed)`;
+  const detail = listedModel(id)?.detail ?? null;
+  return detail === null ? name : `${name} (${detail})`;
 }
 
-async function localWarning(model: string): Promise<string | null> {
-  const account = await selectedAccount(model);
-  switch (account.provider) {
-    case "ollama": {
-      const url = await readOllamaUrl(account.profile);
-      return url === null ? null : contextWarning(await ollamaModel(url, model.slice(OLLAMA_PREFIX.length), AbortSignal.timeout(10_000)));
-    }
-    case "external": {
-      const server = await readExternal(account.profile);
-      return server === null ? null : externalContextWarning(await externalModel(server, model.slice(EXTERNAL_PREFIX.length), AbortSignal.timeout(10_000)));
-    }
-    case "anthropic": case "openai": case "openrouter": return null;
-  }
-}
-
-export async function contextNote(model: string): Promise<string> {
-  const warning = await localWarning(model);
+export async function contextNote(conversation: string, model: string): Promise<string> {
+  const account = await selectedAccount(model, conversation);
+  const warning = isNative(account.provider) ? null : await providerWarning(conversation, model, account.profile);
   return warning === null ? "" : `. ${warning}`;
 }
 
@@ -158,9 +144,9 @@ export function fastChoices(fast: boolean): Choice<boolean>[] {
   return [{ value: false, label: "off", detail: "", current: !fast }, { value: true, label: "on", detail: "", current: fast }];
 }
 
-export async function accountChoices(model: string, subscription: Conversation["antigravity"]): Promise<Choice<string>[]> {
-  const selected = await selectedAccount(model);
-  const modelAccounts = (await accounts(selected)).filter(a => a.ok).map(a => ({ value: a.id, current: subscription === null && a.active, label: a.id.padEnd(22), detail: a.source }));
+export async function accountChoices(conversation: string | null, model: string, subscription: Conversation["antigravity"]): Promise<Choice<string>[]> {
+  const selected = await selectedAccount(model, conversation);
+  const modelAccounts = (await allAccounts(conversation, selected)).filter(a => a.ok).map(a => ({ value: a.id, current: subscription === null && a.active, label: a.id.padEnd(22), detail: a.source }));
   const subscriptions = await readAntigravityProfiles();
   return [...modelAccounts, ...subscriptions.profiles.map(profile => {
     const id = `gemini:${profile}`;
@@ -242,65 +228,50 @@ export async function setFast(conversation: Conversation, on: boolean): Promise<
   return ok(next);
 }
 
-const variant = (id: string): boolean => /:(free|batch)$/.test(id);
-
 export function defaultModel(name: ProviderName, offered: string[]): string | undefined {
-  switch (name) {
-    case "openrouter": {
-      const plain = offered.filter(id => !variant(id));
-      return plain.find(id => /^anthropic\/claude-(sonnet|opus)/.test(id)) ?? plain.find(id => id.startsWith("openai/gpt-")) ?? plain.at(0) ?? offered.at(0);
-    }
-    case "openai": return offered.find(id => !/(-pro|deep-research|-preview)/.test(id)) ?? offered.at(0);
-    case "anthropic": return offered.at(0);
-    case "ollama": return offered.find(id => ollamaToolSupport(id) === true) ?? offered.at(0);
-    case "external": return offered.at(0);
-  }
+  if (name === "openai") return offered.find(id => !/(-pro|deep-research|-preview)/.test(id)) ?? offered.at(0);
+  if (name === "anthropic") return offered.at(0);
+  return preferredModel(offered);
 }
 
-async function keyModels(account: Account): Promise<string[] | null> {
-  const loaded = await provider(account.provider, { profile: account.profile });
+async function keyModels(conversation: string, account: Account): Promise<string[] | null> {
+  const loaded = await providerNamed(conversation, account.provider, account.profile);
   return loaded.ok ? loaded.data.models().catch(() => null) : null;
 }
 
-function missingWhere(provider: ProviderName): string {
-  switch (provider) {
-    case "ollama": return "is not installed in this Ollama";
-    case "external": return "is not served by this server";
-    case "anthropic": case "openai": case "openrouter": return "is not in this key's model list";
-  }
-}
+const missingWhere = (provider: ProviderName): string => isNative(provider) ? "is not in this key's model list" : `is not listed by ${pluginRoute(provider)?.entry.label ?? provider}`;
 
-function noModels(account: Account, model: string): string {
-  switch (account.provider) {
-    case "ollama": return `Ollama (${account.id}) has no tool-capable models installed (ollama pull qwen3 installs one); this chat keeps ${model}`;
-    case "external": return `the server of ${account.id} lists no models; load one and try again; this chat keeps ${model}`;
-    case "anthropic": case "openai": case "openrouter": return `${account.provider} offers no models for ${account.id}; this chat keeps ${model}`;
-  }
+const noModels = (account: Account, model: string): string => `${isNative(account.provider) ? account.provider : pluginRoute(account.provider)?.entry.label ?? account.provider} offers no models for ${account.id}; this chat keeps ${model}`;
+
+async function keyedAccount(conversation: string, account: Account): Promise<boolean> {
+  if (isNative(account.provider)) return await readApiKey(account.provider, account.profile) !== null;
+  if (pluginRoutes().length === 0) await loadRoutes(conversation);
+  return true;
 }
 
 export async function useAccount(conversation: Conversation, account: Account): Promise<Result<{ conversation: Conversation; note: string }>> {
   const model = conversation.model ?? (await loadConfig()).model;
   if (conversation.antigravity !== null && await busy(conversation.id)) return fail("Wait for this chat’s current turn to finish before switching accounts.");
-  const local = account.provider === "ollama" || account.provider === "external";
-  const keyed = local || await readApiKey(account.provider, account.profile) !== null;
-  if (providerFor(model) === account.provider) {
+  const plugin = !isNative(account.provider);
+  const keyed = await keyedAccount(conversation.id, account);
+  if (await providerOf(conversation.id, model) === account.provider) {
     await saveConfig(accountPatch(account.provider, account.profile));
     const next = { ...conversation, antigravity: null };
     if (conversation.antigravity !== null) await saveConversation(next);
-    const listed = keyed ? await keyModels(account) : null;
+    const listed = keyed ? await keyModels(conversation.id, account) : null;
     const missing = listed !== null && listed.length > 0 && !listed.includes(model);
     const where = missingWhere(account.provider);
-    return ok({ conversation: next, note: `using ${account.id} from the next request${missing ? `; ${model} ${where}, pick one with /model` : ""}${missing ? "" : await contextNote(model)}` });
+    return ok({ conversation: next, note: `using ${account.id} from the next request${missing ? `; ${model} ${where}, pick one with /model` : ""}${missing ? "" : await contextNote(conversation.id, model)}` });
   }
-  const loaded = await provider(account.provider, { profile: account.profile });
+  const loaded = await providerNamed(conversation.id, account.provider, account.profile);
   if (!loaded.ok) return loaded;
   const listing = await loaded.data.models().then((ids): Result<string[]> => ok(ids), (error: unknown): Result<string[]> => fail(errorMessage(error)));
-  if (!listing.ok && local) return fail(`${listing.error} This chat keeps ${model}.`);
+  if (!listing.ok && plugin) return fail(`${listing.error} This chat keeps ${model}.`);
   const offered = listing.ok ? listing.data : [];
   const next = keyed ? defaultModel(account.provider, offered) : offered.at(0);
   if (next === undefined) return fail(noModels(account, model));
   await saveConfig(accountPatch(account.provider, account.profile));
   const moved = await setModel({ ...conversation, antigravity: null }, next);
   if (!moved.ok) return moved;
-  return ok({ conversation: moved.data, note: `using ${account.id}; the model changed from ${model} to ${next} (model picks another)${await contextNote(next)}` });
+  return ok({ conversation: moved.data, note: `using ${account.id}; the model changed from ${model} to ${next} (model picks another)${await contextNote(moved.data.id, next)}` });
 }

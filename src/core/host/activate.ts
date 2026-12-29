@@ -7,10 +7,11 @@ import { registerPluginModules } from "../plugins/modules";
 import type { PluginSource } from "../plugins/loader";
 import type { BackgroundContext, PluginContext, Row, Runner, Section, UiHost } from "../plugins/types";
 import type { ToolResult } from "../tools/registry";
-import type { AfterAnswer, BeforeAnswer, Box, Caller, Contract, Disposable, Host, TabProvider, ToolReply, Ui } from "./api";
+import type { AfterAnswer, BeforeAnswer, Box, Caller, Contract, Disposable, Host, ProviderHandlers, TabProvider, ToolReply, Ui } from "./api";
 import { activationEvents, countLabel, fillTemplate, firstTemplate, type Manifest, type ManifestCommand } from "./manifest";
 import { cleanParts } from "./parts";
 import type { BoxData, HostPlugin, HostRetention } from "./plugin";
+import { runProvider } from "./provider";
 
 export type HostEnv = {
   conversation: string;
@@ -33,9 +34,10 @@ type Registrations = {
   tabs: Map<string, TabProvider>;
   status: Map<string, () => Promise<number | null>>;
   timers: Set<Timer>;
+  providers: Map<string, ProviderHandlers>;
 };
 
-const empty = (): Registrations => ({ tools: new Map(), on: new Map(), boxes: new Map(), commands: new Map(), tabs: new Map(), status: new Map(), timers: new Set() });
+const empty = (): Registrations => ({ tools: new Map(), on: new Map(), boxes: new Map(), commands: new Map(), tabs: new Map(), status: new Map(), timers: new Set(), providers: new Map() });
 
 const ActivateModule = z.object({ activate: z.custom<(host: Host<Contract>) => Promise<void>>(value => typeof value === "function") });
 
@@ -93,6 +95,15 @@ function argsProblem(command: ManifestCommand, args: string[]): string | null {
   return null;
 }
 
+function unregistered(c: Manifest["contributes"], registered: Registrations): string[] {
+  return [
+    ...c.tools.filter(tool => !registered.tools.has(tool.name)).map(tool => `tool ${tool.name} is declared but activate registered no handler`),
+    ...c.tabs.filter(tab => !registered.tabs.has(tab.id)).map(tab => `tab ${tab.id} is declared but activate registered no provider`),
+    ...c.commands.filter(command => !registered.commands.has(command.name)).map(command => `command ${command.name} is declared but activate registered no handler`),
+    ...c.providers.filter(entry => !registered.providers.has(entry.name)).map(entry => `provider ${entry.name} is declared but activate registered no handlers`),
+  ];
+}
+
 export async function manifestPlugin(dir: string, manifest: Manifest, source: PluginSource, hash: string, env: HostEnv): Promise<HostPlugin> {
   const name = manifest.name;
   const c = manifest.contributes;
@@ -144,6 +155,7 @@ export async function manifestPlugin(dir: string, manifest: Manifest, source: Pl
     agents: () => env.background(name).agents(),
     runner: () => env.background(name).links.runner(),
     runnerNamed: runner => env.background(name).links.runnerNamed(runner),
+    provider: (provider, handlers) => { declared("provider", provider, c.providers.some(p => p.name === provider)); return map(registered.providers, provider, handlers); },
   };
 
   let timersOn: (() => boolean) | null = null;
@@ -175,9 +187,7 @@ export async function manifestPlugin(dir: string, manifest: Manifest, source: Pl
       if (!parsed.success) return fail(`${manifest.main} must export activate(host)`);
       try { await withTimeout(`${name} activate`, parsed.data.activate(host)); }
       catch (error) { return fail(`activate: ${errorMessage(error)}`); }
-      for (const tool of c.tools) if (!registered.tools.has(tool.name)) problems.push(`tool ${tool.name} is declared but activate registered no handler`);
-      for (const tab of c.tabs) if (!registered.tabs.has(tab.id)) problems.push(`tab ${tab.id} is declared but activate registered no provider`);
-      for (const command of c.commands) if (!registered.commands.has(command.name)) problems.push(`command ${command.name} is declared but activate registered no handler`);
+      problems.push(...unregistered(c, registered));
       startTimers();
       return ok(null);
     })();
@@ -188,6 +198,14 @@ export async function manifestPlugin(dir: string, manifest: Manifest, source: Pl
   const active = async (): Promise<void> => {
     const done = await activate();
     if (!done.ok) throw new Error(`plugin ${name}: ${done.error}`);
+  };
+
+  const handlersOf = async (provider: string): Promise<ProviderHandlers> => {
+    if (!c.providers.some(p => p.name === provider)) throw new Error(`${name} declares no provider ${provider}`);
+    await active();
+    const handlers = registered.providers.get(provider);
+    if (handlers === undefined) throw new Error(`${name} registered no handlers for provider ${provider}`);
+    return handlers;
   };
 
   const answers = async (event: string, payload: unknown, from: string): Promise<unknown[]> => {
@@ -339,6 +357,7 @@ export async function manifestPlugin(dir: string, manifest: Manifest, source: Pl
         return { title: clip(box.title, BLOCK_TITLE_CHARS), model: clip(box.model, BLOCK_MODEL_CHARS), parts: cleanParts(box.parts) };
       } catch (error) { env.log(`${name} box ${event}: ${errorMessage(error)}\n`); return null; }
     },
+    provider: async (provider, op, params, io) => runProvider(await handlersOf(provider), op, params, io),
     service: async service => fail(`${name} is a plugin.json plugin; send it ${name}/${service} as an event instead`),
     async start(_ctx, _log, on) {
       timersOn = on;

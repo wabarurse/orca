@@ -5,10 +5,9 @@ import type { ContentBlock, MessageParam } from "@anthropic-ai/sdk/resources/mes
 import { z } from "zod";
 import type { Provider } from "../../api";
 import { ModelRequestError } from "../../api/errors";
-import { external } from "../../api/external";
-import { contextWindow, prefetchContextLimits, rememberCatalogLimits } from "../../api/model";
+import { contextWindow, prefetchContextLimits, rememberCatalogLimits, rememberRoutes } from "../../api/model";
 import { fail, loadConfig, ok, parseCompaction, paths, saveConfig, type Result } from "../../config";
-import { fakeExternal, type FakeReply } from "../../test/external";
+import { fakeExternal, SERVER_ROUTE, serverProvider, type FakeReply } from "../../test/external";
 import { fakeProvider, text, toolUse } from "../../test/fake-provider";
 import { tempHome } from "../../test/home";
 import { searchArchive } from "../archive";
@@ -420,10 +419,11 @@ describe("rolling compaction on an external server", () => {
     const server = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: null, replies });
     const notices: string[] = [];
     try {
-      const provider = external({ url: `${server.url}/v1`, apiKey: null, context: null }, { recovery: { enabled: true, account: "external:vast" }, retry: { backoffMs: [] } });
+      rememberRoutes([SERVER_ROUTE]);
+      const provider = serverProvider(`${server.url}/v1`);
       const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, trigger: async () => ok(null), sections: [] });
       await rolling.boundary({ window: window(), provider, signal: new AbortController().signal, notice: t => { notices.push(t); } }, true);
-    } finally { await server.stop(); }
+    } finally { await server.stop(); rememberRoutes([]); }
     const first = transcript.branch()[0];
     const sent = z.array(z.object({ max_tokens: z.number(), response_format: z.unknown(), chat_template_kwargs: z.unknown() }).loose())
       .parse(server.requests.filter(entry => entry.path === "/v1/chat/completions").map(entry => entry.body));
@@ -678,6 +678,7 @@ describe("preparing a request", () => {
     const rejected = new ModelRequestError("permanent", 404, "model-unavailable");
     const provider: Provider = { ...fakeProvider([]), name: "ollama", account: "ollama:home", complete: async () => { throw rejected; } };
     await prefetchContextLimits({ name: "ollama", models: async () => ["ollama:a:latest", "ollama:b:8b"] });
+    rememberRoutes([{ ...SERVER_ROUTE, name: "ollama", prefix: "ollama:", tag: ":latest" }]);
     const asked = async (model: string): Promise<RunResult> => {
       const run = await turnWith(home.path(), { resolve: async () => ok({ model, provider, settings: null, contextLimit: null }), system: "test", context: async () => ({}), hooks: emptyHooks(), signal: new AbortController().signal });
       return run();
@@ -685,6 +686,7 @@ describe("preparing a request", () => {
     expect(await asked("ollama:gone")).toEqual({ status: "failed", text: "", error: `${rejected.message} ollama:home does not list "ollama:gone"; it offers ollama:a:latest, ollama:b:8b. If the model is the cause, choose one with /model (orca model <model>); orca model list shows the available ones.` });
     expect(await asked("ollama:b:8b")).toEqual({ status: "failed", text: "", error: rejected.message });
     expect(await asked("ollama:a")).toEqual({ status: "failed", text: "", error: rejected.message });
+    rememberRoutes([]);
   });
 
   test("a context that does not fit an assumed window says no window is known for the model, and a known window says nothing about it", () => {

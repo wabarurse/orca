@@ -1,5 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { z } from "zod";
+import { ModelRequestError } from "../../api/errors";
+import { NO_TRACE, traceScope } from "../../api/usage";
+import { fakeExternal, textReply } from "../../test/external";
+import { completeRestarting } from "../loop/agent";
+import { resolveModel } from "../session";
 import { join, resolve } from "node:path";
 import { paths, saveConfig, loadConfig } from "../../config";
 import { main } from "../../cli/main";
@@ -217,5 +223,93 @@ describe("the plugin host", () => {
     expect(passed.ok).toBe(true);
     expect(String(passed.content)).toContain("(plugin coding-rules did not see this result: plugin host unavailable");
     await expect(run(worker, "task", { action: "list" }, context(c.id, "worker-fix", "worker", work, "fix-login"))).rejects.toThrow("plugin host unavailable");
+  }, 60_000);
+});
+
+describe("a model provider from a plugin", () => {
+  const home = tempHome("host-provider");
+  afterAll(() => { delete process.env.ORCA_HOST; delete process.env.ORCA_SELF; });
+  const chunk = (delta: Record<string, unknown>, finish: string | null = null) => ({ choices: [{ index: 0, delta, finish_reason: finish }] });
+
+  test("a turn whose plugin host is lost mid-stream is asked again on a new host and completes", async () => {
+    registerBuiltins([]);
+    process.env.ORCA_HOST = "process";
+    process.env.ORCA_SELF = JSON.stringify([process.execPath, MAIN]);
+    await install("example-host", "example-host");
+    const server = fakeExternal([{ id: "coder", extra: { meta: { n_ctx: 100000 } } }], { key: null, props: null, replies: [
+      { kind: "stall", chunks: [chunk({ role: "assistant", content: "par" })] }, textReply("done"),
+    ] });
+    const c = await createConversation(home.path(), "lost");
+    try {
+      mkdirSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true });
+      writeFileSync(join(paths.runtime, "auth", "api-keys", "echo", "work.json"), JSON.stringify({ url: `${server.url}/v1`, key: null, context: null }), { mode: 0o600 });
+      await saveConfig({ providerAccounts: { echo: "work" } });
+      const resolved = settled(await resolveModel(c.id, "echo:coder", null));
+      const first = await hostPid(c.id);
+      const pieces: string[] = [], notices: string[] = [];
+      const { turn } = await completeRestarting(resolved.provider, {
+        model: "echo:coder", system: "sys", messages: [{ role: "user", content: "hi" }], maxTokens: 500, tools: [],
+        onText: text => { pieces.push(text); if (text === "par") void stopHost(c.id); },
+        onNotice: text => { notices.push(text); },
+      }, [100]);
+      expect(turn.content).toEqual([{ type: "text", text: "done", citations: null }]);
+      expect(pieces).toEqual(["par", "done"]);
+      expect(notices.some(text => text.startsWith("response interrupted (connection); asking again (1/1)"))).toBe(true);
+      const second = await hostPid(c.id);
+      expect(second === null || second === first).toBe(false);
+    } finally {
+      await server.stop();
+      await stopHost(c.id);
+      await saveConfig({ providerAccounts: { echo: "" } });
+    }
+  }, 60_000);
+
+  test("a turn streams through the plugin host process: text arrives in pieces, tool calls, usage and the first token reach the trace, the request is what the chat client builds, and a stopped host is a clear error", async () => {
+    registerBuiltins([]);
+    process.env.ORCA_HOST = "process";
+    process.env.ORCA_SELF = JSON.stringify([process.execPath, MAIN]);
+    await install("example-host", "example-host");
+    const server = fakeExternal([{ id: "coder", extra: { meta: { n_ctx: 100000 } } }], { key: null, props: null, replies: [
+      { kind: "stream", chunks: [chunk({ role: "assistant", content: "hel" }), chunk({ content: "lo" }), chunk({ tool_calls: [{ index: 0, id: "call_1", function: { name: "bash", arguments: '{"command":"pwd"}' } }] }), chunk({}, "tool_calls"),
+        { choices: [], usage: { prompt_tokens: 1200, completion_tokens: 9, prompt_tokens_details: { cached_tokens: 1000 } } }] },
+      { kind: "status", status: 404, body: { error: { message: "no such model" } } },
+    ] });
+    const c = await createConversation(home.path(), "provider");
+    try {
+      mkdirSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true });
+      writeFileSync(join(paths.runtime, "auth", "api-keys", "echo", "work.json"), JSON.stringify({ url: `${server.url}/v1`, key: null, context: null }), { mode: 0o600 });
+      await saveConfig({ providerAccounts: { echo: "work" } });
+      await install("provider-only", "provider-only");
+      const shape = await shaped(c.id, "orchestrator", "orchestrator", home.path());
+      expect(shape.system).toContain("- example-host: ");
+      expect(shape.system).not.toContain("provider-only");
+      const resolved = settled(await resolveModel(c.id, "echo:coder", null));
+      expect([resolved.provider.name, resolved.provider.account]).toEqual(["echo", "echo:work"]);
+      const pieces: string[] = [];
+      const request = { model: "echo:coder", system: "sys", messages: [{ role: "user" as const, content: "hi" }], maxTokens: 500, onText: (text: string) => { pieces.push(text); },
+        tools: [{ name: "bash", description: "run", input_schema: { type: "object" as const, properties: { command: { type: "string" } } } }] };
+      const turn = await traceScope({ ...NO_TRACE, conversation: c.id, agent: "orchestrator" }, () => resolved.provider.complete(request));
+      expect(pieces).toEqual(["hel", "lo"]);
+      expect(turn).toEqual({ stop: "tool_use", completion: "tool_calls", inputTokens: 1200, usage: { input: 1200, output: 9, cachedInput: 1000 },
+        content: [{ type: "text", text: "hello", citations: null }, { type: "tool_use", id: "call_1", name: "bash", input: { command: "pwd" }, caller: { type: "direct" } }] });
+      expect(server.requests.find(entry => entry.path === "/v1/chat/completions")?.body).toEqual({ model: "coder", messages: [{ role: "system", content: "sys" }, { role: "user", content: "hi" }],
+        stream: true, stream_options: { include_usage: true }, max_tokens: 500, tools: [{ type: "function", function: { name: "bash", parameters: { type: "object", properties: { command: { type: "string" } } }, description: "run" } }], cache_prompt: true });
+      const line = z.object({ provider: z.string(), account: z.string(), conversation: z.string(), ttftMs: z.number(), usage: z.object({ cachedInput: z.number() }), toolNames: z.array(z.string()) }).loose()
+        .parse(JSON.parse(readFileSync(join(paths.root, "traces.jsonl"), "utf8").trim().split("\n").at(-1) ?? "{}"));
+      expect([line.provider, line.account, line.conversation, line.usage.cachedInput, line.toolNames]).toEqual(["echo", "echo:work", c.id, 1000, ["bash"]]);
+      expect(line.ttftMs).toBeGreaterThanOrEqual(0);
+      const rejected = await resolved.provider.complete(request).then(() => null, (error: unknown) => error);
+      expect(rejected instanceof ModelRequestError ? [rejected.reason, rejected.status] : rejected).toEqual(["model-unavailable", 404]);
+      expect(settled(await resolveModel(c.id, "echo:coder", null)).contextLimit).toBe(100000);
+      await stopHost(c.id);
+      process.env.ORCA_SELF = JSON.stringify(["false"]);
+      const down = await resolved.provider.complete(request).then(() => "", (error: unknown) => error instanceof Error ? error.message : String(error));
+      expect(down).toContain("echo (plugin example-host) did not answer: plugin host");
+      expect(down).toContain("orca reload restarts the plugin host.");
+    } finally {
+      await server.stop();
+      await stopHost(c.id);
+      await saveConfig({ providerAccounts: { echo: "" } });
+    }
   }, 60_000);
 });

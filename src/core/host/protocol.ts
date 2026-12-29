@@ -19,6 +19,7 @@ export const UiAskRecord = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("say"), text: z.string() }),
   z.object({ kind: z.literal("open"), path: z.string() }),
   z.object({ kind: z.literal("attach"), attach: AttachRecord }),
+  z.object({ kind: z.literal("browse"), url: z.string() }),
 ]);
 export type UiAsk = z.infer<typeof UiAskRecord>;
 
@@ -33,6 +34,7 @@ export const HostMessage = z.union([
   z.object({ kind: z.literal("answer"), id: z.number().int(), ok: z.literal(true), data: z.json() }),
   z.object({ kind: z.literal("answer"), id: z.number().int(), ok: z.literal(false), error: z.string() }),
   z.object({ kind: z.literal("ui"), id: z.string(), of: z.number().int(), ask: UiAskRecord }),
+  z.object({ kind: z.literal("stream"), of: z.number().int(), data: z.json() }),
 ]);
 export type HostMessage = z.infer<typeof HostMessage>;
 
