@@ -13,7 +13,8 @@ import { CLAUDE_BETAS } from "../anthropic";
 import { clearCatalogEfforts, modelCapabilities } from "../model/capabilities";
 import type { CompleteRequest, Provider } from "../provider";
 import { accounts } from "./accounts";
-import { apiKeyPath, forgetApiKey, readApiKey, saveApiKey } from "./api-keys";
+import { apiKeyPath, forgetApiKey, readApiKey, readStored, saveApiKey, writeStored } from "./api-keys";
+import { serverAddress } from "./server-address";
 import { runAntigravity } from "./antigravity";
 import { loginAntigravityBrowser, logoutAntigravity } from "./antigravity-browser";
 import { checkAntigravityProfile, forgetAntigravityProfile, readAntigravityProfiles, selectAntigravityProfile } from "./antigravity-profiles";
@@ -53,6 +54,40 @@ describe("/login arguments", () => {
 
   test.each(refused.map(args => [args]))("parseLogin refuses %p", args => {
     expect(parseLogin(args).ok).toBe(false);
+  });
+});
+
+describe("what plugin providers store", () => {
+  tempHome("stored-accounts");
+  const remoteHttp = "the echo address must be https (http is allowed for localhost, 127.0.0.1 and [::1])";
+
+  test.each([
+    ["http://localhost:11434", ok("http://localhost:11434")],
+    ["http://127.0.0.1:1234/v1/", ok("http://127.0.0.1:1234/v1")],
+    ["http://[::1]:8000", ok("http://[::1]:8000")],
+    ["https://gpu.example.com/llm/", ok("https://gpu.example.com/llm")],
+    ["http://gpu.example.com:8080", fail(remoteHttp)],
+    ["http://100.64.0.7:8080", fail(remoteHttp)],
+    ["ftp://localhost:21", fail(remoteHttp)],
+    ["https://user:pw@gpu.example.com", fail("the echo address must not contain a user name or password")],
+    ["https://gpu.example.com/v1?key=1", fail("the echo address must not contain a query or fragment")],
+    ["https://gpu.example.com/#x", fail("the echo address must not contain a query or fragment")],
+    ["localhost 8080", fail("not a web address: localhost 8080 (for example http://localhost:8080)")],
+  ])("serverAddress(%p): https, plain http only for loopback, no credentials, query or fragment", (typed, expected) => {
+    expect(serverAddress(typed, "echo", "http://localhost:8080")).toEqual(expected);
+  });
+
+  test("a provider's account is saved privately under its name and read back; a name that is not a plugin name is refused and touches nothing", async () => {
+    expect(await writeStored("echo", "work", { url: "http://localhost:8080" }, null)).toEqual(ok(null));
+    expect(statSync(apiKeyPath("echo", "work")).mode & 0o777).toBe(0o600);
+    expect(await readStored("echo", "work")).toEqual({ url: "http://localhost:8080" });
+    for (const bad of ["../echo", "Echo", "echo/x", ""]) {
+      expect((await writeStored(bad, "work", { url: "x" }, null)).ok).toBe(false);
+      expect(await readStored(bad, "work")).toBeNull();
+      expect((await forgetApiKey(bad, "work")).ok).toBe(false);
+    }
+    expect(existsSync(join(paths.runtime, "auth", "echo"))).toBe(false);
+    expect(await forgetApiKey("echo", "work", "echo account")).toEqual(ok("removed echo account echo:work"));
   });
 });
 

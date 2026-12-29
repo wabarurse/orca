@@ -17,15 +17,18 @@ export const apiKeyPath = (provider: string, profile: string) => join(keyDir(pro
 export const apiKey = z.string().trim().min(1).max(1024).regex(/^[\x21-\x7e]+$/);
 const storedKey = z.object({ apiKey });
 
+const PROVIDER_NAME = /^[a-z][a-z0-9-]{0,39}$/;
+export const providerName = (name: string): Result<string> => PROVIDER_NAME.test(name) ? ok(name) : fail(`${JSON.stringify(name)} is not a provider name (lowercase letters, digits and dashes)`);
+
 export function apiKeyProfiles(provider: string): string[] {
-  if (!existsSync(keyDir(provider))) return [];
+  if (!providerName(provider).ok || !existsSync(keyDir(provider))) return [];
   return readdirSync(keyDir(provider)).filter((f) => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\.json$/.test(f))
     .map((f) => f.slice(0, -5)).filter((p) => p !== "env").sort();
 }
 
 export async function readApiKey(provider: string, profile: string): Promise<string | null> {
   const named = parseProfile(profile);
-  if (!named.ok) return null;
+  if (!named.ok || !providerName(provider).ok) return null;
   const file = Bun.file(apiKeyPath(provider, named.data));
   if (!(await file.exists())) return null;
   const parsed = storedKey.safeParse(await file.json().catch((): unknown => null));
@@ -76,7 +79,7 @@ export async function saveApiKey(provider: KeyProvider, profile: string, key: st
 
 export async function readStored(provider: string, profile: string): Promise<unknown> {
   const named = parseProfile(profile);
-  if (!named.ok) return null;
+  if (!named.ok || !providerName(provider).ok) return null;
   const file = Bun.file(apiKeyPath(provider, named.data));
   if (!(await file.exists())) return null;
   return file.json().catch((): unknown => null);
@@ -85,6 +88,8 @@ export async function readStored(provider: string, profile: string): Promise<unk
 export async function writeStored(provider: string, profile: string, value: Record<string, unknown>, signal: AbortSignal | null): Promise<Result<null>> {
   const named = parseProfile(profile);
   if (!named.ok) return named;
+  const checked = providerName(provider);
+  if (!checked.ok) return checked;
   const path = apiKeyPath(provider, named.data);
   await withCredentialLock(path, () => writeTokens(path, value, signal ?? undefined));
   return ok(null);
@@ -93,6 +98,8 @@ export async function writeStored(provider: string, profile: string, value: Reco
 export async function forgetApiKey(provider: string, profile: string, kind = "API-key account"): Promise<Result<string>> {
   const named = parseProfile(profile);
   if (!named.ok) return named;
+  const checked = providerName(provider);
+  if (!checked.ok) return checked;
   const path = apiKeyPath(provider, named.data);
   if (!existsSync(path)) return fail(`no ${kind} ${provider}:${named.data}`);
   await withCredentialLock(path, () => rm(path, { force: true }));

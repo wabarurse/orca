@@ -3,7 +3,8 @@ import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node
 import { z } from "zod";
 import { ModelRequestError } from "../../api/errors";
 import { NO_TRACE, traceScope } from "../../api/usage";
-import { fakeExternal } from "../../test/external";
+import { fakeExternal, textReply } from "../../test/external";
+import { completeRestarting } from "../loop/agent";
 import { resolveModel } from "../session";
 import { join, resolve } from "node:path";
 import { paths, saveConfig, loadConfig } from "../../config";
@@ -229,6 +230,39 @@ describe("a model provider from a plugin", () => {
   const home = tempHome("host-provider");
   afterAll(() => { delete process.env.ORCA_HOST; delete process.env.ORCA_SELF; });
   const chunk = (delta: Record<string, unknown>, finish: string | null = null) => ({ choices: [{ index: 0, delta, finish_reason: finish }] });
+
+  test("a turn whose plugin host is lost mid-stream is asked again on a new host and completes", async () => {
+    registerBuiltins([]);
+    process.env.ORCA_HOST = "process";
+    process.env.ORCA_SELF = JSON.stringify([process.execPath, MAIN]);
+    await install("example-host", "example-host");
+    const server = fakeExternal([{ id: "coder", extra: { meta: { n_ctx: 100000 } } }], { key: null, props: null, replies: [
+      { kind: "stall", chunks: [chunk({ role: "assistant", content: "par" })] }, textReply("done"),
+    ] });
+    const c = await createConversation(home.path(), "lost");
+    try {
+      mkdirSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true });
+      writeFileSync(join(paths.runtime, "auth", "api-keys", "echo", "work.json"), JSON.stringify({ url: `${server.url}/v1`, key: null, context: null }), { mode: 0o600 });
+      await saveConfig({ providerAccounts: { echo: "work" } });
+      const resolved = settled(await resolveModel(c.id, "echo:coder", null));
+      const first = await hostPid(c.id);
+      const pieces: string[] = [], notices: string[] = [];
+      const { turn } = await completeRestarting(resolved.provider, {
+        model: "echo:coder", system: "sys", messages: [{ role: "user", content: "hi" }], maxTokens: 500, tools: [],
+        onText: text => { pieces.push(text); if (text === "par") void stopHost(c.id); },
+        onNotice: text => { notices.push(text); },
+      }, [100]);
+      expect(turn.content).toEqual([{ type: "text", text: "done", citations: null }]);
+      expect(pieces).toEqual(["par", "done"]);
+      expect(notices.some(text => text.startsWith("response interrupted (connection); asking again (1/1)"))).toBe(true);
+      const second = await hostPid(c.id);
+      expect(second === null || second === first).toBe(false);
+    } finally {
+      await server.stop();
+      await stopHost(c.id);
+      await saveConfig({ providerAccounts: { echo: "" } });
+    }
+  }, 60_000);
 
   test("a turn streams through the plugin host process: text arrives in pieces, tool calls, usage and the first token reach the trace, the request is what the chat client builds, and a stopped host is a clear error", async () => {
     registerBuiltins([]);

@@ -31,9 +31,11 @@ export type Assembled = {
 
 export type AssembleInput = { conversation: string; agent: string; bundle: string; branch: string | null; cwd: string; directory: string; trusted: boolean };
 
+const empty = (value: unknown): boolean => value === null || (Array.isArray(value) ? value.length === 0 : typeof value === "object" && Object.keys(value).length === 0);
+
 function providerOnly(plugin: RegistryPlugin): boolean {
-  const c = plugin.manifest.contributes;
-  return c.providers.length > 0 && c.tools.length === 0 && c.prompt.length === 0 && c.skills.length === 0 && c.storage.length === 0 && c.hooks.length === 0 && c.commands.length === 0;
+  const { providers, ...rest } = plugin.manifest.contributes;
+  return providers.length > 0 && Object.values(rest).every(empty);
 }
 
 export async function assemble(input: AssembleInput): Promise<Result<Assembled>> {

@@ -2,7 +2,7 @@ import { runAntigravityChat } from "./antigravity-chat";
 import { rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { metered } from "../api";
-import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, modelNameProblem, prefetchContextLimits, validateSettings, type RequestSettings } from "../api/model";
+import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, modelNameProblem, prefetchContextLimits, UNROUTED, validateSettings, type RequestSettings } from "../api/model";
 import type { Provider, TraceParent } from "../api";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { ensureDataDirs } from "./bubbles";
@@ -55,7 +55,7 @@ export async function resolveModel(conversation: string, override: string | null
   const problem = modelNameProblem(model);
   if (problem !== null) return fail(`unknown model ${JSON.stringify(model)}${own ? "" : " saved for this chat"}: ${problem}. ${MODEL_FIX}`);
   const { name, provider } = await modelProvider(conversation, model, config);
-  if (!provider.ok) return fail(`model ${JSON.stringify(model)} uses ${name}: ${provider.error} Or choose another model with /model.`);
+  if (!provider.ok) return fail(`${name === UNROUTED ? provider.error : `model ${JSON.stringify(model)} uses ${name}: ${provider.error}`} Or choose another model with /model.`);
   const effort = effortOverride ?? (own ? null : meta?.effort ?? null);
   const fast = !own && meta?.fast === true;
   const unsure = contextWindow({}, model).estimated || (effort !== null && !knownEfforts(model).includes(effort)) || fast;

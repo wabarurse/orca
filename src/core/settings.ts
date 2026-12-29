@@ -2,13 +2,13 @@ import { antigravityModels } from "../api/antigravity-models";
 import { checkAntigravityProfile, readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import type { Provider } from "../api";
 import { accountPatch, configuredProfile, readApiKey, type Account, type ProviderName } from "../api/auth";
-import { isNative, modelCapabilities, modelContextLimit, modelNameProblem, offersModel, providerFor, someOf } from "../api/model";
+import { isNative, UNROUTED, modelCapabilities, modelContextLimit, modelNameProblem, offersModel, providerFor, someOf } from "../api/model";
 import { errorMessage, loadConfig, ok, fail, paths, saveConfig, type Result } from "../config";
 import { busy } from "./daemon/client";
 import { readConversation, saveConversation, type Conversation } from "./conversations";
 import { withStorageLock } from "./lock";
 import { learnCatalog } from "./session";
-import { allAccounts, listedModel, loadRoutes, modelProvider, NO_PLUGIN_PROVIDER, pluginRoute, pluginRoutes, preferredModel, providerNamed, providerOf, providerWarning } from "./providers";
+import { allAccounts, listedModel, loadRoutes, modelProvider, pluginRoute, pluginRoutes, preferredModel, providerNamed, providerOf, providerWarning, unservedModel } from "./providers";
 
 export type Choice<T> = { value: T; label: string; detail: string; current: boolean };
 
@@ -59,7 +59,7 @@ export async function checkModel(conversation: string, model: string): Promise<R
   const scripted = process.env.ORCA_SCRIPTED;
   if (scripted !== undefined && scripted.length > 0) return ok(model);
   const { name, provider: loaded } = await modelProvider(conversation, model);
-  if (!loaded.ok) return refused(model, name === "none" ? `has an id ${NO_PLUGIN_PROVIDER}. ${MODEL_LIST_HINT}` : `would use ${name}, and ${loaded.error} ${MODEL_LIST_HINT}`);
+  if (!loaded.ok) return refused(model, name === UNROUTED ? `${unservedModel(model)}.` : `would use ${name}, and ${loaded.error} ${MODEL_LIST_HINT}`);
   if (modelContextLimit(model) !== undefined) return ok(model);
   const account = loaded.data.account ?? name;
   const listed = await listModels(loaded.data);
@@ -243,12 +243,17 @@ const missingWhere = (provider: ProviderName): string => isNative(provider) ? "i
 
 const noModels = (account: Account, model: string): string => `${isNative(account.provider) ? account.provider : pluginRoute(account.provider)?.entry.label ?? account.provider} offers no models for ${account.id}; this chat keeps ${model}`;
 
+async function keyedAccount(conversation: string, account: Account): Promise<boolean> {
+  if (isNative(account.provider)) return await readApiKey(account.provider, account.profile) !== null;
+  if (pluginRoutes().length === 0) await loadRoutes(conversation);
+  return true;
+}
+
 export async function useAccount(conversation: Conversation, account: Account): Promise<Result<{ conversation: Conversation; note: string }>> {
   const model = conversation.model ?? (await loadConfig()).model;
   if (conversation.antigravity !== null && await busy(conversation.id)) return fail("Wait for this chat’s current turn to finish before switching accounts.");
   const plugin = !isNative(account.provider);
-  if (plugin && pluginRoutes().length === 0) await loadRoutes(conversation.id);
-  const keyed = plugin || await readApiKey(account.provider, account.profile) !== null;
+  const keyed = await keyedAccount(conversation.id, account);
   if (await providerOf(conversation.id, model) === account.provider) {
     await saveConfig(accountPatch(account.provider, account.profile));
     const next = { ...conversation, antigravity: null };

@@ -169,8 +169,12 @@ host.provider("echo", {
   the frontend that asked, `ui.signal` is its cancel (Esc in the TUI). `warning(profile, model, signal)`: a line shown
   after `/model` and `/accounts` (a small context, say), or `null`. `search`: `null`, or web search for the
   `web_search` tool when `"search": true`.
-- When the host is down, a turn on a plugin provider fails with `<name> (plugin <plugin>) did not answer: …; orca
-  reload restarts the plugin host`.
+- When the host cannot start, a turn on a plugin provider fails with `<name> (plugin <plugin>) did not answer: …; orca
+  reload restarts the plugin host`. When it is lost mid-stream (`orca reload`, `orca pull`, a crash), the turn is asked
+  again on a new host after 2 s and 8 s, like an interrupted native stream.
+- A plugin that contributes only `providers` is left out of the system prompt's "Plugins on in this bubble" list:
+  agents have nothing of it to call, and the prompt (and its cache) stays what it was before the provider moved out of
+  the core. Add any other contribution and it is listed.
 
 ## Tests (plugin.json shape)
 

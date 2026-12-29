@@ -7,7 +7,7 @@ import { isNative, looksNative, providerFor, rememberCatalogEfforts, rememberCat
 import { callTrace, type CallTrace } from "../api/usage";
 import type { SearchResult } from "../api/search";
 import { fail, loadConfig, ok, type Config, type Result } from "../config";
-import { hostCall, type Frontend } from "./host/client";
+import { hostCall, hostLost, type Frontend } from "./host/client";
 import type { ManifestProvider } from "./host/manifest";
 import { fillTemplate } from "./host/manifest";
 import { ErrorRecord, ProviderDeltaRecord, type ProviderOp, type WireRequest } from "./host/provider";
@@ -37,12 +37,19 @@ export async function providerOf(conversation: string, model: string): Promise<s
   return providerFor(model);
 }
 
-export const NO_PLUGIN_PROVIDER = "no provider plugin that is on in this chat's bubble serves it; orca plugin list shows the plugins (orca plugin enable <name> turns one on)";
+const PREFIX = /^([a-z][a-z0-9-]*):/;
+
+export function unservedModel(model: string): string {
+  const prefix = PREFIX.exec(model)?.[1];
+  const plugin = prefix ?? "openrouter";
+  const ids = prefix === undefined ? "ids with a / (vendor/model)" : `ids starting with ${prefix}:`;
+  return `needs a provider plugin: ${ids} come from a plugin like ${plugin}, and none that serves them is on in this chat's bubble. orca plugin list shows the installed plugins; orca plugin enable ${plugin} turns it on`;
+}
 
 export async function providerNamed(conversation: string, name: string, profile: string): Promise<Result<Provider>> {
   if (isNative(name)) return loadProvider(name, { profile });
   const route = pluginRoute(name) ?? (await loadRoutes(conversation), pluginRoute(name));
-  if (route === null) return fail(name === UNROUTED ? `the model has an id ${NO_PLUGIN_PROVIDER}.` : `provider ${name}: ${NO_PLUGIN_PROVIDER}.`);
+  if (route === null) return fail(`no provider plugin named ${name} is on in this chat's bubble; orca plugin enable ${name} turns it on if it is installed.`);
   const named = profile.length > 0 ? profile : "default";
   if (await readStored(name, named) === null) return fail(`${name} account '${named}' is not set up; run /login ${name} ${named}.`);
   return ok(pluginProvider(conversation, route, named));
@@ -50,6 +57,7 @@ export async function providerNamed(conversation: string, name: string, profile:
 
 export async function modelProvider(conversation: string, model: string, config: Config | null = null): Promise<{ name: string; provider: Result<Provider> }> {
   const name = await providerOf(conversation, model);
+  if (name === UNROUTED) return { name, provider: fail(`model ${JSON.stringify(model)} ${unservedModel(model)}.`) };
   return { name, provider: await providerNamed(conversation, name, configuredProfile(config ?? await loadConfig(), name)) };
 }
 
@@ -84,8 +92,11 @@ function turnOf(raw: z.infer<typeof TurnRecord>): Turn {
   return turn;
 }
 
-const unreachable = (route: PluginRoute, error: string): Error =>
-  new ModelRequestError("permanent", undefined, "setup", `${route.entry.name} (plugin ${route.plugin}) did not answer: ${error}. orca reload restarts the plugin host.`);
+function unreachable(route: PluginRoute, error: string): Error {
+  const what = `${route.entry.name} (plugin ${route.plugin})`;
+  if (hostLost(error)) return new ModelRequestError("interrupted", undefined, "connection", `${what} lost its plugin host during the request: ${error}.`);
+  return new ModelRequestError("permanent", undefined, "setup", `${what} did not answer: ${error}. orca reload restarts the plugin host.`);
+}
 
 export function wireRequest(request: CompleteRequest, profile: string): WireRequest {
   return {
@@ -99,6 +110,7 @@ function call<T>(conversation: string, route: PluginRoute, op: ProviderOp, param
 }
 
 const NOTHING = { signal: null, frontend: null, stream: null };
+export const MODELS_MS = 20_000;
 
 function deltaSink(name: string, request: CompleteRequest, trace: CallTrace): (data: unknown) => void {
   return data => {
@@ -136,7 +148,7 @@ export function pluginProvider(conversation: string, route: PluginRoute, profile
       return turnOf(answer.data.turn);
     },
     async models() {
-      const answer = await call(conversation, route, "models", { profile }, z.array(ModelRecord), NOTHING);
+      const answer = await call(conversation, route, "models", { profile }, z.array(ModelRecord), { ...NOTHING, signal: AbortSignal.timeout(MODELS_MS) });
       if (!answer.ok) throw new Error(answer.error);
       for (const model of answer.data) details.set(model.id, model);
       rememberCatalogLimits(answer.data.map(model => [model.id, model.context]));

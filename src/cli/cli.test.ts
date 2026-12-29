@@ -680,6 +680,11 @@ describe("a provider a plugin adds", () => {
     await saveConfig({ providerAccounts: { echo: "" } });
   });
 
+});
+
+describe("a provider a plugin adds, saved before or not on", () => {
+  const home = tempHome("cli-plugin-provider-kept");
+
   test("an account saved before its provider became a plugin keeps working: the stored file and the <name>Account key in config.toml", async () => {
     await installExampleHost();
     const chat = await createConversation(home.path(), "kept");
@@ -696,12 +701,17 @@ describe("a provider a plugin adds", () => {
     } finally { await server.stop(); await saveConfig({ providerAccounts: { echo: "" } }); }
   });
 
-  test("a model id that no plugin provider on in the bubble serves is refused with what to do, and the chat keeps its model", async () => {
-    const chat = await createConversation(home.path(), "unserved");
-    for (const id of ["acme/coder", "ollama:qwen3"]) {
+  test("a model id that no plugin provider on in the bubble serves is refused naming the plugin to turn on, and a chat already on it says so when it resolves", async () => {
+    for (const [id, plugin] of [["acme/coder", "openrouter"], ["ollama:qwen3", "ollama"]] as const) {
+      const chat = await createConversation(home.path(), "unserved");
       const done = await orcaModel(chat.id, [id]);
       expect({ code: done.code, model: done.model }).toEqual({ code: 2, model: null });
-      expect(done.text).toContain("no provider plugin that is on in this chat's bubble serves it");
+      expect(done.text).toContain(`needs a provider plugin`);
+      expect(done.text).toContain(`orca plugin enable ${plugin}`);
+      await savedOn(chat.id, id);
+      const resolved = await resolveModel(chat.id, null, null);
+      expect(resolved.ok ? "" : resolved.error).toStartWith(`model ${JSON.stringify(id)} needs a provider plugin: `);
+      expect(resolved.ok ? "" : resolved.error).not.toContain("uses none");
     }
   });
 });

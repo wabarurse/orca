@@ -514,6 +514,11 @@ export const HelloRecord = z.object({ pid: z.number(), build: z.string(), starte
 
 export type Serving = { server: Server; connections: () => number; close: () => Promise<void> };
 
+const streamTo = (send: (message: HostMessage) => void, of: number) => (data: unknown): void => {
+  const json = z.json().safeParse(data);
+  if (json.success) send({ kind: "stream", of, data: json.data });
+};
+
 export function serve(host: PluginHost, socket: string, control: HostControl): Promise<Serving> {
   const sockets = new Set<Socket>();
   const table = methods(host, control);
@@ -539,8 +544,7 @@ export function serve(host: PluginHost, socket: string, control: HostControl): P
         asks.set(id, resolve);
         send({ kind: "ui", id, of: m.id, ask });
       });
-      const stream = (data: unknown): void => { const json = z.json().safeParse(data); if (json.success) send({ kind: "stream", of: m.id, data: json.data }); };
-      void method({ params: m.params, frontend, signal: abort.signal, stream }).then(
+      void method({ params: m.params, frontend, signal: abort.signal, stream: streamTo(send, m.id) }).then(
         data => { const json = z.json().safeParse(data ?? null); send(json.success ? { kind: "answer", id: m.id, ok: true, data: json.data } : { kind: "answer", id: m.id, ok: false, error: `${m.method} answered something that is not JSON` }); },
         (error: unknown) => { send({ kind: "answer", id: m.id, ok: false, error: errorMessage(error) }); },
       ).finally(() => { calls.delete(m.id); });

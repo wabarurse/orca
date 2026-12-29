@@ -21,6 +21,9 @@ const QUICK = ["hello", "registry", "hook", "status", "tab.rows", "tab.details",
 const SLOW = ["drain", "lifecycle", "emit"];
 const REPEATABLE = ["hello", "registry", "status", "tab.rows", "tab.details", "memory", "runners"];
 const STOPPED = "plugin host stopped during the call (it crashed or reloaded); retry";
+const STALLED = "plugin host did not answer for";
+
+export const hostLost = (error: string): boolean => error === STOPPED || error.startsWith(STALLED);
 
 const limitOf = (method: string): number | null => QUICK.includes(method) ? HOST_LIMITS.quickMs : SLOW.includes(method) ? HOST_LIMITS.slowMs : null;
 const seconds = (ms: number): string => `${String(Math.round(ms / 100) / 10)} s`;
@@ -84,7 +87,7 @@ class Connection {
       this.missed = this.heard ? 0 : this.missed + 1;
       this.heard = false;
       if (this.missed < HOST_LIMITS.misses) { this.write({ kind: "call", id: 0, method: "ping", params: {} }); return; }
-      this.ending = `plugin host did not answer for ${seconds(HOST_LIMITS.misses * HOST_LIMITS.pulseMs)}; it was stopped, retry`;
+      this.ending = `${STALLED} ${seconds(HOST_LIMITS.misses * HOST_LIMITS.pulseMs)}; it was stopped, retry`;
       stall();
       this.socket.destroy();
     }, HOST_LIMITS.pulseMs);
