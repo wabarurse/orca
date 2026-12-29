@@ -19,7 +19,9 @@ import { readInputHistory, recordInput, remember } from "../core/input-history";
 import { pending } from "../core/inbox";
 import type { PluginProblem } from "../core/plugins/loader";
 import type { RegistryPlugin } from "../core/host/plugin";
-import { hostRegistry, pluginCounts, tabDetails, tabRows, uiTool } from "../core/host/remote";
+import { hostRegistry, pluginCounts, tabDetails, tabRows } from "../core/host/remote";
+import { userTool } from "../core/host/user-tool";
+import { setFaultReport } from "./plugin-ui/faults";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, pluginData, readBubble, setBubblePlugin, settleBubble } from "../core/bubbles";
 import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
@@ -76,6 +78,14 @@ async function agentRuns(conversation: string): Promise<AgentRun[]> {
 }
 
 type Loaded = Awaited<ReturnType<typeof loadUis>>;
+
+const FIXED_ACTIONS: Record<string, string> = { agents: "enter attach · s stop", bubbles: "enter open a chat, or start one in the bubble · e rename a bubble · d delete a chat", plugins: "enter open its page · t on/off for this bubble" };
+
+function pageActions(tab: { id: string; plugin: BoundUi | null } | undefined): string {
+  if (tab === undefined) return "";
+  if (tab.plugin === null) return FIXED_ACTIONS[tab.id] ?? "";
+  return [...(tab.plugin.ui.tabs.find(x => x.id === tab.id)?.actions.map(a => `${a.key} ${a.label}`) ?? []), "a archive", "A all", "u restore"].join(" · ");
+}
 
 type Opened = {
   transcript: Transcript;
@@ -251,6 +261,7 @@ export class App {
     this.deps.terminal.onKey(key => { this.key(key).catch((error: unknown) => { this.failed(error); }); });
     this.deps.terminal.onResize(() => { this.draw(); });
     this.deps.terminal.onAction(action => { this.action(action); });
+    setFaultReport((plugin, error) => { this.fault(plugin, error); });
     this.deps.terminal.open();
     this.timer = setInterval(() => { if (this.polling === null) this.poll().catch((error: unknown) => { this.failed(error); }); }, POLL_MS);
     this.frame = setInterval(() => { if (this.animating()) this.draw(); }, FRAME_MS);
@@ -264,6 +275,7 @@ export class App {
     if (this.timer !== null) clearInterval(this.timer);
     if (this.frame !== null) clearInterval(this.frame);
     this.alerts.leave();
+    setFaultReport(null);
     this.deps.terminal.close();
   }
 
@@ -300,13 +312,27 @@ export class App {
         if (ran.ok) await this.deliverQueued();
         return ran.ok ? ok(null) : ran;
       },
-      tool: (name, input) => uiTool(id, plugin, name, input, directory),
+      tool: (name, input) => userTool(id, plugin, name, input, directory, question => this.ask({ kind: "confirm", question })),
       rows: tab => settle(() => tabRows(id, plugin.name, tab)),
       details: (tab, row) => settle(() => tabDetails(id, plugin.name, tab, row)),
       data: async scope => pluginData(id, plugin.name, scope),
       open: url => { this.action({ kind: "link", url }); },
       note: text => { this.flash(`${plugin.name}: ${text}`); },
     };
+  }
+
+  private fault(plugin: string | null, error: string): void {
+    const id = this.current?.conversation.id;
+    if (id === undefined) return;
+    this.uiProblem(id, plugin ?? "orca", `${plugin === null ? "unhandled rejection" : "uncaught error"}: ${error}`);
+    if (plugin === null) return;
+    this.current?.chat.components.fault(plugin);
+    const view = this.page?.view ?? null;
+    if (view !== null && view.plugin === plugin) { view.fail(`uncaught error: ${error}`); this.reloadPage(); }
+  }
+
+  private reloadPage(): void {
+    this.loadPage().then(() => { this.draw(); }, (error: unknown) => { this.failed(error); });
   }
 
   private readonly uiProblems = new Set<string>();
@@ -1297,19 +1323,21 @@ export class App {
         page.rows = agentRows(runs, localClock(this.deps.now()));
         const kept = page.rows.findIndex(row => row.id === selected);
         if (kept !== -1) page.index = kept;
-      } else if (await this.componentPage(page, tab.plugin.name, tab.id)) {
-        return;
-      } else {
-        const def = tab.plugin.ui.tabs.find(t => t.id === tab.id);
-        const rows = def === undefined ? [] : await def.rows(tab.plugin.ctx);
-        page.rows = shelved(rows, await shelfEntry(this.conversation.id, shelfKey(tab.plugin.name, tab.id)), page.archiveOpen);
-      }
+      } else if (await this.pluginTabRows(page, tab.plugin, tab.id)) return;
       page.index = settleRow(page.rows, page.index);
       page.error = null;
       const row = page.rows[page.index];
       const details = row === undefined ? [] : await this.details(tab, row);
       if (page.rows[page.index]?.id === row?.id) page.details = details;
     } catch (error) { page.error = errorMessage(error); page.rows = []; page.details = []; }
+  }
+
+  private async pluginTabRows(page: Page, plugin: BoundUi, id: string): Promise<boolean> {
+    if (await this.componentPage(page, plugin.name, id)) return true;
+    const def = plugin.ui.tabs.find(t => t.id === id);
+    const rows = def === undefined ? [] : await def.rows(plugin.ctx);
+    page.rows = shelved(rows, await shelfEntry(this.conversation.id, shelfKey(plugin.name, id)), page.archiveOpen);
+    return false;
   }
 
   private async componentPage(page: Page, plugin: string, id: string): Promise<boolean> {
@@ -1332,6 +1360,7 @@ export class App {
     const view = this.liveView();
     if (view === null || key.name === "escape") return false;
     if (view.press(key)) return true;
+    if (view.failed() !== null) { this.reloadPage(); return true; }
     const moves = ["tab", "left", "right"].includes(key.name) || /^[1-9hlqr]$/.test(char);
     return !moves;
   }
@@ -1381,16 +1410,16 @@ export class App {
     else if (tab?.id === "agents" && key.name === "enter") { await this.attachAgent(page.rows[page.index]); }
     else if (tab?.id === "agents" && char === "s") await this.stopRow(page);
     else if (tab !== undefined && tab.plugin !== null && (char === "a" || char === "A" || char === "u" || (key.name === "enter" && isHeading(page.rows[page.index])))) await this.shelve(tab.plugin, tab.id, page, char);
-    else if (tab !== undefined && tab.plugin !== null) {
-      const def = tab.plugin.ui.tabs.find(t => t.id === tab.id);
-      const pressed = key.name === "enter" ? "enter" : char;
-      const action = isHeading(page.rows[page.index]) ? undefined : def?.actions.find(a => a.key === pressed);
-      if (action !== undefined) {
-        try { await action.run(page.rows[page.index] ?? null, this.host(tab.plugin)); await this.deliverQueued(); } catch (error) { page.status = `${action.label}: ${errorMessage(error)}`; }
-      }
-    }
+    else if (tab !== undefined && tab.plugin !== null) await this.tabAction(page, tab.plugin, tab.id, key.name === "enter" ? "enter" : char);
     await this.loadPage();
     this.draw();
+  }
+
+  private async tabAction(page: Page, plugin: BoundUi, id: string, pressed: string): Promise<void> {
+    const def = plugin.ui.tabs.find(t => t.id === id);
+    const action = isHeading(page.rows[page.index]) ? undefined : def?.actions.find(a => a.key === pressed);
+    if (action === undefined) return;
+    try { await action.run(page.rows[page.index] ?? null, this.host(plugin)); await this.deliverQueued(); } catch (error) { page.status = `${action.label}: ${errorMessage(error)}`; }
   }
 
   private async pageWheel(page: Page, key: Key): Promise<void> {
@@ -1463,6 +1492,7 @@ export class App {
   }
 
   private drewComponent(): boolean {
+    this.current?.chat.components.frame();
     const shown = this.page?.view ?? null;
     if (this.shownView !== null && this.shownView !== shown) this.shownView.dispose();
     this.shownView = shown;
@@ -1482,9 +1512,10 @@ export class App {
     const head = renderWork({ tabs: tabs.map(x => ({ id: x.id, title: x.title, count: x.count })), active: page.tab, rows: [], index: 0, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, t.cols, t.rows)[0] ?? "";
     const height = Math.max(1, t.rows - 3);
     const rows = [head, "", ...Array.from({ length: height }, () => ""), fit(status, t.cols)];
+    const before = view.mounted();
     t.show({ kind: "page", rows, cursor: 0, col: 0, component: { key: view.key, top: 2, height, mount: (ctx, width, rowsFor) => view.mount(ctx, width, rowsFor) } });
-    if (view.failed() !== null) this.loadPage().then(() => { this.draw(); }, (error: unknown) => { this.failed(error); });
-    else if (view.hint() !== hint) this.draw();
+    if (view.failed() !== null) this.reloadPage();
+    else if (!before && view.mounted() && view.hint() !== hint) this.draw();
   }
 
   private draw(): void {
@@ -1494,7 +1525,7 @@ export class App {
     if (this.page !== null) {
       const tabs = this.tabs();
       const tab = tabs[this.page.tab];
-      const actions = tab?.id === "agents" ? "enter attach · s stop" : tab?.id === "bubbles" ? "enter open a chat, or start one in the bubble · e rename a bubble · d delete a chat" : tab?.id === "plugins" ? "enter open its page · t on/off for this bubble" : [...(tab?.plugin?.ui.tabs.find(x => x.id === tab.id)?.actions.map(a => `${a.key} ${a.label}`) ?? []), ...(tab !== undefined && tab.plugin !== null ? ["a archive", "A all", "u restore"] : [])].join(" · ");
+      const actions = pageActions(tab);
       const status = this.modal !== null ? this.modalLine(this.modal) : this.note.length > 0 ? this.note : this.page.status.length > 0 ? this.page.status
         : dim(`j/k move · tab/h/l switch · ${actions}${actions.length > 0 ? " · " : ""}r reload · esc close`);
       this.page.top = workTop(this.page, t.rows);

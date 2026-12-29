@@ -5,7 +5,7 @@ import type { screens } from "../components";
 import { noCustomBoxes, type CustomBoxes } from "../view";
 import type { BoxComponent, TabComponent, UiActions } from "./api";
 import { loadUi, type Loaded } from "./load";
-import { drawBox, MountedTab, uiTheme } from "./mount";
+import { drawBox, FRAME_BOXES_MS, MountedTab, uiTheme } from "./mount";
 
 export type ComponentsEnv = {
   conversation: string;
@@ -26,6 +26,8 @@ export class ChatComponents {
   private readonly slow = new Set<string>();
   private readonly schemas = new Map<string, z.ZodType>();
   private key = "";
+  private spent = 0;
+  private skipped = false;
   custom: CustomBoxes = noCustomBoxes;
 
   constructor(private readonly env: ComponentsEnv) {}
@@ -41,13 +43,22 @@ export class ChatComponents {
     this.rebuild();
   }
 
+  frame(): void { this.spent = 0; }
+
+  fault(plugin: string): void {
+    if (!this.plugins.has(plugin)) return;
+    this.ready.set(plugin, { boxes: new Map(), tabs: new Map() });
+    this.rebuild();
+    this.env.changed();
+  }
+
   async tab(name: string, id: string): Promise<MountedTab | null> {
     const plugin = this.plugins.get(name);
     if (plugin === undefined) return null;
     const loaded = await this.load(plugin);
     const component: TabComponent | undefined = loaded?.tabs.get(id);
     if (component === undefined) return null;
-    return new MountedTab(`${name}\0${id}\0${plugin.hash}\0${crypto.randomUUID()}`, component, this.base(plugin), error => { this.env.problem(name, `tab ${id} ${error}`); });
+    return new MountedTab(`${name}\0${id}\0${plugin.hash}\0${crypto.randomUUID()}`, name, component, this.base(plugin), error => { this.env.problem(name, `tab ${id} ${error}`); });
   }
 
   private base(plugin: RegistryPlugin): { theme: ReturnType<typeof uiTheme>; actions: UiActions; plugin: { name: string; conversation: string; directory: string } } {
@@ -71,6 +82,12 @@ export class ChatComponents {
       this.loading.delete(plugin.name);
       if (loaded !== null && loaded.boxes.size > 0) { this.rebuild(); this.env.changed(); }
     }, (error: unknown) => { this.loading.delete(plugin.name); this.env.problem(plugin.name, String(error)); });
+  }
+
+  private overBudget(plugin: string): void {
+    if (this.skipped) return;
+    this.skipped = true;
+    this.env.problem(plugin, `boxes took over ${String(FRAME_BOXES_MS)} ms in one frame; the rest show their saved parts until the next resize`);
   }
 
   private rebuild(): void {
@@ -98,7 +115,9 @@ export class ChatComponents {
       key: `${block.uuid}:${String(width)}:${plugin.hash}`,
       mount: ctx => {
         if (this.slow.has(slot)) return null;
+        if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); return null; }
         const drawn = drawBox(component, { ...this.base(plugin), ctx, data: block.data, title: block.title, width });
+        this.spent += drawn.ms;
         if (drawn.ok) return drawn.node;
         if (drawn.slow) this.slow.add(slot);
         this.env.problem(plugin.name, `box ${block.kind} ${drawn.error}; showing its saved parts`);

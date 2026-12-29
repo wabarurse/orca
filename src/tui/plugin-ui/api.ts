@@ -33,7 +33,8 @@ export type UiActions = {
 export type UiPlugin = { name: string; conversation: string; directory: string };
 
 export type BoxProps<D> = { ctx: RenderContext; data: D; title: string | null; width: number; theme: Theme; actions: UiActions; plugin: UiPlugin };
-export type BoxComponent<D> = (props: BoxProps<D>) => Renderable;
+export type BoxView = { node: Renderable; dispose: (() => void) | null };
+export type BoxComponent<D> = (props: BoxProps<D>) => Renderable | BoxView;
 
 export type TabProps = { ctx: RenderContext; width: number; height: number; theme: Theme; actions: UiActions; plugin: UiPlugin };
 export type TabView = {

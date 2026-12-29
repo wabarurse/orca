@@ -66,6 +66,7 @@ import type { ${pascal(name)}Contract } from "./contract";
 
 export const activate: Activate<${pascal(name)}Contract> = async host => {
   host.tool("${tool}", async (input, caller) => ({ ok: true, text: \`${tool}: \${input.text} (from \${caller.agent})\`, view: null }));
+  host.tab("page", { rows: async () => [{ id: "page", name: "${name}", status: "", info: "the TUI draws this page with ui.ts; these rows are its fallback", tone: "normal" }], details: async () => [] });
 };
 `,
     "ui.ts": `import { bold, BoxRenderable, fg, StyledText, TextRenderable, type Components, type TabComponent } from "orca/ui";

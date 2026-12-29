@@ -51,6 +51,8 @@ export function eventMapSource(contracts: string[]): string {
 
 const isPluginFolder = (dir: string): boolean => existsSync(join(dir, "index.ts")) || existsSync(join(dir, MANIFEST_FILE));
 
+const uiLine = (file: string | null): string => file === null ? "no components" : `components in ${file} (drawn by the TUI)`;
+
 export function describeManifest(manifest: Manifest, dir: string): string[] {
   const c = manifest.contributes;
   const listed = (names: string[]): string => names.length > 0 ? names.join(", ") : "none";
@@ -60,7 +62,7 @@ export function describeManifest(manifest: Manifest, dir: string): string[] {
     `  hooks: ${listed(c.hooks.map(h => `${h.event}${h.tools === null ? "" : ` [${h.tools.join(", ")}]`}${h.roles === null ? "" : ` for ${h.roles.join(", ")}`}`))}`,
     `  events: sends ${listed(Object.keys(c.events))}; hears ${listed(c.hears)}`,
     `  storage: ${c.storage.length > 0 ? c.storage.map(s => `${s.scope}: ${s.about}`).join("; ") : "none"}`,
-    `  ui: ${manifest.ui === null ? "no components" : `components in ${manifest.ui} (drawn by the TUI)`}; tabs ${listed(c.tabs.map(t => t.title))}; commands ${listed(c.commands.map(x => `/${manifest.name} ${x.name}`))}; status ${String(c.status.length)}`,
+    `  ui: ${uiLine(manifest.ui)}; tabs ${listed(c.tabs.map(t => t.title))}; commands ${listed(c.commands.map(x => `/${manifest.name} ${x.name}`))}; status ${String(c.status.length)}`,
     `  background: ${c.memory === null ? "" : `memory section "${c.memory.title}"; `}${c.runner === null ? "no runner" : `runner ${c.runner.name}`}; activation ${activationEvents(manifest).join(", ")}`,
     `  providers: ${listed(c.providers.map(p => `${p.name} (${p.prefix === null ? "vendor/model ids" : `${p.prefix}<model>`}; login ${p.login.join(", ")})`))}`,
     `  folder: ${dir}`,
@@ -128,6 +130,11 @@ async function newPlugin(args: string[], out: Out): Promise<number> {
   return 0;
 }
 
+function preloads(core: string): string[] {
+  const ui = join(APP_ROOT, "src/tui/plugin-ui/preload.ts");
+  return ["--preload", core, ...(existsSync(ui) ? ["--preload", ui] : [])];
+}
+
 async function run(argv: string[], cwd: string, env: Record<string, string | undefined>): Promise<{ code: number; out: string }> {
   const proc = Bun.spawn(argv, { cwd, env, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
@@ -182,11 +189,11 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
     } else out("skip types (no TypeScript next to this orca)\n");
     const tests = (await readdir(dir, { recursive: true })).filter(file => String(file).endsWith(".test.ts") && !String(file).includes("node_modules"));
     const bun = process.execPath.endsWith("bun") ? process.execPath : Bun.which("bun");
-    const preload = join(APP_ROOT, "src/core/plugins/preload.ts"), uiPreload = join(APP_ROOT, "src/tui/plugin-ui/preload.ts");
+    const preload = join(APP_ROOT, "src/core/plugins/preload.ts");
     if (tests.length > 0 && bun === null) out("skip tests (bun is not on PATH)\n");
     else if (tests.length > 0 && !existsSync(preload)) out("skip tests (no orca source next to this orca)\n");
     else if (tests.length > 0 && bun !== null) {
-      const result = await run([bun, "test", "--preload", preload, ...(existsSync(uiPreload) ? ["--preload", uiPreload] : []), ...tests.map(file => `./${String(file)}`)], dir, { ...process.env, ORCA_HOME: home });
+      const result = await run([bun, "test", ...preloads(preload), ...tests.map(file => `./${String(file)}`)], dir, { ...process.env, ORCA_HOME: home });
       if (result.code === 0) out(`ok   tests (${tests.length} file${tests.length === 1 ? "" : "s"})\n`); else fail(`tests:\n${result.out}`);
     } else out("note no tests (add <name>.test.ts beside index.ts)\n");
   } finally {

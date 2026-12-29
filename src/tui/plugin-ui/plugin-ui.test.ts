@@ -16,6 +16,11 @@ import { tempHome } from "../../test/home";
 import { App } from "../app";
 import type { Key, Terminal } from "../components";
 import { Display } from "../otui/display";
+import { BoxRenderable, TextRenderable } from "@opentui/core";
+import { z } from "zod";
+import { userTool } from "../../core/host/user-tool";
+import type { BoxComponent, TabComponent } from "./api";
+import { drawBoxForTest, fakeActions, openTabForTest, type TabProbe } from "./testing";
 
 const FIXTURE = resolve(import.meta.dir, "../../test/plugins/example-host");
 
@@ -66,12 +71,41 @@ async function chat(existing: Conversation | null = null, cols = 70, rows = 26) 
   return { ...s, app, conversation, note, close, opened };
 }
 
+type Poke = "key throws" | "key slow" | "resize throws" | "refresh slow";
+
+const spin = (ms: number): void => { const end = performance.now() + ms; while (performance.now() < end) Math.sqrt(end); };
+
+function faultyTab(what: Poke): TabComponent {
+  const act = (on: string): void => {
+    if (!what.startsWith(on)) return;
+    if (what.endsWith("throws")) throw new Error(`${what} boom`);
+    spin(300);
+  };
+  return ({ ctx, width, height }) => ({ node: new BoxRenderable(ctx, { width, height }), hint: "", key: () => { act("key"); return true; },
+    resize: () => { act("resize"); }, refresh: () => { act("refresh"); }, dispose: null });
+}
+
+async function poke(probe: TabProbe, what: Poke): Promise<void> {
+  switch (what) {
+    case "key throws": case "key slow": expect(await probe.press("char", "x")).toBe(false); return;
+    case "resize throws": await probe.resize(40, 6).catch(() => ""); return;
+    case "refresh slow": probe.refresh(); return;
+  }
+}
+
+function guard(name: string, text: string, answer: string): void {
+  const dir = join(paths.plugins, name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "plugin.json"), JSON.stringify({ name, description: name, main: "main.ts", contributes: { hooks: [{ event: "core/tool.before", tools: ["note"], roles: null }] } }));
+  writeFileSync(join(dir, "main.ts"), `export const activate = async host => { host.on("core/tool.before", async ({ input }) => input.text === ${JSON.stringify(text)} ? ${answer} : { action: "allow" }); };\n`);
+}
+
 const uiLog = (conversation: string): string => { try { return readFileSync(join(paths.logs(conversation), "ui.log"), "utf8"); } catch { return ""; } };
 
-describe("plugin ui components", () => {
-  tempHome("plugin-ui");
-  afterAll(() => { registerBuiltins([]); });
+tempHome("plugin-ui");
+afterAll(() => { registerBuiltins([]); });
 
+describe("plugin ui boxes", () => {
   test("a box is drawn by the plugin's own component in the chat: a table and a progress bar inside the from-plugin frame, redrawn at a new width", async () => {
     registerBuiltins([]);
     await install(null);
@@ -142,6 +176,9 @@ describe("plugin ui components", () => {
     expect((await setBubblePlugin(bubble.data.id, "example-host", "on")).ok).toBe(true);
   }, 60_000);
 
+});
+
+describe("plugin ui tabs", () => {
   test("a component tab is a page: it draws below the tab line, takes clicks and keys first, runs the plugin's command through the host with its confirm dialog, and is gone when the tab turns", async () => {
     registerBuiltins([]);
     await install(null);
@@ -172,6 +209,41 @@ describe("plugin ui components", () => {
     await c.close();
   }, 30_000);
 
+  test("a tab whose key, refresh or resize throws or is slow falls back, and a box's dispose runs when the box goes", async () => {
+    const cases: [Poke, string][] = [["key throws", "key threw: key throws boom"], ["key slow", "key took"], ["resize throws", "resize threw"], ["refresh slow", "refresh took"]];
+    for (const [what, failed] of cases) {
+      const probe = await openTabForTest(faultyTab(what), 30, 6, fakeActions().actions);
+      await poke(probe, what);
+      expect(probe.failed() ?? "").toContain(failed);
+      await probe.close();
+    }
+    let disposed = 0;
+    const box: BoxComponent<null> = ({ ctx }) => ({ node: new TextRenderable(ctx, { content: "live" }), dispose: () => { disposed += 1; } });
+    expect(await drawBoxForTest(box, null, 20, fakeActions().actions)).toContain("live");
+    expect(disposed).toBe(1);
+  });
+
+  test("boxes share one time budget per frame: past it the rest show their saved parts and the reason is logged once", async () => {
+    registerBuiltins([]);
+    await install(`import { TextRenderable } from "orca/ui";\nexport const components = { boxes: { "example-host/noted": ({ ctx, data }) => { const end = performance.now() + 40; while (performance.now() < end) Math.sqrt(end); return new TextRenderable(ctx, { content: "drawn " + data.id }); } }, tabs: {} };\n`);
+    const seeded = await createConversation(mkdtempSync(join(tmpdir(), "orca-ui-budget-")), "budget");
+    for (const text of ["a", "b", "c", "d", "e"]) await runPluginCommand(seeded.id, "example-host", "add", text, async () => null);
+    await drainEvents(seeded.id, openTranscript(paths.transcript(seeded.id, "orchestrator")));
+    await stopHost(seeded.id);
+    const c = await chat(seeded, 70, 60);
+    await c.app.refresh();
+    const frame = await c.until("drawn n1");
+    expect(frame).toContain("drawn n1");
+    expect(frame).toContain("drawn n3");
+    expect(frame).toContain("notes  5");
+    for (let waited = 0; waited < 2000 && !uiLog(c.conversation.id).includes("boxes took over"); waited += 25) await Bun.sleep(25);
+    expect(uiLog(c.conversation.id).match(/boxes took over 100 ms/g)?.length).toBe(1);
+    await c.close();
+  }, 30_000);
+
+});
+
+describe("what plugin ui never breaks", () => {
   test("headless paths never import ui.ts, and a ui entry leaves the prompt and the tool descriptions as they were", async () => {
     registerBuiltins([]);
     const marker = join(mkdtempSync(join(tmpdir(), "orca-ui-headless-")), "imported");
@@ -193,4 +265,48 @@ describe("plugin ui components", () => {
     expect(existsSync(marker)).toBe(false);
     expect((await loadConfig()).plugins).toEqual(["example-host"]);
   }, 60_000);
+
+  test("a tool run from ui.ts goes through every plugin's tool.before like an agent's call: a block refuses it, an ask needs the user's yes, and a span is recorded", async () => {
+    registerBuiltins([]);
+    await install(null);
+    guard("guard-block", "secret", `{ action: "block", reason: "no secrets" }`);
+    guard("guard-ask", "ask me", `{ action: "ask", question: "note it?" }`);
+    const config = await loadConfig();
+    await saveConfig({ plugins: [...config.plugins, "guard-block", "guard-ask"], approved: [...config.approved, `guard-block@${await pluginHash(join(paths.plugins, "guard-block"))}`, `guard-ask@${await pluginHash(join(paths.plugins, "guard-ask"))}`] });
+    const conversation = await createConversation(mkdtempSync(join(tmpdir(), "orca-ui-tool-")), "tool");
+    const registry = await hostRegistry(conversation.id);
+    if (!registry.ok) throw new Error(registry.error);
+    const plugin = registry.data.plugins.find(p => p.name === "example-host");
+    if (plugin === undefined) throw new Error("no example-host");
+    const asked: string[] = [];
+    const run = (text: string, yes: boolean) => userTool(conversation.id, plugin, "note", { action: "add", text }, conversation.directory, async question => { asked.push(question); return yes; });
+    expect(await run("secret", true)).toEqual({ ok: false, error: "blocked by plugin guard-block: no secrets" });
+    const declined = await run("ask me", false);
+    expect(declined.ok ? "" : declined.error).toContain("the user declined (plugin guard-ask asked: note it?)");
+    expect(await run("ask me", true)).toEqual({ ok: true, data: "noted n1" });
+    expect(await run("plain", false)).toEqual({ ok: true, data: "noted n2" });
+    expect(asked).toEqual(["guard-ask: note it?", "guard-ask: note it?"]);
+    expect((await tabRows(conversation.id, "example-host", "notes")).map(row => row.name)).toEqual(["ask me", "plain"]);
+    const spans = readFileSync(paths.spans(conversation.id), "utf8").trim().split("\n").map(line => z.object({ agent: z.string(), kind: z.string(), label: z.string() }).parse(JSON.parse(line)));
+    expect(spans.filter(span => span.kind === "tool").map(span => [span.agent, span.label])).toEqual(Array.from({ length: 4 }, () => ["user", "note: add"]));
+    await stopHost(conversation.id);
+    await saveConfig({ plugins: ["example-host"] });
+  }, 60_000);
+
+});
+
+describe("a throw that escapes ui.ts", () => {
+  const faults: [string, string][] = [["async", "async boom"], ["timer", "timer boom"], ["mouse", "mouse boom"]];
+  for (const [mode, error] of faults) {
+    test(`a ${mode} throw from ui.ts is logged and the tab falls back to its rows; the TUI keeps running`, async () => {
+      const home = mkdtempSync(join(tmpdir(), "orca-ui-faults-home-"));
+      const proc = Bun.spawn([process.execPath, resolve(import.meta.dir, "../../test/ui-faults.ts"), mode], { env: { ...process.env, ORCA_HOME: home }, stdout: "pipe", stderr: "pipe" });
+      const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+      expect(code).toBe(0);
+      const shown = z.object({ board: z.boolean(), fallback: z.boolean(), log: z.string() }).parse(JSON.parse(out.trim().split("\n").at(-1) ?? "{}"));
+      expect([shown.board, shown.fallback]).toEqual([true, true]);
+      expect(shown.log).toContain(`example-host: uncaught error: ${error}`);
+      rmSync(home, { recursive: true, force: true });
+    }, 60_000);
+  }
 });

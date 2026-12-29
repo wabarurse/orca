@@ -117,6 +117,9 @@ function providerProblems(providers: Contributes["providers"]): string[] {
   return out;
 }
 
+const uiProblems = (manifest: Manifest): string[] => manifest.ui !== null && manifest.ui === manifest.main
+  ? [`ui ${manifest.ui} is also main: the TUI imports ui and the plugin host imports main, so they must be different files`] : [];
+
 export function manifestProblems(manifest: Manifest, folder: string | null): string[] {
   const out: string[] = [];
   const c = manifest.contributes;
@@ -140,8 +143,7 @@ export function manifestProblems(manifest: Manifest, folder: string | null): str
   for (const command of c.commands) { if (commands.has(command.name)) out.push(`command ${command.name} is declared twice`); commands.add(command.name); }
   for (const tab of c.tabs) for (const action of tab.actions) if (action.command !== null && !commands.has(action.command)) out.push(`tab ${tab.id} action ${action.key} runs command ${action.command}, which is not declared`);
   for (const retention of c.retention) if (!c.tabs.some(tab => tab.id === retention.tab) && manifest.main !== null) out.push(`retention names tab ${retention.tab}, which is not declared`);
-  out.push(...providerProblems(c.providers));
-  if (manifest.ui !== null && manifest.ui === manifest.main) out.push(`ui ${manifest.ui} is also main: the TUI imports ui and the plugin host imports main, so they must be different files`);
+  out.push(...providerProblems(c.providers), ...uiProblems(manifest));
   for (const event of manifest.activation ?? []) if (!/^on(Start|Tool:.+|Event:.+|Tab:.+|Command:.+|Status:.+|Provider:.+)$/.test(event)) out.push(`activation ${event} is not onStart, onTool:, onEvent:, onTab:, onCommand:, onStatus: or onProvider:`);
   return out;
 }

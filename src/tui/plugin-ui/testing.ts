@@ -42,12 +42,14 @@ export type TabProbe = {
   press: (name: string, text: string | null) => Promise<boolean>;
   resize: (width: number, height: number) => Promise<string>;
   hint: () => string;
+  refresh: () => void;
+  failed: () => string | null;
   close: () => Promise<void>;
 };
 
 export async function openTabForTest(component: TabComponent, width: number, height: number, actions: UiActions): Promise<TabProbe> {
   const setup = await createTestRenderer({ width, height });
-  const tab = new MountedTab("test", component, { theme: uiTheme(), actions, plugin: PLUGIN }, error => { throw new Error(error); });
+  const tab = new MountedTab("test", "test", component, { theme: uiTheme(), actions, plugin: PLUGIN }, () => undefined);
   const size = { width, height };
   const frame = async (): Promise<string> => {
     const node = tab.mount(setup.renderer, size.width, size.height);
@@ -62,6 +64,8 @@ export async function openTabForTest(component: TabComponent, width: number, hei
     press: async (name, text) => tab.press({ name, text: text ?? undefined }),
     resize: async (w, h) => { size.width = w; size.height = h; setup.resize(w, h); return frame(); },
     hint: () => tab.hint(),
+    refresh: () => { tab.refresh(); },
+    failed: () => tab.failed(),
     close: async () => { tab.dispose(); await setup.dispose(); },
   };
 }

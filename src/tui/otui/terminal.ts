@@ -4,6 +4,7 @@ import { hostname } from "node:os";
 import { BG_REPLY_MS, directoryReport, imageProtocol, keyLog, keyLogRedacted, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
 import { silenceStderr } from "../tab-native";
 import { Display, type ScrollBy } from "./display";
+import { reportRejection, reportUiFault } from "../plugin-ui/faults";
 import { keyFrom, pasteFrom } from "./keys";
 
 export type PaintingTerminal = Terminal & { released: Promise<void>; launched: Promise<Result<null>> };
@@ -28,7 +29,7 @@ const launchNative: Launch = async config => {
   }
 };
 
-type Event = "SIGTERM" | "SIGHUP" | "uncaughtException";
+type Event = "SIGTERM" | "SIGHUP" | "uncaughtException" | "unhandledRejection";
 type Listener = (reason: unknown) => void;
 export type Proc = { on: (event: Event, listener: Listener) => unknown; off: (event: Event, listener: Listener) => unknown; exit: (code: number) => void; stderr: { write: (text: string) => unknown }; quiet: () => void; stop: () => void };
 
@@ -83,7 +84,8 @@ class OpenTuiTerminal implements PaintingTerminal {
   private readonly handlers: [Event, Listener][] = [
     ["SIGTERM", () => { this.die(143); }],
     ["SIGHUP", () => { this.die(129); }],
-    ["uncaughtException", (reason: unknown) => { this.crash(reason); }],
+    ["uncaughtException", (reason: unknown) => { if (!reportUiFault(reason)) this.crash(reason); }],
+    ["unhandledRejection", (reason: unknown) => { if (!reportRejection(reason)) this.crash(reason); }],
   ];
 
   constructor(private readonly launch: Launch, private readonly stdout: Output, private readonly proc: Proc) {
@@ -185,6 +187,7 @@ class OpenTuiTerminal implements PaintingTerminal {
     renderer.keyInput.on("keypress", (event: KeyEvent) => { this.key(event); });
     renderer.keyInput.on("paste", (event: PasteEvent) => { this.emit(pasteFrom(event.bytes)); });
     renderer.on("resize", (width: number, height: number) => { this.resized(width, height); });
+    renderer.on("handler:error", (info: unknown) => { this.handlerError(info); });
     this.live = { renderer, display, raw };
     this.cols = renderer.width;
     this.rows = renderer.height;
@@ -208,6 +211,11 @@ class OpenTuiTerminal implements PaintingTerminal {
     if (!kitty || resolution === null || this.cols <= 0 || this.rows <= 0) return;
     this.inlineImages = true;
     this.imageCell = { width: resolution.width / this.cols, height: resolution.height / this.rows };
+  }
+
+  private handlerError(info: unknown): void {
+    const error = typeof info === "object" && info !== null && "error" in info ? info.error : info;
+    if (!reportUiFault(error)) this.proc.stderr.write(`Error in mouse handler: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
   }
 
   private die(code: number): void {

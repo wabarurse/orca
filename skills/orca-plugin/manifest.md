@@ -131,30 +131,42 @@ export const components: Components<NotesContract> = {
 };
 ```
 
-- A box component gets `{ ctx, data, title, width, theme, actions, plugin }` and returns a renderable; `data` is the
-  saved payload, checked against the event's `payload` schema first. It is drawn inside the `from plugin …` frame,
-  at most 20 rows (the rest is cut), and drawn again when the width or the plugin's hash changes. The saved parts are
-  shown instead when the plugin is off, gone or not approved, ui.ts does not load, the data does not match, the
-  component throws or returns no renderable, or one render takes over 50 ms (that box kind then stays on its parts
-  until the TUI restarts). Reasons go to the chat's `logs/ui.log` and once to the TUI's status line.
+- A box component gets `{ ctx, data, title, width, theme, actions, plugin }` and returns a renderable, or
+  `{ node, dispose }` when it holds a timer or subscription (`dispose` runs when the chat drops the box). `data` is
+  the saved payload, checked against the event's `payload` schema first. It is drawn inside the `from plugin …`
+  frame, at most 20 rows (the rest is cut), and drawn again when the width or the plugin's hash changes. The saved
+  parts are shown instead when the plugin is off, gone or not approved, ui.ts does not load, the data does not match,
+  the component throws or returns no renderable, or one render takes over 50 ms (that box kind then stays on its
+  parts until the TUI restarts). All boxes drawn in one frame share 100 ms: past it the rest show their parts until
+  the next resize. Reasons go to the chat's `logs/ui.log` and once to the TUI's status line. Links from other
+  plugins' `links` patterns apply to parts, not inside a component.
 - A tab component is a whole page below the tab line: it gets `{ ctx, width, height, theme, actions, plugin }` once
   when the tab opens and returns `{ node, key, resize, refresh, dispose, hint }`. `key(key)` sees every key but Esc
   first and returns `true` when it used it (otherwise `q`, Tab, h/l and 1-9 move between pages); mouse handlers on
   your renderables (`onMouseDown`, `onMouseScroll`, …) get clicks and the wheel directly. `refresh` runs every 2 s
-  while the page is open, `resize` on a terminal resize, `dispose` when the page closes or turns; `hint` is shown in
-  the status line. A tab without a component (or whose component fails, over 250 ms to build) shows the host's
-  `host.tab` rows, so keep that provider as the fallback.
+  while the page is open, `resize` on a terminal resize, `dispose` when the page closes or turns; `hint` is read once
+  and shown in the status line. Building the view and each `key`, `refresh` and `resize` get 250 ms; one that throws
+  or takes longer ends the component and the page shows the host's `host.tab` rows, so keep that provider as the
+  fallback.
+- Limits are measured, not enforced: orca runs your code on the TUI's thread and checks the time after it returns,
+  so a synchronous endless loop hangs orca and cannot be stopped. A throw that escapes (a rejected promise nobody
+  catches, a throwing timer or mouse handler) is traced to your folder by its stack: it is logged, your boxes go back
+  to their parts and your tab to its rows, and orca keeps running. Catch in your handlers all the same.
+- The TUI bundles ui.ts with its relative imports (`Bun.build`, `orca/*` kept external) into
+  `.runtime/ui/<name>-<hash>.js` and imports that file, so an updated plugin never mixes old and new modules and a
+  lazy `import("./x.ts")` inside ui.ts is part of the approved hash.
 - `actions`: `command(name, args)` runs your declared command through the host (its `confirm` and `ui.*` dialogs
-  show in the TUI), `tool(name, input)` runs one of your tools as the user, `rows(tab)` / `details(tab, row)` ask your
-  `host.tab` provider, `data(scope)` is your data folder, `open(url)` opens an http(s)/mailto link, `note(text)`
-  flashes a line. Read your own files there if you need to, but keep work light: everything runs on the TUI's
-  thread. A throw inside your own mouse handler is not caught, so catch in handlers.
+  show in the TUI); `tool(name, input)` runs one of your tools as the user the way an agent's call runs: every
+  enabled plugin's `core/tool.before` first (a block refuses it, an ask shows a yes/no dialog, a host that does not
+  answer refuses it), then `core/tool.after`, with a `tool` span in `spans.jsonl`; `rows(tab)` / `details(tab, row)`
+  ask your `host.tab` provider, `data(scope)` is your data folder, `open(url)` opens an http(s)/mailto link,
+  `note(text)` flashes a line.
 - `theme`: `text`, `muted`, `faint`, `accent`, `border`, `surface`, `tones` (normal, good, warn, bad, dim) as hex, and
   `colour` (false under `NO_COLOR`).
 - Test components with `orca/ui/testing`: `drawBoxForTest(component, data, width, actions)` gives the drawn text,
-  `openTabForTest(component, width, height, actions)` a probe with `frame()`, `press(name, text)`, `resize`, `hint`,
-  `close`; `fakeActions()` records the calls. `orca plugin check` type-checks ui.ts against `orca/ui` and runs these
-  tests.
+  `openTabForTest(component, width, height, actions)` a probe with `frame()`, `press(name, text)`, `resize`,
+  `refresh`, `hint`, `failed`, `close`; `fakeActions()` records the calls. `orca plugin check` type-checks ui.ts
+  against `orca/ui` and runs these tests.
 
 ## Model providers
 

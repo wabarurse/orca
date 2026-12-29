@@ -1,10 +1,12 @@
-import { lstat, realpath } from "node:fs/promises";
-import { join, sep } from "node:path";
+import { lstat, mkdir, realpath } from "node:fs/promises";
+import { dirname, join, sep } from "node:path";
 import { z } from "zod";
-import { errorMessage, fail, loadConfig, ok, type Result } from "../../config";
+import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../../config";
+import { writeAtomic } from "../../core/conversations";
 import type { RegistryPlugin } from "../../core/host/plugin";
 import { approvalOf, pluginHash } from "../../core/plugins/loader";
 import type { BoxComponent, TabComponent } from "./api";
+import { watchUiFolder } from "./faults";
 import { registerUiModules } from "./modules";
 
 export type Loaded = { boxes: Map<string, BoxComponent<unknown>>; tabs: Map<string, TabComponent> };
@@ -38,10 +40,26 @@ export async function approvedUi(plugin: RegistryPlugin): Promise<Result<string>
   return path;
 }
 
+async function bundled(plugin: RegistryPlugin, path: string): Promise<Result<string>> {
+  const out = join(paths.runtime, "ui", `${plugin.name}-${plugin.hash}.js`);
+  if (await Bun.file(out).exists()) return ok(out);
+  const built = await Bun.build({ entrypoints: [path], target: "bun", format: "esm", external: ["orca/*", "orca2/*"], sourcemap: "inline" });
+  const [first] = built.outputs;
+  if (!built.success || first === undefined) return fail(`${plugin.manifest.ui ?? "ui"} does not build: ${built.logs.map(log => log.message).join("; ")}`);
+  const text = await first.text();
+  if (await pluginHash(plugin.dir) !== plugin.hash) return fail(`${plugin.name} changed while its ui was built; run orca plugin update ${plugin.name}, then orca reload`);
+  await mkdir(dirname(out), { recursive: true });
+  await writeAtomic(out, text);
+  return ok(out);
+}
+
 async function importUi(plugin: RegistryPlugin, path: string): Promise<Result<Loaded>> {
   registerUiModules();
+  const file = await bundled(plugin, path);
+  if (!file.ok) return file;
+  watchUiFolder(plugin.name, await realpath(plugin.dir), file.data);
   let module: unknown;
-  try { module = await import(`${path}?orca-ui=${plugin.hash}`); }
+  try { module = await import(file.data); }
   catch (error) { return fail(`${plugin.manifest.ui ?? "ui"} does not load: ${errorMessage(error)}`); }
   const parsed = UiModule.safeParse(module);
   if (!parsed.success) return fail(`${plugin.manifest.ui ?? "ui"} must export components: { boxes: { <event>: props => renderable }, tabs: { <tab>: props => view } }`);
