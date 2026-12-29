@@ -37,16 +37,18 @@ async function readImage(path: string, mime: ImageMime, ctx: ToolContext): Promi
   return ok([{ type: "text", text: JSON.stringify(meta) }, imageBlock(id.data)]);
 }
 
+const READ_BYTES = 24000, READ_LINES = 500;
 const readRange = { path: { type: "string" }, start_line: { type: "integer", minimum: 1 }, lines: { type: "integer", minimum: 1, maximum: 500 } };
 
 type TextRead = { path: string; instructions: string; revision: string; total_lines: number; content: string; next_line: number | null };
 
-async function readText(path: string, input: Record<string, unknown>, ctx: ToolContext, cap = 12000): Promise<Result<TextRead>> {
+async function readText(path: string, input: Record<string, unknown>, ctx: ToolContext, cap = READ_BYTES): Promise<Result<TextRead>> {
   const read = await contents(path);
   if (!read.ok) return read;
   const data = read.data;
-  const start = input.start_line ?? 1, count = input.lines ?? 150;
-  if (typeof start !== "number" || typeof count !== "number" || !Number.isInteger(start) || start < 1 || !Number.isInteger(count) || count < 1 || count > 500) return fail("invalid line range");
+  const start = input.start_line ?? 1, asked = input.lines ?? 150;
+  if (typeof start !== "number" || typeof asked !== "number" || !Number.isInteger(start) || start < 1 || !Number.isInteger(asked) || asked < 1) return fail("invalid line range");
+  const count = Math.min(asked, READ_LINES);
   const lines = data.toString("utf8").split("\n"), selected: string[] = [];
   let bytes = 0, i = start - 1;
   for (; i < Math.min(lines.length, start - 1 + count); i++) {
@@ -95,7 +97,7 @@ export const read: Tool = {
       if (range === null) throw new Error("each file range must be an object");
       try {
         const path = await filePath(range.path, ctx);
-        const read = path.ok ? await readText(path.data, range, ctx, Math.floor(12000 / files.length)) : path;
+        const read = path.ok ? await readText(path.data, range, ctx, Math.floor(READ_BYTES / files.length)) : path;
         if (!read.ok) { results.push({ path: range.path, error: read.error }); continue; }
         const { instructions: rules, ...result } = read.data;
         if (rules !== "" && !instructions.includes(rules)) instructions.push(rules);

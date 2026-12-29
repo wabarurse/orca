@@ -4,12 +4,12 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, ok, type Result } from "../src/config/result";
-import { BATCH_BYTES, BundleFile, ITEM_MAX_BYTES, MAX_CHANGES, SKEW_MS, TOMBSTONE_DAYS, bundleHash, bundleProblem, stampMs, type BubbleRow, type Item, type SyncResponse } from "../src/core/sync/items";
+import { BATCH_BYTES, BundleFile, ITEM_MAX_BYTES, MAX_CHANGES, SKEW_MS, TOMBSTONE_DAYS, bundleHash, bundleProblem, stampMs, tokenProof, type BubbleRow, type Item, type SyncResponse } from "../src/core/sync/items";
 import type { BlobStore } from "./blobs";
 
 export type Db = SQL;
 export type Device = { id: string; name: string };
-type Tx = SQL | TransactionSQL;
+export type Tx = SQL | TransactionSQL;
 
 const MIGRATIONS_DIR = join(import.meta.dir, "migrations");
 const SNAPSHOT_DAYS = 14, LIST_LIMIT = 5000;
@@ -20,7 +20,7 @@ function jsonOrNull(text: string): unknown {
   try { const parsed: unknown = JSON.parse(text); return parsed; } catch { return null; }
 }
 
-async function rows<T>(schema: z.ZodType<T>, query: Promise<unknown>): Promise<T[]> {
+export async function rows<T>(schema: z.ZodType<T>, query: Promise<unknown>): Promise<T[]> {
   return z.array(schema).parse(await query);
 }
 
@@ -43,27 +43,27 @@ export async function migrate(sql: Db, dir = MIGRATIONS_DIR): Promise<string[]> 
   return applied;
 }
 
+export async function deviceProof(sql: Db, device: string, nonce: string): Promise<string | null> {
+  const [found] = await rows(z.object({ token_sha256: z.string() }), sql`select token_sha256 from devices where id = ${device} and revoked_at is null`);
+  return found === undefined ? null : tokenProof(found.token_sha256, nonce);
+}
+
 export async function authenticate(sql: Db, token: string): Promise<Device | null> {
   const found = await rows(z.object({ id: z.string(), name: z.string() }),
     sql`update devices set last_seen = now() where token_sha256 = ${sha256(token)} and revoked_at is null returning id, name`);
   return found[0] ?? null;
 }
 
-export async function addPairing(sql: Db, name: string): Promise<string> {
-  const code = randomBytes(8).toString("base64url").slice(0, 10);
-  await sql`delete from pairings where expires_at < now()`;
-  await sql`insert into pairings (code_sha256, device_name, expires_at) values (${sha256(code)}, ${name}, now() + interval '10 minutes')`;
-  return code;
-}
-
-export async function pair(sql: Db, code: string): Promise<{ device: string; name: string; token: string } | null> {
+export async function register(sql: Db, wanted: string): Promise<{ device: string; name: string; token: string }> {
   return sql.begin(async tx => {
-    const [pairing] = await rows(z.object({ device_name: z.string() }), tx`delete from pairings where code_sha256 = ${sha256(code)} and expires_at > now() returning device_name`);
-    if (pairing === undefined) return null;
+    await tx`select pg_advisory_xact_lock(4208)`;
+    await tx`delete from devices where revoked_at is not null and (name = ${wanted} or name like ${`${wanted}-%`})`;
+    const taken = new Set((await rows(z.object({ name: z.string() }), tx`select name from devices where name = ${wanted} or name like ${`${wanted}-%`}`)).map(d => d.name));
+    let name = wanted;
+    for (let n = 2; taken.has(name); n++) name = `${wanted}-${n}`;
     const device = `d-${randomBytes(4).toString("hex")}`, token = randomBytes(32).toString("hex");
-    await tx`delete from devices where name = ${pairing.device_name} and revoked_at is not null`;
-    await tx`insert into devices (id, name, token_sha256) values (${device}, ${pairing.device_name}, ${sha256(token)})`;
-    return { device, name: pairing.device_name, token };
+    await tx`insert into devices (id, name, token_sha256) values (${device}, ${name}, ${sha256(token)})`;
+    return { device, name, token };
   });
 }
 
@@ -101,9 +101,9 @@ async function store(tx: Tx, bubble: string, device: Device, change: Item, rev: 
 
 const refused = (change: Item, device: Device): boolean => stampMs(change.stamp) > Date.now() + SKEW_MS || bodySize(change) > ITEM_MAX_BYTES || !change.stamp.endsWith(device.id);
 
-type Written = { rev: number; name: string; accepted: string[]; rejected: string[] };
+export type Written = { rev: number; name: string; accepted: string[]; rejected: string[] };
 
-async function writeChanges(tx: Tx, bubble: string, device: Device, head: { name: string; rev: number }, changes: readonly Item[]): Promise<Written> {
+export async function writeChanges(tx: Tx, bubble: string, device: Device, head: { name: string; rev: number }, changes: readonly Item[]): Promise<Written> {
   const out: Written = { rev: head.rev, name: head.name, accepted: [], rejected: [] };
   for (const change of changes) {
     if (refused(change, device)) { out.rejected.push(change.key); continue; }
@@ -181,7 +181,7 @@ export async function putPlugin(sql: Db, device: Device, name: string, hash: str
     const stored = new Map(held.map(b => [b.sha256, b.size])), missing = wanted.filter(sha => !stored.has(sha));
     if (missing.length > 0) return ok({ result: "missing", missing });
     if (files.some(file => stored.get(file.sha256) !== file.size)) return fail("a file's size does not match the stored content");
-    await tx`insert into plugin_versions (name, hash, size, device_id, stamp, files) values (${name}, ${hash}, ${size}, ${device.id}, ${stamp}, ${JSON.stringify(files)}::jsonb)
+    await tx`insert into plugin_versions (name, hash, size, device_id, stamp, files) values (${name}, ${hash}, ${size}, ${device.id}, ${stamp}, ${files}::jsonb)
       on conflict (name, hash) do nothing`;
     const swapped = await rows(z.object({ name: z.string() }), tx`insert into plugins (name, hash, stamp, device_id) values (${name}, ${hash}, ${stamp}, ${device.id})
       on conflict (name) do update set hash = excluded.hash, stamp = excluded.stamp, device_id = excluded.device_id where plugins.stamp < excluded.stamp returning name`);
@@ -199,7 +199,7 @@ const SnapshotVersion = z.object({ name: z.string(), hash: z.string(), size: num
 export type Cleaned = { snapshot: number; items: number; bubbles: number; versions: number; blobs: number };
 
 async function takeSnapshot(tx: Tx, payload: object): Promise<number> {
-  const [row] = await rows(z.object({ id: num }), tx`insert into snapshots (reason, payload) values ('cleanup', ${JSON.stringify(payload)}::jsonb) returning id`);
+  const [row] = await rows(z.object({ id: num }), tx`insert into snapshots (reason, payload) values ('cleanup', ${payload}::jsonb) returning id`);
   return row?.id ?? 0;
 }
 
@@ -225,7 +225,6 @@ export async function cleanup(sql: Db, blobs: BlobStore): Promise<Cleaned> {
     const expired = await rows(z.object({ object: z.string() }), tx`delete from blobs where unused_since < now() - ${keep}::interval and not exists
       (select 1 from plugin_versions v, jsonb_array_elements(v.files) f where f->>'sha256' = blobs.sha256) returning object`);
     await tx`delete from snapshots where taken_at < now() - ${`${SNAPSHOT_DAYS} days`}::interval`;
-    await tx`delete from pairings where expires_at < now()`;
     return { snapshot, items: items.length, bubbles: bubbles.length, versions: versions.length, expired: expired.map(b => b.object) };
   });
   for (const object of done.expired) await blobs.remove(object).catch(() => undefined);

@@ -1,0 +1,9 @@
+{
+  "name": "provider-only",
+  "version": "1.0.0",
+  "description": "A model provider and nothing else (lone:<model>).",
+  "main": "main.ts",
+  "contributes": {
+    "providers": [{ "name": "lone", "label": "lone", "about": "a provider with no tools", "prefix": "lone:", "login": ["key"] }]
+  }
+}

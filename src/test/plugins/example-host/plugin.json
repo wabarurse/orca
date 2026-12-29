@@ -35,13 +35,26 @@
     "commands": [
       { "name": "drop", "description": "drop a note by id", "args": [{ "name": "id", "type": "string" }], "confirm": "drop note {id}?" },
       { "name": "add", "description": "add a note: /example-host add <text>", "args": [{ "name": "text", "type": "rest" }] },
-      { "name": "show", "description": "show a note by id", "args": [{ "name": "id", "type": "string" }] }
+      { "name": "show", "description": "show a note by id", "args": [{ "name": "id", "type": "string" }] },
+      { "name": "where", "description": "show which runner starts agents here" }
     ],
     "links": [{ "pattern": "(?<=\\bnoted )n\\d+", "command": "show", "env": [] }],
     "tabs": [{ "id": "notes", "title": "Notes", "chord": null, "actions": [{ "key": "d", "label": "drop", "command": "drop", "args": ["{row}"] }] }],
     "status": [{ "id": "notes", "one": "{n} note", "many": "{n} notes" }],
     "memory": { "title": "Notes" },
-    "retention": [{ "tab": "notes", "archiveAfterDays": null, "purgeAfterDays": 30 }]
+    "retention": [{ "tab": "notes", "archiveAfterDays": null, "purgeAfterDays": 30 }],
+    "providers": [{
+      "name": "echo",
+      "label": "echo server",
+      "about": "an OpenAI-compatible server (models echo:<id>)",
+      "prefix": "echo:",
+      "login": ["url", "key"],
+      "url": { "default": null, "example": "http://localhost:8080/v1" },
+      "settings": [{ "name": "context", "about": "the context window in tokens, when the server does not say", "type": "integer" }],
+      "account": "echo ({url})",
+      "summaryEffort": "low",
+      "summaryRoom": "window"
+    }]
   },
   "activation": ["onStart"],
   "repos": []

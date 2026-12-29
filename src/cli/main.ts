@@ -15,10 +15,12 @@ import { runMcp } from "./mcp";
 import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, HEADLESS_USAGE, OPEN_USAGE, USAGE } from "./guide";
 import { runPlugin } from "./plugin";
 import { runSpans } from "./spans";
+import { runTraces } from "./traces";
 import { HEADLESS_FLAGS, MSG_FLAGS, textArgument } from "./text-argument";
 import { runPrompt } from "./prompt";
 import { listBubbles, mergeBubbles, renderMerge, setBubbleDirectory } from "../core/bubbles";
 import { runBubbleSync, runSync, syncsBubble } from "./sync";
+import { terminalScreen } from "./sync-progress";
 import { runClean } from "./scripts/clean";
 import { pull } from "./scripts/pull";
 import { reloadRunningDaemons } from "../core/install";
@@ -141,6 +143,7 @@ export async function main(argv: string[]): Promise<number> {
     if (!picked.ok) return refuse(picked.error);
     return runSpans(picked.data, args.includes("--json"), out);
   }
+  if (command === "traces") return runTraces(args, out, err);
   if (command === "daemon") {
     if (args[0] !== "stop") { out("usage: orca daemon stop [--conversation id]\n"); return 2; }
     const picked = await conversationArg(args.slice(1));
@@ -152,7 +155,7 @@ export async function main(argv: string[]): Promise<number> {
   if (command === "list") { for (const c of await listConversations()) out(`${c.id}  ${c.name.padEnd(16)} ${c.directory}\n`); return 0; }
   if (command === "prompt") return runPrompt(args, out);
   if (command === "mcp") return runMcp(args, line => { out(`${line}\n`); });
-  if (command === "sync") return runSync(args, out, err, ask, process.stdin.isTTY === true);
+  if (command === "sync") return runSync(args, out, err, ask, process.stdin.isTTY === true, terminalScreen(out, err));
   if (command === "plugin") return runPlugin(args, out, err, ask, process.stdin.isTTY === true);
   if (command === "clean") return runClean(args, out);
   if (command === "pull") {

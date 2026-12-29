@@ -1,6 +1,7 @@
-import { existsSync, readdirSync } from "node:fs";
-import { mkdir, readdir } from "node:fs/promises";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { appendFile, mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import type { TraceParent } from "../../api";
 import { parseJson, paths } from "../../config";
 import { writeAtomic } from "../conversations";
 import { lockOwner, ownerAlive, pidAlive, processStart, withStorageLock, type LockOwner } from "../lock";
@@ -10,7 +11,7 @@ import { RoleRecord } from "../roles";
 import type { Role } from "../types";
 
 export type RunState = AgentInfo["state"];
-export type RunRecord = AgentInfo & { run: string; conversation: string; handle: string; reported: boolean; error: string | null; pidSince: string | null };
+export type RunRecord = AgentInfo & { run: string; conversation: string; handle: string; reported: boolean; error: string | null; pidSince: string | null; trace: TraceParent | null };
 
 const RunFile = z.object({
   agent: z.string(), role: RoleRecord, bundle: z.string(), branch: z.string(),
@@ -19,6 +20,7 @@ const RunFile = z.object({
   run: z.string(), conversation: z.string(), handle: z.string(), reported: z.boolean(), error: z.string().nullable(),
   pidSince: z.string().nullable().default(null),
   model: z.string().nullable().default(null), effort: z.string().nullable().default(null),
+  trace: z.object({ traceId: z.string(), parentSpanId: z.string() }).nullable().catch(null).default(null),
 });
 
 const file = (conversation: string, agent: string): string => join(paths.runs(conversation), `${agent}.json`);
@@ -82,10 +84,42 @@ export async function listRuns(conversation: string): Promise<RunRecord[]> {
   return runs.filter((r): r is RunRecord => r !== null).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
 }
 
+export const cleanedPath = (conversation: string): string => join(paths.runs(conversation), "cleaned.txt");
+
+function cleanedLines(conversation: string): { agent: string; branch: string }[] {
+  let text: string;
+  try { text = readFileSync(cleanedPath(conversation), "utf8"); } catch { return []; }
+  return text.split("\n").filter(line => line.length > 0).map(line => {
+    const [agent = "", branch = ""] = line.split("\t");
+    return { agent, branch };
+  });
+}
+
+const cleanedNames = (conversation: string): string[] => cleanedLines(conversation).map(line => line.agent);
+
 export function agentNames(conversation: string): ReadonlySet<string> {
   let names: string[];
   try { names = readdirSync(paths.runs(conversation)); } catch { return new Set(); }
-  return new Set(names.filter(name => name.endsWith(".json")).map(name => name.slice(0, -5)).filter(name => name !== "orchestrator"));
+  const recorded = names.filter(name => name.endsWith(".json")).map(name => name.slice(0, -5));
+  return new Set([...recorded, ...cleanedNames(conversation)].filter(name => name !== "orchestrator"));
+}
+
+export const cleanedBranch = (conversation: string, agent: string): string | null => cleanedLines(conversation).findLast(line => line.agent === agent)?.branch ?? null;
+
+export function withRunLocks<T>(conversation: string, agents: string[], action: () => Promise<T>): Promise<T> {
+  const [first, ...rest] = [...new Set(agents)].sort();
+  if (first === undefined) return action();
+  return serialized(conversation, first, () => withRunLocks(conversation, rest, action));
+}
+
+export function forgetRun(conversation: string, agent: string, still: (current: RunRecord) => Promise<boolean>, files: string[]): Promise<boolean> {
+  return serialized(conversation, agent, async () => {
+    const current = await readRun(conversation, agent);
+    if (current === null || current.agent === "orchestrator" || !await still(current)) return false;
+    await appendFile(cleanedPath(conversation), `${agent}\t${current.branch}\n`, { mode: 0o600 });
+    await Promise.all([file(conversation, agent), holderPath(conversation, agent), ...files].map(path => rm(path, { force: true })));
+    return true;
+  });
 }
 
 const active = (record: RunRecord): boolean => record.state === "starting" || record.state === "running" || record.state === "reported";
@@ -123,5 +157,5 @@ export async function running(record: RunRecord): Promise<boolean> {
 
 export function newRun(input: { conversation: string; agent: string; role: Role; bundle: string; branch: string; runner: string }): RunRecord {
   return { ...input, run: crypto.randomUUID(), state: "starting", pid: null, handle: "", startedAt: new Date().toISOString(), endedAt: null,
-    log: join(paths.logs(input.conversation), `${input.agent}.log`), lastTool: null, reported: false, error: null, pidSince: null, model: null, effort: null };
+    log: join(paths.logs(input.conversation), `${input.agent}.log`), lastTool: null, reported: false, error: null, pidSince: null, model: null, effort: null, trace: null };
 }

@@ -8,7 +8,7 @@ import { saveApiKey } from "../api/auth";
 import { selectAntigravityProfile } from "../api/auth/antigravity-profiles";
 import { defaults, fail, ok, paths, saveConfig } from "../config";
 import { tempHome } from "../test/home";
-import { ensureBubble, ensureDataDirs, pluginData, writeNode } from "./bubbles";
+import { createBubble, ensureDataDirs, pluginData, writeNode } from "./bubbles";
 import { applyPlan, planRows, scanStorage } from "./clean";
 import { conversationRemains, createConversation, deleteConversation, listConversations, markDeleting, readConversation, saveConversation } from "./conversations";
 import { ensureDaemon, say } from "./daemon/client";
@@ -45,8 +45,7 @@ describe("a chat's model, effort and fast mode", () => {
     try {
       const accepted = async (): Promise<Response> => Response.json({ data: [] });
       expect(await saveApiKey("anthropic", "work", "sk-ant-test", accepted, null)).toEqual(ok(null));
-      expect(await saveApiKey("openrouter", "work", "sk-or-test", accepted, null)).toEqual(ok(null));
-      await saveConfig({ account: "work", openrouterAccount: "work" });
+      await saveConfig({ account: "work" });
       const chat = await createConversation(home.path(), null);
       const effort = await setEffort({ ...chat, model: "claude-opus-5-5" }, "xhigh");
       if (!effort.ok) throw new Error(effort.error);
@@ -65,12 +64,11 @@ describe("a chat's model, effort and fast mode", () => {
         { model: null, effort: "low", expected: { model: "claude-opus-5-5", account: "anthropic:work", settings: { effort: "low", fast: true } } },
         { model: "claude-sonnet-5-5", effort: null, expected: { model: "claude-sonnet-5-5", account: "anthropic:work", settings: null } },
         { model: "claude-sonnet-5-5", effort: "high", expected: { model: "claude-sonnet-5-5", account: "anthropic:work", settings: { effort: "high" } } },
-        { model: "anthropic/claude-sonnet-4.5", effort: null, expected: { model: "anthropic/claude-sonnet-4.5", account: "openrouter:work", settings: null } },
       ];
       for (const c of cases) expect(await resolved(c.model, c.effort)).toEqual(c.expected);
     } finally {
       catalog.mockRestore();
-      await saveConfig({ account: defaults.account, openrouterAccount: defaults.openrouterAccount });
+      await saveConfig({ account: defaults.account });
     }
   });
 
@@ -211,9 +209,9 @@ describe("orca clean", () => {
     git(repo, "worktree", "add", "-q", "-b", "done", cleanTree); git(repo, "worktree", "add", "-q", "-b", "wip", dirtyTree);
     writeFileSync(join(dirtyTree, "draft"), "unsaved");
     const memory = await createConversation(home.path(), "memory");
-    const full = await ensureBubble(memory.id);
+    const full = await createBubble(memory.id, "memory");
     const emptyChat = await createConversation(home.path(), "empty");
-    const empty = await ensureBubble(emptyChat.id);
+    const empty = await createBubble(emptyChat.id, "empty");
     expect(full.ok && empty.ok).toBe(true);
     if (!full.ok || !empty.ok) return;
     expect((await writeNode(full.data.id, { node: "decisions/keep", title: "keep", summary: "kept", keywords: [], add: [{ text: "a decision", sources: [] }], retire: [], revision: null }, "test")).ok).toBe(true);

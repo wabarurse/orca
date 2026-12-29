@@ -1,4 +1,4 @@
-import { findBubble, listBubbles, readBubble, renameBubble, type Bubble } from "./bubbles";
+import { findBubble, isMisc, listBubbles, readBubble, renameBubble, type Bubble } from "./bubbles";
 import { conversationRemains, deleteConversation, markDeleting, readConversation, saveConversation, type Conversation } from "./conversations";
 import { stopDaemon } from "./daemon/client";
 import { z } from "zod";
@@ -34,7 +34,7 @@ export async function renameConversation(conversation: string, requested: string
   const renamed = { ...meta, name };
   await saveConversation(renamed);
   const bubble = meta.bubble === null ? null : await readBubble(meta.bubble);
-  if (bubble === null || (bubble.name !== meta.name && bubble.name !== meta.id)) return ok({ conversation: renamed, bubble: null });
+  if (bubble === null || await isMisc(bubble.id) || (bubble.name !== meta.name && bubble.name !== meta.id)) return ok({ conversation: renamed, bubble: null });
   const moved = await renameBubble(bubble.id, name);
   return ok({ conversation: renamed, bubble: moved.ok ? moved.data.name : null });
 }

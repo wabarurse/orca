@@ -3,12 +3,11 @@ import type { ChatCompletionContentPart, ChatCompletionCreateParamsStreaming, Ch
 import type { ImageBlockParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
 import { fail, ok, type Result } from "../config";
-import type { ProviderName } from "./auth";
-import { OPENROUTER_BASE_URL } from "./auth/api-keys";
-import { providerRequest, type RecoveryPolicy, type RetryOptions } from "./errors";
+import { providerRequest } from "./errors";
 import { validatedBase64 } from "./images";
-import { rememberCatalogLimits } from "./model";
-import type { CompleteRequest, Provider, Turn } from "./provider";
+import { thinkSplit } from "./think-tags";
+import type { CompleteRequest, ProviderRequest, ProviderStream, Turn } from "./provider";
+import { callTrace, streamScope } from "./usage";
 
 function imagePart(block: ImageBlockParam): Result<ChatCompletionContentPart> {
   const image = validatedBase64(block);
@@ -65,7 +64,8 @@ const toolDelta = z.object({
 });
 const chunkShape = z.object({
   choices: z.array(z.object({
-    delta: z.object({ content: z.string().nullish(), refusal: z.string().nullish(), tool_calls: z.array(toolDelta).nullish() }).nullish(),
+    delta: z.object({ content: z.string().nullish(), refusal: z.string().nullish(), reasoning_content: z.string().nullish(), reasoning: z.string().nullish(),
+      tool_calls: z.array(toolDelta).nullish() }).nullish(),
     finish_reason: z.string().nullish(),
   })).nullish(),
   usage: z.object({
@@ -73,7 +73,7 @@ const chunkShape = z.object({
     completion_tokens: z.number().int().nonnegative(),
     prompt_tokens_details: z.object({ cached_tokens: z.number().int().nonnegative().nullish() }).nullish(),
     completion_tokens_details: z.object({ reasoning_tokens: z.number().int().nonnegative().nullish() }).nullish(),
-  }).nullish(),
+  }).nullish().catch(null),
   error: z.object({ message: z.string() }).nullish(),
 });
 const toolInput = z.record(z.string(), z.unknown());
@@ -99,10 +99,29 @@ function toolUses(label: string, calls: Map<number, Call>): Result<Turn["content
   return ok(blocks);
 }
 
-export async function readChatStream(label: string, stream: AsyncIterable<unknown>, onText: (text: string) => void, started: () => void): Promise<Turn> {
+const streamsToken = (delta: { content?: string | null | undefined; refusal?: string | null | undefined; reasoning_content?: string | null | undefined; reasoning?: string | null | undefined; tool_calls?: unknown[] | null | undefined }): boolean =>
+  [delta.content, delta.refusal, delta.reasoning_content, delta.reasoning].some(part => typeof part === "string" && part !== "") || (delta.tool_calls ?? []).length > 0;
+
+type ToolDelta = z.infer<typeof toolDelta>;
+
+function addToolDeltas(calls: Map<number, Call>, updates: ToolDelta[]): void {
+  for (const [position, update] of updates.entries()) {
+    const index = update.index ?? position;
+    const call = calls.get(index) ?? { id: "", name: "", args: "" };
+    const id = update.id ?? "", name = update.function?.name ?? "";
+    if (call.id === "" && id !== "") call.id = id;
+    if (call.name === "" && name !== "") call.name = name;
+    call.args += update.function?.arguments ?? "";
+    calls.set(index, call);
+  }
+}
+
+export async function readChatStream(label: string, stream: AsyncIterable<unknown>, onText: (text: string) => void, started: () => void, thinkTags = false): Promise<Turn> {
   const calls = new Map<number, Call>();
-  let text = "", refusal = "", finish: string | null = null, problem: string | null = null;
+  const answer = thinkSplit(thinkTags, onText);
+  let reasoning = "", refusal = "", finish: string | null = null, problem: string | null = null;
   let usage: Turn["usage"];
+  const trace = callTrace();
   for await (const raw of stream) {
     started();
     const chunk = chunkShape.safeParse(raw);
@@ -119,19 +138,17 @@ export async function readChatStream(label: string, stream: AsyncIterable<unknow
     if (choice.finish_reason !== null && choice.finish_reason !== undefined) finish = choice.finish_reason;
     const delta = choice.delta;
     if (delta === null || delta === undefined) continue;
-    if (typeof delta.content === "string" && delta.content !== "") { text += delta.content; onText(delta.content); }
+    if (streamsToken(delta)) trace.firstToken();
+    reasoning += [delta.reasoning_content, delta.reasoning].find(part => typeof part === "string" && part !== "") ?? "";
+    if (typeof delta.content === "string" && delta.content !== "") answer.feed(delta.content);
     if (typeof delta.refusal === "string" && delta.refusal !== "") { refusal += delta.refusal; onText(delta.refusal); }
-    for (const [position, update] of (delta.tool_calls ?? []).entries()) {
-      const index = update.index ?? position;
-      const call = calls.get(index) ?? { id: "", name: "", args: "" };
-      const id = update.id ?? "", name = update.function?.name ?? "";
-      if (call.id === "" && id !== "") call.id = id;
-      if (call.name === "" && name !== "") call.name = name;
-      call.args += update.function?.arguments ?? "";
-      calls.set(index, call);
-    }
+    addToolDeltas(calls, delta.tool_calls ?? []);
   }
+  answer.end();
+  const thinking = [reasoning.trim(), answer.thinking()].filter(part => part !== "").join("\n\n");
+  const text = answer.text();
   const content: Turn["content"] = [];
+  if (thinking !== "") content.push({ type: "thinking", thinking, signature: JSON.stringify({ provider: label }) });
   if (text !== "") content.push({ type: "text", text, citations: null });
   if (refusal !== "") content.push({ type: "text", text: refusal, citations: null });
   if (problem !== null) return failed(content, problem, usage);
@@ -147,60 +164,56 @@ export async function readChatStream(label: string, stream: AsyncIterable<unknow
   return failed(content, finish === null ? `${label} stream ended without a finish reason` : `${label} finished with ${finish}`, usage);
 }
 
-const modelList = z.object({
-  data: z.array(z.object({
-    id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:/~-]*$/),
-    context_length: z.number().nullish(),
-    top_provider: z.object({ max_completion_tokens: z.number().nullish() }).nullish(),
-    supported_parameters: z.array(z.string()).nullish(),
-  }).loose()),
-});
+export type ChatEndpoint = {
+  name: string;
+  account: string;
+  baseURL: string;
+  apiKey: string;
+  wireModel: (model: string) => string;
+  thinkTags: boolean;
+  extraBody: (request: ProviderRequest) => Record<string, unknown>;
+  maxTokens: (model: string) => number | null;
+};
+export type ChatLimits = { idleMs: number | null; totalMs: number | null; backoffMs: number[] | null };
+export type ChatClient = {
+  complete: (request: ProviderRequest, stream: ProviderStream) => Promise<Turn>;
+  get: (path: string, query: Record<string, string> | null, signal: AbortSignal) => Promise<unknown>;
+};
 
-const outputLimits = new Map<string, number>();
+type Shaped = Pick<CompleteRequest, "system" | "messages" | "tools" | "maxTokens" | "model">;
 
-type Options = { recovery: RecoveryPolicy; retry: Pick<RetryOptions, "backoffMs"> | null };
-export type ChatEndpoint = { name: ProviderName; baseURL: string; apiKey: string; wireModel: (model: string) => string; models: (client: OpenAI) => Promise<string[]> };
+export function chatBody(endpoint: Pick<ChatEndpoint, "wireModel" | "maxTokens">, request: Shaped, extra: Record<string, unknown>): Result<ChatCompletionCreateParamsStreaming> {
+  const messages = chatMessages(request);
+  if (!messages.ok) return messages;
+  const cap = endpoint.maxTokens(request.model);
+  const tools = request.tools.map((tool): ChatCompletionFunctionTool => ({
+    type: "function", function: { name: tool.name, parameters: { ...tool.input_schema },
+      ...(tool.description !== undefined ? { description: tool.description } : {}) },
+  }));
+  return ok({
+    model: endpoint.wireModel(request.model), messages: messages.data, stream: true, stream_options: { include_usage: true },
+    max_tokens: cap !== null && cap > 0 ? Math.min(request.maxTokens, cap) : request.maxTokens,
+    ...(tools.length > 0 ? { tools } : {}),
+    ...extra,
+  });
+}
 
-export function chatCompletions(endpoint: ChatEndpoint, options: Options): Provider {
+export function chatClient(endpoint: ChatEndpoint, limits: ChatLimits): ChatClient {
   const client = new OpenAI({ apiKey: endpoint.apiKey, baseURL: endpoint.baseURL, adminAPIKey: null, organization: null, project: null,
     maxRetries: 0, fetchOptions: { redirect: "error" }, defaultHeaders: { "x-api-key": null, "api-key": null, "X-Title": "orca" } });
   return {
-    name: endpoint.name,
-    async complete(req) {
-      const messages = chatMessages(req);
-      if (!messages.ok) return failed([], messages.error, undefined);
-      const cap = outputLimits.get(req.model);
-      const tools = req.tools.map((tool): ChatCompletionFunctionTool => ({
-        type: "function", function: { name: tool.name, parameters: { ...tool.input_schema },
-          ...(tool.description !== undefined ? { description: tool.description } : {}) },
-      }));
-      const body: ChatCompletionCreateParamsStreaming = {
-        model: endpoint.wireModel(req.model), messages: messages.data, stream: true, stream_options: { include_usage: true },
-        max_tokens: cap !== undefined && cap > 0 ? Math.min(req.maxTokens, cap) : req.maxTokens,
-        ...(tools.length > 0 ? { tools } : {}),
-      };
-      return providerRequest(options.recovery, async (started, scope) => {
+    async complete(request, stream) {
+      const body = chatBody(endpoint, { ...request, system: request.system ?? "" }, endpoint.extraBody(request));
+      if (!body.ok) return failed([], body.error, undefined);
+      const recovery = { enabled: true as const, account: endpoint.account, onRetry: stream.retry,
+        ...(limits.idleMs !== null ? { idleMs: limits.idleMs } : {}), ...(limits.totalMs !== null ? { totalMs: limits.totalMs } : {}) };
+      return streamScope(stream.token, () => providerRequest(recovery, async (started, scope) => {
         const active = scope === undefined ? client
           : client.withOptions({ fetch: (url, init) => scope.fetch(url, { ...init, signal: scope.signal }), maxRetries: 0, logLevel: "off" });
-        const stream = await active.chat.completions.create(body, { signal: scope?.signal ?? req.signal, maxRetries: 0 });
-        return readChatStream(endpoint.name, stream, req.onText, started);
-      }, { signal: req.signal, what: endpoint.name, model: req.model, notice: req.onNotice, ...(options.retry ?? {}) });
+        const chunks = await active.chat.completions.create(body.data, { signal: scope?.signal ?? request.signal, maxRetries: 0 });
+        return readChatStream(endpoint.name, chunks, stream.text, started, endpoint.thinkTags);
+      }, { signal: request.signal, what: endpoint.name, model: request.model, notice: stream.notice, ...(limits.backoffMs !== null ? { backoffMs: limits.backoffMs } : {}) }));
     },
-    models: () => endpoint.models(client),
+    get: (path, query, signal) => client.get<unknown>(path, { ...(query !== null ? { query } : {}), signal }),
   };
-}
-
-export function openrouter(key: string, options: Options): Provider {
-  return chatCompletions({ name: "openrouter", baseURL: OPENROUTER_BASE_URL, apiKey: key, wireModel: model => model, async models(client) {
-    const response = await client.get<unknown>("/models", { query: { supported_parameters: "tools" }, signal: AbortSignal.timeout(15_000) });
-    const listed = modelList.safeParse(response);
-    if (!listed.success) throw new Error("openrouter returned an invalid model list.");
-    const models = listed.data.data.filter(model => model.supported_parameters === null || model.supported_parameters === undefined || model.supported_parameters.includes("tools"));
-    rememberCatalogLimits(models.map(model => [model.id, model.context_length]));
-    for (const model of models) {
-      const most = model.top_provider?.max_completion_tokens;
-      if (typeof most === "number" && Number.isSafeInteger(most) && most > 0) outputLimits.set(model.id, most);
-    }
-    return models.map(model => model.id);
-  } }, options);
 }

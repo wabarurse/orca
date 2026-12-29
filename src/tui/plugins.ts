@@ -23,6 +23,7 @@ export function frontendOf(host: UiHost): Frontend {
       case "pick": return host.pick(ask.title, ask.options, { current: ask.opts.current, digits: ask.opts.digits });
       case "say": await host.say(ask.text); return null;
       case "open": await host.open(ask.path); return null;
+      case "browse": host.note(`open ${ask.url}`); return null;
       case "attach": await host.attach(ask.attach); return null;
     }
   };

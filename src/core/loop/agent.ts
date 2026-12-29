@@ -1,8 +1,8 @@
 import type { ContentBlock, ContentBlockParam, MessageParam, ToolResultBlockParam } from "@anthropic-ai/sdk/resources/messages";
-import type { CompleteRequest, Provider, Turn } from "../../api";
+import { currentTrace, traceScope, type CompleteRequest, type Provider, type TraceParent, type Turn } from "../../api";
 import { ModelRequestError, restartable } from "../../api/errors";
 import { listedWithout, someOf, type RequestSettings } from "../../api/model";
-import { errorMessage, fail, ok, type Result } from "../../config";
+import { errorMessage, fail, ok, traceEvent, type Result } from "../../config";
 import { emitCore } from "../events";
 import { materialize, withImages } from "../images";
 import { consume, format } from "../inbox";
@@ -29,6 +29,8 @@ export type AgentSetup = ToolDispatchSetup & {
   rolling: RollingCompactor | null;
   requireInput: boolean;
   compactRequested: () => boolean;
+  bubble: string | null;
+  trace: TraceParent | null;
 };
 
 export type RunResult = { status: "done" | "cancelled" | "failed"; text: string; error: string | null };
@@ -38,9 +40,10 @@ type Prepared = { model: Resolved; estimated: number; shaped: { system: string; 
 
 const RESTART_WAIT_MS = [2_000, 8_000];
 
-export async function completeRestarting(provider: Provider, request: CompleteRequest, waits = RESTART_WAIT_MS): Promise<Turn> {
+export async function completeRestarting(provider: Provider, request: CompleteRequest, waits = RESTART_WAIT_MS): Promise<{ turn: Turn; spanId: string | null }> {
   for (let restarts = 0; ; restarts++) {
-    try { return await provider.complete(request); }
+    const trace = request.trace === undefined || restarts === 0 ? request.trace : { ...request.trace, spanId: crypto.randomUUID() };
+    try { return { turn: await provider.complete({ ...request, ...(trace === undefined ? {} : { trace }) }), spanId: trace?.spanId ?? null }; }
     catch (error) {
       const wait = waits[restarts];
       if (wait === undefined || !restartable(error) || request.signal?.aborted === true) throw error;
@@ -78,6 +81,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
   let resolved: Resolved | null = null;
   let lastText = "";
   let failedCompaction = false;
+  const counts = { modelCalls: 0, toolCalls: 0 };
 
   const notice = (text: string): void => { setup.emit({ kind: "notice", text }); };
 
@@ -122,7 +126,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
     try {
       if (setup.rolling !== null) worked = await setup.rolling.boundary({ window, provider: next.provider, signal: setup.signal, notice }, manual);
       else if (manual || !failedCompaction) {
-        const compactor: Compactor = { window, provider: next.provider, settings: next.settings, transcript: setup.transcript, signal: setup.signal, trace: { conversation: setup.conversation, agent: setup.agent }, notice };
+        const compactor: Compactor = { window, provider: next.provider, settings: next.settings, transcript: setup.transcript, signal: setup.signal, notice };
         const result = await compact(compactor, manual);
         if (result !== null) { failedCompaction = !result; worked = true; }
       }
@@ -151,15 +155,16 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
     } finally { prep.end({}); }
   }
 
-  async function ask(prepared: Prepared): Promise<Turn> {
+  async function ask(prepared: Prepared): Promise<{ turn: Turn; spanId: string | null }> {
     const { model, estimated, shaped, delivered } = prepared;
     let streamed = "";
-    const asking = setup.spans.begin("model", model.model, null, null);
-    let turn: Turn;
+    const asking = setup.spans.begin("model", model.model, null, crypto.randomUUID());
+    let turn: Turn, spanId: string | null;
+    counts.modelCalls++;
     try {
-      turn = await completeRestarting(model.provider, {
+      ({ turn, spanId } = await completeRestarting(model.provider, {
         signal: setup.signal,
-        trace: { project: setup.conversation, agent: setup.agent, purpose: "agent" },
+        trace: { purpose: "agent", spanId: asking.span.id },
         cacheScope: setup.transcript.path,
         model: model.model,
         settings: model.settings ?? undefined,
@@ -169,7 +174,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
         tools: shaped.tools,
         onText: text => { streamed += text; setup.emit({ kind: "text", text }); },
         onNotice: notice,
-      });
+      }));
     } catch (error) {
       asking.end({ error: cut(errorMessage(error), 200) });
       throw withModelHint(error, model);
@@ -182,7 +187,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
     const text = turn.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n").trim();
     if (text.length > 0) lastText = text;
     else if (streamed.trim().length > 0) lastText = streamed.trim();
-    return turn;
+    return { turn, spanId };
   }
 
   async function loop(): Promise<Result<null>> {
@@ -193,7 +198,7 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
       const prepared = await prepare(setup.compactRequested());
       if (!prepared.ok) return prepared;
       const model = prepared.data.model;
-      const turn = await ask(prepared.data);
+      const { turn, spanId } = await ask(prepared.data);
       const calls = turn.content.filter((block): block is ToolUse => block.type === "tool_use");
       if (turn.stop === "limit" && limits++ < 2) {
         notice("output limit reached; asking the model to continue in smaller pieces");
@@ -208,10 +213,11 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
       }
       if (turn.stop === "tool_use") {
         limits = 0;
-        const results = await scheduleTools(calls, dispatch.parallel, async (call): Promise<ToolResultBlockParam> => {
+        counts.toolCalls += calls.length;
+        const results = await traceScope({ ...currentTrace(), parentSpanId: spanId }, () => scheduleTools(calls, dispatch.parallel, async (call): Promise<ToolResultBlockParam> => {
           const result = await dispatch.run(call, model, setup.signal);
           return { type: "tool_result", tool_use_id: call.id, content: result.content, ...(result.ok ? {} : { is_error: true }) };
-        }, setup.concurrency);
+        }, setup.concurrency));
         setup.signal.throwIfAborted();
         await readInbox(results, false);
         continue;
@@ -222,14 +228,27 @@ export function createAgent(setup: AgentSetup): { run: () => Promise<RunResult> 
     }
   }
 
+  async function settle(): Promise<RunResult> {
+    try {
+      const outcome = await loop();
+      return outcome.ok ? { status: "done", text: lastText, error: null } : { status: "failed", text: lastText, error: outcome.error };
+    } catch (error) {
+      if (setup.signal.aborted) return { status: "cancelled", text: lastText, error: null };
+      return { status: "failed", text: lastText, error: errorMessage(error) };
+    }
+  }
+
   return {
     async run() {
+      const started = performance.now(), spanId = crypto.randomUUID();
+      const ids = { conversation: setup.conversation, agent: setup.agent, bubble: setup.bubble, traceId: setup.trace?.traceId ?? crypto.randomUUID() };
+      counts.modelCalls = 0;
+      counts.toolCalls = 0;
       try {
-        const outcome = await loop();
-        return outcome.ok ? { status: "done", text: lastText, error: null } : { status: "failed", text: lastText, error: outcome.error };
-      } catch (error) {
-        if (setup.signal.aborted) return { status: "cancelled", text: lastText, error: null };
-        return { status: "failed", text: lastText, error: errorMessage(error) };
+        const result = await traceScope({ ...ids, parentSpanId: spanId }, settle);
+        await traceEvent({ kind: "agent", ...ids, spanId, parentSpanId: setup.trace?.parentSpanId ?? null, role: setup.role, status: result.status,
+          durationMs: Math.round(performance.now() - started), ...counts });
+        return result;
       } finally {
         await flushSpans();
       }

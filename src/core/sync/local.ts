@@ -8,7 +8,7 @@ import {
   BEHAVIOR, LIMITS, PAGE_ID, adoptBubble, behavior, bubbleDir, dropPage, listBubbles, memoryNodes, pageContent, pageIndex, pageInfo, readBubble, renameBubble,
   setBubbleDirectory, setBubblePlugin, storeSyncedPage, updateBehavior, updateNodes, validNodeId, type BehaviorLine, type MemoryNode, type NodePlan, type Page,
 } from "../bubbles";
-import { hashText, PLUGIN, USER_SCOPE, type Item } from "./items";
+import { hashText, memoryEntryKey, pageItemHash, PLUGIN, USER_SCOPE, type Item } from "./items";
 
 export type LocalItem = { key: string; hash: string; editedMs: number | null; body: () => Promise<string | null> };
 export type Applied = { warnings: string[]; failed: string[]; skipped: string[] };
@@ -26,7 +26,7 @@ export const keepsWhenMissing = (key: string): boolean => key === "meta:remote" 
 const when = (text: string): number | null => { const ms = Date.parse(text); return Number.isFinite(ms) ? ms : null; };
 const fileTime = async (file: string): Promise<number | null> => await Bun.file(file).exists() ? Bun.file(file).lastModified : null;
 const textItem = (key: string, body: string, editedMs: number | null): LocalItem => ({ key, hash: hashText(body), editedMs, body: () => Promise.resolve(body) });
-const entryKey = (e: MemoryNode["entries"][number]): string => hashText(JSON.stringify([e.text, e.at, e.author, e.sources])).slice(0, 16);
+const entryKey = memoryEntryKey;
 
 const remotes = new Map<string, { at: number; value: string | null }>();
 export async function gitRemote(directory: string): Promise<string | null> {
@@ -76,7 +76,7 @@ async function pageItem(scope: string, page: Page): Promise<LocalItem | null> {
     hash = hashText(content);
     contentHashes.set(id, { size: info.size, mtimeMs: info.mtimeMs, hash });
   }
-  return { key: `page:${page.id}`, hash: hashText(JSON.stringify({ id: page.id, content: hash, ...meta })), editedMs: when(page.createdAt), body: async () => {
+  return { key: `page:${page.id}`, hash: pageItemHash(page.id, hash, meta), editedMs: when(page.createdAt), body: async () => {
     const content = await pageContent(scope, page);
     return content === null ? null : JSON.stringify({ ...meta, content });
   } };

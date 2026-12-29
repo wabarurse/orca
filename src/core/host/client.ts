@@ -12,8 +12,8 @@ import { bindHost, HelloRecord, STARTED, type PluginHost, type Serving } from ".
 import { hostLock, socketFile, socketPathFile, startingLock } from "./where";
 
 export type Frontend = (ask: UiAsk) => Promise<unknown>;
-export type CallOptions = { frontend: Frontend | null; signal: AbortSignal | null; repeat: boolean };
-const NO_OPTIONS: CallOptions = { frontend: null, signal: null, repeat: false };
+export type CallOptions = { frontend: Frontend | null; signal: AbortSignal | null; repeat: boolean; stream: ((data: unknown) => void) | null };
+const NO_OPTIONS: CallOptions = { frontend: null, signal: null, repeat: false, stream: null };
 
 export const HOST_LIMITS = { pollMs: 10, startMs: 120_000, retryMs: 3000, quickMs: 45_000, slowMs: 120_000, stopMs: 2000, cancelMs: 3000, pulseMs: 5000, misses: 6 };
 
@@ -21,6 +21,9 @@ const QUICK = ["hello", "registry", "hook", "status", "tab.rows", "tab.details",
 const SLOW = ["drain", "lifecycle", "emit"];
 const REPEATABLE = ["hello", "registry", "status", "tab.rows", "tab.details", "memory", "runners"];
 const STOPPED = "plugin host stopped during the call (it crashed or reloaded); retry";
+const STALLED = "plugin host did not answer for";
+
+export const hostLost = (error: string): boolean => error === STOPPED || error.startsWith(STALLED);
 
 const limitOf = (method: string): number | null => QUICK.includes(method) ? HOST_LIMITS.quickMs : SLOW.includes(method) ? HOST_LIMITS.slowMs : null;
 const seconds = (ms: number): string => `${String(Math.round(ms / 100) / 10)} s`;
@@ -29,7 +32,7 @@ export function outdated(host: { build: string; started: number }, client: { bui
   return host.build !== client.build && host.started < client.started;
 }
 
-type Pending = { resolve: (result: Result<unknown>) => void; frontend: Frontend | null };
+type Pending = { resolve: (result: Result<unknown>) => void; frontend: Frontend | null; stream: ((data: unknown) => void) | null };
 
 class Connection {
   private readonly socket: Socket;
@@ -84,7 +87,7 @@ class Connection {
       this.missed = this.heard ? 0 : this.missed + 1;
       this.heard = false;
       if (this.missed < HOST_LIMITS.misses) { this.write({ kind: "call", id: 0, method: "ping", params: {} }); return; }
-      this.ending = `plugin host did not answer for ${seconds(HOST_LIMITS.misses * HOST_LIMITS.pulseMs)}; it was stopped, retry`;
+      this.ending = `${STALLED} ${seconds(HOST_LIMITS.misses * HOST_LIMITS.pulseMs)}; it was stopped, retry`;
       stall();
       this.socket.destroy();
     }, HOST_LIMITS.pulseMs);
@@ -95,6 +98,7 @@ class Connection {
     const parsed = raw.ok ? HostMessage.safeParse(raw.data) : null;
     if (parsed === null || !parsed.success) return;
     const message = parsed.data;
+    if (message.kind === "stream") { this.stream(message.of, message.data); return; }
     if (message.kind === "ui") {
       const frontend = this.pending.get(message.of)?.frontend ?? null;
       const answer = frontend === null ? Promise.resolve(null) : frontend(message.ask);
@@ -103,6 +107,12 @@ class Connection {
       return;
     }
     this.pending.get(message.id)?.resolve(message.ok ? ok(message.data) : fail(message.error));
+  }
+
+  private stream(of: number, data: unknown): void {
+    const stream = this.pending.get(of)?.stream ?? null;
+    if (stream === null) return;
+    try { stream(data); } catch { return; }
   }
 
   call(method: string, params: unknown, options: CallOptions, limitMs: number | null): Promise<Result<unknown>> {
@@ -126,7 +136,7 @@ class Connection {
       };
       if (limitMs !== null) timers.push(setTimeout(() => { this.write({ kind: "cancel", of: id }); settle(fail(`plugin host did not answer ${method} within ${seconds(limitMs)}`)); }, limitMs));
       signal?.addEventListener("abort", abort, { once: true });
-      this.pending.set(id, { resolve: settle, frontend: options.frontend });
+      this.pending.set(id, { resolve: settle, frontend: options.frontend, stream: options.stream });
       this.write({ kind: "call", id, method, params: json.data });
       if (signal !== null && signal.aborted) abort();
       this.watch();

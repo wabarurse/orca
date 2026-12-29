@@ -2,7 +2,17 @@ import type { Key } from "./keys";
 import type { Screen, ScreenAction } from "./screen-view";
 import { basename } from "node:path";
 
-export const repositoryTitle = (directory: string): string => basename(directory) !== "" ? `orca · ${basename(directory)}` : "orca";
+export const tabTitle = (name: string, directory: string): string => {
+  const folder = basename(directory);
+  const parts = name === "" || name === folder ? [folder] : [name, folder];
+  return [")\\", ...parts.filter(part => part !== "")].join(" ");
+};
+
+export const directoryReport = (directory: string, host: string): string => {
+  if (!directory.startsWith("/")) return "";
+  const path = directory.split("/").map(part => encodeURIComponent(part)).join("/");
+  return `\x1b]7;file://${encodeURIComponent(host)}${path}\x07`;
+};
 
 export type Terminal = {
   cols: number;
@@ -11,7 +21,7 @@ export type Terminal = {
   imageCell?: { width: number; height: number } | undefined;
   imageProtocol?: "kitty" | null;
   write(s: string): void;
-  setTitle?(title: string): void;
+  setTitle?(title: string, directory: string): void;
   onKey(cb: (key: Key) => void): void;
   onResize(cb: () => void): void;
   open(): void;
@@ -25,5 +35,6 @@ export type Terminal = {
   signal(sequence: string): boolean;
   answersStatus(): boolean;
   handOver(argv: string[], directory: string): Promise<number>;
+  stopSelf?(): Promise<void>;
   released?: Promise<void>;
 };

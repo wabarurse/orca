@@ -1,6 +1,6 @@
 import type { ContentBlock } from "@anthropic-ai/sdk/resources/messages";
 import { join } from "node:path";
-import type { Provider } from "../api";
+import { currentTrace, type Provider } from "../api";
 import { z } from "zod";
 import { withStorageLock } from "./lock";
 import { parseJson } from "../config";
@@ -13,7 +13,7 @@ export function scriptedProvider(folder: string): Provider {
     name: "anthropic",
     account: "scripted:test",
     async complete(request) {
-      const agent = request.trace?.agent ?? "unknown";
+      const agent = currentTrace().agent ?? "unknown";
       const file = join(folder, `${agent}.json`);
       const reply = await withStorageLock(`${file}.lock`, async (): Promise<ContentBlock[]> => {
         const json = parseJson(await Bun.file(file).text().catch(() => "[]"));

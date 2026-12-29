@@ -35,15 +35,29 @@ export type RequestStage = "setup" | "connection" | "response";
 
 export class ModelRequestError extends Error {
   readonly reason: Reason;
-  constructor(readonly kind: Kind, readonly status?: number, reason?: Reason, detail?: string, readonly oauthStatus?: number) {
+  constructor(readonly kind: Kind, readonly status?: number, reason?: Reason, detail?: string, readonly oauthStatus?: number, cause?: unknown) {
     const category = reason ?? (kind === "permanent" ? "setup" : kind === "interrupted" ? "response"
       : kind === "exhausted" ? status === 429 ? "rate-limit" : "connection" : kind);
     const http = status !== undefined && status !== 0 ? ` HTTP ${status}.` : oauthStatus !== undefined && oauthStatus !== 0 ? ` Sign-in HTTP ${oauthStatus}.` : "";
     const interrupted = kind === "interrupted" ? " The response already started." : "";
-    super(`${detail ?? guidance[category]}${http}${interrupted}`);
+    super(`${detail ?? guidance[category]}${http}${interrupted}`, { cause });
     this.name = "ModelRequestError";
     this.reason = category;
   }
+}
+
+const KINDS: readonly Kind[] = ["total-timeout", "idle-timeout", "quota", "interrupted", "exhausted", "permanent"];
+const isReason = (value: string): value is Reason => Object.hasOwn(guidance, value);
+
+export type ModelErrorFields = { message: string; kind: string | null; status: number | null; reason: string | null; oauthStatus: number | null };
+
+export function modelErrorFrom(fields: ModelErrorFields): Error {
+  const kind = KINDS.find(known => known === fields.kind);
+  if (kind === undefined) return new Error(fields.message);
+  const reason = fields.reason !== null && isReason(fields.reason) ? fields.reason : undefined;
+  const error = new ModelRequestError(kind, fields.status ?? undefined, reason, fields.message, fields.oauthStatus ?? undefined);
+  error.message = fields.message;
+  return error;
 }
 
 const outputLimited = z.object({ response: z.object({ incomplete_details: z.object({ reason: z.literal("max_output_tokens") }) }) });
@@ -93,5 +107,5 @@ export function diagnoseModelError(error: unknown, consumed = false, stage: Requ
   const transient = transientFailure(error);
   const isTransient = transient !== undefined && transient !== "";
   return new ModelRequestError(consumed ? "interrupted" : isTransient ? "exhausted" : "permanent",
-    status, reasonFor(error, status, consumed ? "response" : isTransient ? "connection" : stage));
+    status, reasonFor(error, status, consumed ? "response" : isTransient ? "connection" : stage), undefined, undefined, error);
 }

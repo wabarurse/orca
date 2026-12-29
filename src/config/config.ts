@@ -1,10 +1,7 @@
-import { mkdir } from "node:fs/promises";
+import { copyFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
-import { z } from "zod";
 import { paths } from "./paths";
-import { errorMessage } from "./result";
-
-const Table = z.record(z.string(), z.unknown());
+import { asRecord, errorMessage, fail, ok, type Result } from "./result";
 
 export type Runner = "plain" | string;
 
@@ -12,8 +9,7 @@ export type Config = {
   model: string;
   account: string;
   openaiAccount: string;
-  openrouterAccount: string;
-  ollamaAccount: string;
+  providerAccounts: Record<string, string>;
   anthropicPromptCache: boolean;
   smallSummaries: boolean;
   toolConcurrency: number;
@@ -31,8 +27,7 @@ export const defaults: Config = {
   model: "claude-sonnet-5-5",
   account: "",
   openaiAccount: "",
-  openrouterAccount: "",
-  ollamaAccount: "",
+  providerAccounts: {},
   anthropicPromptCache: true,
   smallSummaries: true,
   toolConcurrency: 4,
@@ -55,13 +50,27 @@ const integer = (value: unknown, min: number, max: number, fallback: number): nu
 const text = (value: unknown, fallback: string): string => typeof value === "string" ? value : fallback;
 const flag = (value: unknown, fallback: boolean): boolean => typeof value === "boolean" ? value : fallback;
 
+const PROVIDER_ACCOUNT = /^([a-z][a-z0-9-]{0,39})Account$/;
+const NATIVE_ACCOUNTS = new Set(["account", "openaiAccount"]);
+
+function providerAccounts(raw: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const name = PROVIDER_ACCOUNT.exec(key)?.[1];
+    if (name !== undefined && !NATIVE_ACCOUNTS.has(key) && typeof value === "string") out[name] = value;
+  }
+  return out;
+}
+
+const accountKeys = (accounts: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(accounts).map(([name, profile]) => [`${name}Account`, profile]));
+
 export function parseConfig(raw: Record<string, unknown>): Config {
   return {
     model: text(raw.model, defaults.model),
     account: text(raw.account, defaults.account),
     openaiAccount: text(raw.openaiAccount, defaults.openaiAccount),
-    openrouterAccount: text(raw.openrouterAccount, defaults.openrouterAccount),
-    ollamaAccount: text(raw.ollamaAccount, defaults.ollamaAccount),
+    providerAccounts: providerAccounts(raw),
     anthropicPromptCache: flag(raw.anthropicPromptCache, defaults.anthropicPromptCache),
     smallSummaries: flag(raw.smallSummaries, defaults.smallSummaries),
     toolConcurrency: integer(raw.toolConcurrency, 1, 32, defaults.toolConcurrency),
@@ -76,24 +85,34 @@ export function parseConfig(raw: Record<string, unknown>): Config {
   };
 }
 
-export async function loadConfig(): Promise<Config> {
+export async function readConfigTable(): Promise<Result<Record<string, unknown>>> {
   const file = Bun.file(paths.config);
-  if (!(await file.exists())) return { ...defaults };
+  if (!(await file.exists())) return ok({});
   try {
     const parsed: unknown = Bun.TOML.parse(await file.text());
-    const table = Table.safeParse(parsed);
-    return parseConfig(table.success ? table.data : {});
-  } catch (error) {
-    const warning = `orca: ignoring ${paths.config}: ${errorMessage(error)}`;
-    if (warning !== warned) console.error(warning);
-    warned = warning;
-    return { ...defaults };
-  }
+    return ok(asRecord(parsed) ?? {});
+  } catch (error) { return fail(errorMessage(error)); }
+}
+
+function configOf(table: Result<Record<string, unknown>>): Config {
+  if (table.ok) return parseConfig(table.data);
+  const warning = `orca: ignoring ${paths.config}: ${table.error}`;
+  if (warning !== warned) console.error(warning);
+  warned = warning;
+  return { ...defaults };
+}
+
+export async function loadConfig(): Promise<Config> {
+  return configOf(await readConfigTable());
 }
 
 export async function saveConfig(patch: Partial<Config>): Promise<Config> {
-  const next = { ...(await loadConfig()), ...patch };
+  const table = await readConfigTable();
+  const current = configOf(table);
+  const next = { ...current, ...patch, providerAccounts: { ...current.providerAccounts, ...patch.providerAccounts } };
   await mkdir(dirname(paths.config), { recursive: true, mode: 0o700 });
-  await Bun.write(paths.config, Object.entries(next).map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join("\n") + "\n");
+  if (!table.ok) await copyFile(paths.config, `${paths.config}.invalid`);
+  const { providerAccounts: accounts, ...plain } = next;
+  await Bun.write(paths.config, Bun.TOML.stringify({ ...(table.ok ? table.data : {}), ...plain, ...accountKeys(accounts) }));
   return next;
 }

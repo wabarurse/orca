@@ -13,16 +13,15 @@ import { CLAUDE_BETAS } from "../anthropic";
 import { clearCatalogEfforts, modelCapabilities } from "../model/capabilities";
 import type { CompleteRequest, Provider } from "../provider";
 import { accounts } from "./accounts";
-import { apiKeyPath, forgetApiKey, loginOpenRouter, readApiKey, saveApiKey } from "./api-keys";
+import { apiKeyPath, forgetApiKey, readApiKey, readStored, saveApiKey, writeStored } from "./api-keys";
+import { serverAddress } from "./server-address";
 import { runAntigravity } from "./antigravity";
 import { loginAntigravityBrowser, logoutAntigravity } from "./antigravity-browser";
 import { checkAntigravityProfile, forgetAntigravityProfile, readAntigravityProfiles, selectAntigravityProfile } from "./antigravity-profiles";
 import { CLAUDE_CLIENT_ID, CLAUDE_TOKEN_URL, claudeCredentials, claudeCredentialsPath, claudeProfiles, importClaudeCode, loginClaude, readClaudeTokens, saveClaudeTokens } from "./claude";
 import { CODEX_CLIENT_ID, CODEX_TOKEN_URL, codexCredentials, codexCredentialsPath, importCodex, loginCodex, readCodexTokens, saveCodexTokens } from "./codex";
 import { parseLogin, type LoginRequest } from "./login";
-import { OLLAMA_DEFAULT_URL, parseOllamaUrl, readOllamaUrl, saveOllama } from "./ollama";
-import { closedPort, fakeOllama } from "../../test/ollama";
-import { breakStaleLock, withCredentialLock, type Fetch } from "./oauth";
+import { breakStaleLock, withCredentialLock } from "./oauth";
 
 describe("/login arguments", () => {
   const accepted: [string[], LoginRequest][] = [
@@ -33,26 +32,21 @@ describe("/login arguments", () => {
     [["anthropic", "work", "--import"], { provider: "anthropic", profile: "work", imported: true }],
     [["openai", "work", "--key"], { provider: "openai", profile: "work", apiKey: true }],
     [["anthropic", "work", "--key"], { provider: "anthropic", profile: "work", apiKey: true }],
-    [["openrouter", "work"], { provider: "openrouter", profile: "work", imported: false }],
-    [["openrouter", "work", "--key"], { provider: "openrouter", profile: "work", apiKey: true }],
-    [["openrouter"], { provider: "openrouter", profile: "default", imported: false }],
-    [["openrouter", "--key"], { provider: "openrouter", profile: "default", apiKey: true }],
     [["openai"], { provider: "openai", profile: "default", imported: false }],
     [["openai", "--import"], { provider: "openai", profile: "default", imported: true }],
     [["openai", "--key"], { provider: "openai", profile: "default", apiKey: true }],
     [["anthropic"], { provider: "anthropic", profile: "default", imported: false }],
     [["anthropic", "--import"], { provider: "anthropic", profile: "default", imported: true }],
     [["anthropic", "--key"], { provider: "anthropic", profile: "default", apiKey: true }],
-    [["ollama"], { provider: "ollama", profile: "default", url: null }],
-    [["ollama", "work"], { provider: "ollama", profile: "work", url: null }],
-    [["ollama", "--url", "http://127.0.0.1:11500"], { provider: "ollama", profile: "default", url: "http://127.0.0.1:11500" }],
-    [["ollama", "work", "--url", "https://gpu.example.com"], { provider: "ollama", profile: "work", url: "https://gpu.example.com" }],
   ];
   const refused = [[], ["google", "work"],
     ["gemini"], ["gemini", "--key"], ["gemini", "work", "--import"], ["antigravity", "work"], ["claude", "work"], ["codex", "work"],
     ["anthropic", "work", "--from-claude-code"], ["openai", "--from-claude-code"], ["openai", "a", "b"], ["openai", "--key", "work"], ["openai", "--key", "--import"], ["gemini", "../work"],
     ["openrouter", "--import"], ["openrouter", "work", "--import"], ["gemini", "work", "--key"], ["openai", "work", "--key", "sk-x"], ["openrouter", "../work"], ["openai", "env"], ["anthropic", "../work", "--key"],
-    ["ollama", "--key"], ["ollama", "work", "--import"], ["ollama", "work", "--url"], ["ollama", "--url", " "], ["ollama", "../work"], ["ollama", "work", "--url", "http://localhost:1", "extra"]];
+    ["ollama", "--key"], ["ollama", "work", "--import"], ["ollama", "work", "--url"], ["ollama", "--url", " "], ["ollama", "../work"], ["ollama", "work", "--url", "http://localhost:1", "extra"],
+    ["external", "gpu", "--url"], ["external", "--url", " "], ["external", "gpu", "--import"], ["external", "gpu", "--key", "--key"],
+    ["external", "../gpu"], ["external", "gpu", "--url", "http://localhost:1", "--url", "http://localhost:2"], ["external", "gpu", "--url", "http://localhost:1", "extra"],
+    ["external", "gpu", "--context"], ["external", "gpu", "--context", "64k"], ["external", "gpu", "--context", "0"], ["external", "gpu", "--context", "1", "--context", "2"]];
 
   test.each(accepted)("parseLogin accepts a named or default account: %p", (args, data) => {
     expect(parseLogin(args)).toEqual({ ok: true, data });
@@ -60,6 +54,40 @@ describe("/login arguments", () => {
 
   test.each(refused.map(args => [args]))("parseLogin refuses %p", args => {
     expect(parseLogin(args).ok).toBe(false);
+  });
+});
+
+describe("what plugin providers store", () => {
+  tempHome("stored-accounts");
+  const remoteHttp = "the echo address must be https (http is allowed for localhost, 127.0.0.1 and [::1])";
+
+  test.each([
+    ["http://localhost:11434", ok("http://localhost:11434")],
+    ["http://127.0.0.1:1234/v1/", ok("http://127.0.0.1:1234/v1")],
+    ["http://[::1]:8000", ok("http://[::1]:8000")],
+    ["https://gpu.example.com/llm/", ok("https://gpu.example.com/llm")],
+    ["http://gpu.example.com:8080", fail(remoteHttp)],
+    ["http://100.64.0.7:8080", fail(remoteHttp)],
+    ["ftp://localhost:21", fail(remoteHttp)],
+    ["https://user:pw@gpu.example.com", fail("the echo address must not contain a user name or password")],
+    ["https://gpu.example.com/v1?key=1", fail("the echo address must not contain a query or fragment")],
+    ["https://gpu.example.com/#x", fail("the echo address must not contain a query or fragment")],
+    ["localhost 8080", fail("not a web address: localhost 8080 (for example http://localhost:8080)")],
+  ])("serverAddress(%p): https, plain http only for loopback, no credentials, query or fragment", (typed, expected) => {
+    expect(serverAddress(typed, "echo", "http://localhost:8080")).toEqual(expected);
+  });
+
+  test("a provider's account is saved privately under its name and read back; a name that is not a plugin name is refused and touches nothing", async () => {
+    expect(await writeStored("echo", "work", { url: "http://localhost:8080" }, null)).toEqual(ok(null));
+    expect(statSync(apiKeyPath("echo", "work")).mode & 0o777).toBe(0o600);
+    expect(await readStored("echo", "work")).toEqual({ url: "http://localhost:8080" });
+    for (const bad of ["../echo", "Echo", "echo/x", ""]) {
+      expect((await writeStored(bad, "work", { url: "x" }, null)).ok).toBe(false);
+      expect(await readStored(bad, "work")).toBeNull();
+      expect((await forgetApiKey(bad, "work")).ok).toBe(false);
+    }
+    expect(existsSync(join(paths.runtime, "auth", "echo"))).toBe(false);
+    expect(await forgetApiKey("echo", "work", "echo account")).toEqual(ok("removed echo account echo:work"));
   });
 });
 
@@ -117,108 +145,6 @@ describe("the OAuth sign-in flow", () => {
   });
 });
 
-describe("OpenRouter browser login", () => {
-  const required = <T>(value: T | null | undefined): T => {
-    if (value === null || value === undefined) throw new Error("missing test value");
-    return value;
-  };
-  const bodyText = (body: RequestInit["body"]): string => typeof body === "string" ? body : "";
-  let home: string;
-  let previousHome: string | undefined;
-  beforeEach(() => {
-    previousHome = process.env.ORCA_HOME;
-    home = mkdtempSync(join(tmpdir(), "orca-openrouter-auth-"));
-    process.env.ORCA_HOME = home;
-  });
-  afterEach(() => {
-    if (previousHome === undefined) delete process.env.ORCA_HOME;
-    else process.env.ORCA_HOME = previousHome;
-    rmSync(home, { recursive: true, force: true });
-  });
-  const callbackOf = (authorization: URL): URL => {
-    const target = new URL(required(authorization.searchParams.get("callback_url")));
-    target.hostname = "127.0.0.1";
-    return target;
-  };
-
-  test("PKCE login checks state, exchanges the code for a labelled key and saves it privately", async () => {
-    let authorization = new URL("https://unset.invalid");
-    let callback: Promise<void> | undefined;
-    let written = "";
-    const exchanges: { url: string; redirect: RequestInit["redirect"]; type: string | null; body: unknown }[] = [];
-    const login = loginOpenRouter("work", {
-      write: (text) => { written += text; },
-      openBrowser(url) {
-        authorization = new URL(url);
-        callback = (async () => {
-          const target = callbackOf(authorization);
-          target.search = new URLSearchParams({ code: "test-code", state: "wrong-state" }).toString();
-          expect((await fetch(target)).status).toBe(400);
-          target.search = new URLSearchParams({ code: "test-code" }).toString();
-          expect((await fetch(target)).status).toBe(400);
-          expect(await readApiKey("openrouter", "work")).toBeNull();
-          target.searchParams.set("state", required(authorization.searchParams.get("state")));
-          const response = await fetch(target);
-          expect(response.status).toBe(200);
-        })();
-      },
-      async fetcher(url, init) {
-        exchanges.push({ url, redirect: init.redirect, type: new Headers(init.headers).get("content-type"), body: JSON.parse(bodyText(init.body)) });
-        return Response.json({ key: "sk-or-v1-minted", user_id: "user_1" });
-      },
-    });
-    expect(await login).toEqual(ok(null));
-    await callback;
-    expect(authorization.origin + authorization.pathname).toBe("https://openrouter.ai/auth");
-    expect([...authorization.searchParams.keys()].sort()).toEqual(["callback_url", "code_challenge", "code_challenge_method", "key_label", "state"]);
-    expect(authorization.searchParams.get("code_challenge_method")).toBe("S256");
-    expect(authorization.searchParams.get("key_label")).toBe("orca (work)");
-    expect(required(authorization.searchParams.get("callback_url"))).toMatch(/^http:\/\/localhost:\d+\/callback$/);
-    expect(written).toContain("sign in with your OpenRouter account in your browser:");
-    expect(exchanges).toHaveLength(1);
-    const [exchange] = exchanges;
-    expect(exchange?.url).toBe("https://openrouter.ai/api/v1/auth/keys");
-    expect(exchange?.redirect).toBe("error");
-    expect(exchange?.type).toBe("application/json");
-    const body = z.object({ code: z.string(), code_verifier: z.string(), code_challenge_method: z.string() }).strict().parse(exchange?.body);
-    expect(body.code).toBe("test-code");
-    expect(body.code_challenge_method).toBe("S256");
-    expect(createHash("sha256").update(body.code_verifier).digest("base64url")).toBe(required(authorization.searchParams.get("code_challenge")));
-    expect(await readApiKey("openrouter", "work")).toBe("sk-or-v1-minted");
-    expect(statSync(apiKeyPath("openrouter", "work")).mode & 0o777).toBe(0o600);
-    expect(written).not.toContain("sk-or-v1-minted");
-    expect(existsSync(join(home, ".runtime", "login-url.txt"))).toBe(false);
-  });
-
-  test("a denial without state ends the login; refused, unreadable and cancelled exchanges save nothing", async () => {
-    const run = (deliver: (target: URL, state: string) => Promise<void>, fetcher: Fetch, signal: AbortSignal | null = null) => {
-      let delivered: Promise<void> = Promise.resolve();
-      const login = loginOpenRouter("work", {
-        write() {}, fetcher, ...(signal === null ? {} : { signal }),
-        openBrowser(url) {
-          const authorization = new URL(url);
-          delivered = deliver(callbackOf(authorization), required(authorization.searchParams.get("state")));
-        },
-      });
-      return login.then(async result => { await delivered.catch(() => {}); return result; });
-    };
-    const unused: Fetch = async () => { throw new Error("no exchange expected"); };
-    expect(await run(async target => {
-      target.search = new URLSearchParams({ error: "access_denied" }).toString();
-      expect((await fetch(target)).status).toBe(400);
-    }, unused)).toEqual(fail("OpenRouter login was cancelled or denied; try logging in again."));
-    const approve = async (target: URL, state: string) => { target.search = new URLSearchParams({ code: "test-code", state }).toString(); await fetch(target); };
-    expect(await run(approve, async () => Response.json({ error: "forbidden" }, { status: 403 })))
-      .toEqual(fail("OpenRouter refused the login (HTTP 403); nothing was saved. Try again, or use --key."));
-    expect(await run(approve, async () => Response.json({ key: "two words" })))
-      .toEqual(fail("OpenRouter returned an unreadable key; nothing was saved."));
-    expect(await run(approve, async () => new Response("not json")))
-      .toEqual(fail("OpenRouter returned an unreadable key; nothing was saved."));
-    const abort = new AbortController();
-    expect(await run(async () => { abort.abort(); }, unused, abort.signal)).toEqual(fail("OpenRouter login cancelled."));
-    expect(await readApiKey("openrouter", "work")).toBeNull();
-  });
-});
 
 describe("Claude credentials", () => {
   const refused = (result: { ok: true; data: null } | { ok: false; error: string }): string => result.ok ? "" : result.error;
@@ -871,24 +797,23 @@ describe("accounts and the provider they select", () => {
       const sent = headers.get("x-api-key") ?? headers.get("authorization") ?? "";
       return sent.includes("good") ? Response.json({ data: [] }) : Response.json({ error: { message: "invalid key" } }, { status: 401 });
     };
-    expect(await saveApiKey("openrouter", "work", "sk-or-bad", fetcher, null)).toEqual(fail("OpenRouter rejected this API key; nothing was saved."));
-    expect(existsSync(apiKeyPath("openrouter", "work"))).toBe(false);
+    expect(await saveApiKey("openai", "work", "sk-bad", fetcher, null)).toEqual(fail("OpenAI rejected this API key; nothing was saved."));
+    expect(existsSync(apiKeyPath("openai", "work"))).toBe(false);
     expect(await saveApiKey("openai", "work", "two words", fetcher, null)).toEqual(fail("the OpenAI API key must be one line of printable characters; nothing was saved."));
     expect(checks).toHaveLength(1);
-    expect(await saveApiKey("openrouter", "work", " sk-or-good ", fetcher, null)).toEqual(ok(null));
-    expect(await saveApiKey("openai", "work", "sk-good", fetcher, null)).toEqual(ok(null));
+    expect(await saveApiKey("openai", "work", " sk-good ", fetcher, null)).toEqual(ok(null));
     expect(await saveApiKey("anthropic", "work", "sk-ant-good", fetcher, null)).toEqual(ok(null));
-    expect(checks.map(check => check.url)).toEqual(["https://openrouter.ai/api/v1/key", "https://openrouter.ai/api/v1/key", "https://api.openai.com/v1/models", "https://api.anthropic.com/v1/models?limit=1"]);
+    expect(checks.map(check => check.url)).toEqual(["https://api.openai.com/v1/models", "https://api.openai.com/v1/models", "https://api.anthropic.com/v1/models?limit=1"]);
     expect(checks.every(check => check.redirect === "error")).toBe(true);
     expect(checks.at(-1)?.headers.get("x-api-key")).toBe("sk-ant-good");
-    expect(statSync(apiKeyPath("openrouter", "work")).mode & 0o777).toBe(0o600);
-    expect(await readApiKey("openrouter", "work")).toBe("sk-or-good");
-    const listed = await accounts({ provider: "openrouter", profile: "work" });
+    expect(statSync(apiKeyPath("openai", "work")).mode & 0o777).toBe(0o600);
+    expect(await readApiKey("openai", "work")).toBe("sk-good");
+    const listed = await accounts({ provider: "openai", profile: "work" });
     expect(listed.map(account => [account.id, account.source, account.active])).toEqual([
-      ["anthropic:work", "anthropic (API key)", false], ["openai:work", "openai (API key)", false], ["openrouter:work", "openrouter (API key)", true]]);
+      ["anthropic:work", "anthropic (API key)", false], ["openai:work", "openai (API key)", true]]);
     expect(await forgetApiKey("openai", "work")).toEqual(ok("removed API-key account openai:work"));
     expect(await forgetApiKey("openai", "work")).toEqual(fail("no API-key account openai:work"));
-    expect((await accounts()).map(account => account.id)).toEqual(["anthropic:work", "openrouter:work"]);
+    expect((await accounts()).map(account => account.id)).toEqual(["anthropic:work"]);
   });
 
   test("an Anthropic API key uses the native Messages client with x-api-key and no subscription headers", async () => {
@@ -904,16 +829,6 @@ describe("accounts and the provider they select", () => {
     expect(required(request).headers.get("x-api-key")).toBe("sk-ant-test");
     expect(required(request).headers.get("authorization")).toBeNull();
     expect(required(request).headers.get("anthropic-beta")).toBeNull();
-  });
-
-  test("an environment OpenRouter key cannot authenticate; only a saved account can", async () => {
-    process.env.OPENROUTER_API_KEY = "sk-or-env";
-    try {
-      expect(await refusal("openrouter", { profile: "work" })).toBe("openrouter profile 'work' is not signed in; run /login openrouter work.");
-      expect(await accounts()).toEqual([]);
-      await writeKey("openrouter", "work", "sk-or-saved");
-      expect((await provider("openrouter", { profile: "work" })).name).toBe("openrouter");
-    } finally { delete process.env.OPENROUTER_API_KEY; }
   });
 
   test("custom Anthropic Authorization headers cannot select a different authentication flow", async () => {
@@ -1227,63 +1142,5 @@ describe("Google subscription accounts", () => {
       expect(saved.ok ? "" : saved.error).toContain("Invalid Google subscription profiles file");
       expect(await readFile(file(), "utf8")).toBe(invalid);
     }
-  });
-});
-
-describe("Ollama accounts", () => {
-  tempHome("ollama-auth");
-
-  test.each([
-    ["", ok(OLLAMA_DEFAULT_URL)],
-    ["  http://localhost:11434/  ", ok("http://localhost:11434")],
-    ["http://127.0.0.1:11500", ok("http://127.0.0.1:11500")],
-    ["http://[::1]:11434", ok("http://[::1]:11434")],
-    ["https://gpu.example.com/ollama/", ok("https://gpu.example.com/ollama")],
-    ["http://gpu.example.com:11434", fail("the Ollama address must be https (http is allowed for localhost, 127.0.0.1 and [::1])")],
-    ["http://192.168.1.20:11434", fail("the Ollama address must be https (http is allowed for localhost, 127.0.0.1 and [::1])")],
-    ["ftp://localhost:11434", fail("the Ollama address must be https (http is allowed for localhost, 127.0.0.1 and [::1])")],
-    ["https://user:pw@gpu.example.com", fail("the Ollama address must not contain a user name or password")],
-    ["https://gpu.example.com/?key=1", fail("the Ollama address must not contain a query or fragment")],
-    ["localhost 11434", fail(`not a web address: localhost 11434 (for example ${OLLAMA_DEFAULT_URL})`)],
-  ])("parseOllamaUrl(%p): http only for loopback hosts", (raw, expected) => {
-    expect(parseOllamaUrl(raw)).toEqual(expected);
-  });
-
-  test("login checks the server once, stores only its address privately and lists it as ollama:<name>; logout removes it", async () => {
-    const server = fakeOllama([{ name: "qwen3:8b", capabilities: ["completion", "tools"], numCtx: null, maximum: 40960, loaded: null }], []);
-    try {
-      expect(await saveOllama("work", `${server.url}/`, fetch, null)).toEqual(ok({ url: server.url, models: 1 }));
-      expect(server.requests.map(request => `${request.method} ${request.path}`)).toEqual(["GET /api/tags"]);
-      expect(statSync(apiKeyPath("ollama", "work")).mode & 0o777).toBe(0o600);
-      expect(JSON.parse(readFileSync(apiKeyPath("ollama", "work"), "utf8"))).toEqual({ baseUrl: server.url });
-      expect(await readOllamaUrl("work")).toBe(server.url);
-      expect(await readApiKey("ollama", "work")).toBeNull();
-      expect((await accounts({ provider: "ollama", profile: "work" })).map(account => [account.id, account.ok, account.active, account.source]))
-        .toEqual([["ollama:work", true, true, `ollama (${server.url})`]]);
-      const loaded = await loadProvider("ollama", { profile: "work" });
-      expect(loaded.ok && loaded.data.name).toBe("ollama");
-      expect(await forgetApiKey("ollama", "work")).toEqual(ok("removed Ollama account ollama:work"));
-      expect(await forgetApiKey("ollama", "work")).toEqual(fail("no Ollama account ollama:work"));
-      expect(await loadProvider("ollama", { profile: "work" })).toEqual(fail("ollama account 'work' is not set up; run /login ollama work."));
-    } finally { await server.stop(); }
-  });
-
-  test("login refuses, saving nothing, when Ollama is not running, the address is not Ollama or plain http leaves this device", async () => {
-    const down = await closedPort();
-    const refused = await saveOllama("work", down, fetch, null);
-    expect(refused.ok).toBe(false);
-    if (!refused.ok) {
-      expect(refused.error).toStartWith(`Ollama is not running at ${down}`);
-      expect(refused.error).toContain(process.platform === "darwin" ? "start Ollama: open -a Ollama" : "start Ollama: ollama serve");
-      expect(refused.error).toEndWith("Nothing was saved.");
-    }
-    const notOllama = async (): Promise<Response> => Response.json({ hello: "world" });
-    expect(await saveOllama("work", "http://localhost:11434", notOllama, null)).toEqual(fail("http://localhost:11434 did not answer like an Ollama server; check the address. Nothing was saved."));
-    let asked = false;
-    const never = async (): Promise<Response> => { asked = true; return Response.json({ models: [] }); };
-    expect(await saveOllama("work", "http://gpu.example.com:11434", never, null)).toEqual(fail("the Ollama address must be https (http is allowed for localhost, 127.0.0.1 and [::1]); nothing was saved."));
-    expect(asked).toBe(false);
-    expect(existsSync(apiKeyPath("ollama", "work"))).toBe(false);
-    expect(await accounts()).toEqual([]);
   });
 });

@@ -28,7 +28,8 @@ Every section is optional; missing ones are empty. A worked example of every sec
     "memory":   { "title": "Notes" },
     "retention":[{ "tab": "notes", "archiveAfterDays": null, "purgeAfterDays": 30 }],
     "runner":   null,
-    "bundles":  [] },
+    "bundles":  [],
+    "providers":[] },
   "activation": null,
   "repos": [{ "url": "https://github.com/3b1b/manim.git", "commit": "<40-hex commit>", "path": "vendor/manim" }] }
 ```
@@ -90,7 +91,11 @@ export const activate: Activate<NotesContract> = async host => {
   one item for the manifest's fold. Views are stored next to the transcript by the host.
 - Commands: `/notes drop n1` (or `/drop n1`) in the TUI and `orca notes drop n1 [--conversation id] [--yes]` from the
   shell send the same request. `ui.confirm/pick/input` reach whichever frontend asked (TUI dialog, TTY prompt,
-  `--yes`).
+  `--yes`). `ui.attach(plan)` shows a terminal or a runner's window (a `runner.attach` answer) in that frontend.
+- `host.notify(text)` writes the orchestrator's inbox, `host.tell(agent, text)` an agent's, and `host.agents()` lists
+  the conversation's agents. `host.runner()` is the runner `/mux` chose (plain when none), `host.runnerNamed(name)` an
+  enabled runner plugin's runner or `null`: start a command in its window with `runner.start(launch)`, then `alive`,
+  `stop` and `attach` it by the launch's `agent` label.
 - Handlers get 30 s; a `tool.before` handler that throws or times out blocks the call. When the host is down (it
   crashed and cannot start) `tool.before` hooks block (fail closed), `tool.after` passes the result with a notice and
   plugin tools answer `plugin host unavailable: …`.
@@ -102,6 +107,81 @@ export const activate: Activate<NotesContract> = async host => {
 - When the host restarts during a call (`orca reload`, a crash), `tool.before` is asked again on the new host, so
   it must give the same answer when asked twice; a tool call and `tool.after` are not repeated.
 
+## Model providers
+
+Only the Claude and OpenAI logins (subscription and API key) are built in; every other model provider is a plugin
+(the user's `openrouter`, `ollama`, `external`). A provider is data in plugin.json plus four handlers:
+
+```json
+"providers": [{ "name": "echo", "label": "echo server", "about": "an OpenAI-compatible server (models echo:<id>)",
+  "prefix": "echo:", "namespaced": false, "login": ["url", "key"],
+  "url": { "default": null, "example": "http://localhost:8080/v1" },
+  "settings": [{ "name": "context", "about": "the context window when the server does not say", "type": "integer" }],
+  "account": "echo ({url})", "suffixes": [], "tag": null, "effort": false, "fast": false,
+  "summaryEffort": "low", "summaryRoom": "window", "slowMs": null, "search": false }]
+```
+
+- Routing: a model id goes to the provider whose `prefix` it starts with (longest first), else an id with a `/` to the
+  one provider with `namespaced: true` (OpenRouter-style `vendor/model`), else `claude*` to Anthropic and the rest to
+  OpenAI. Exactly one of `prefix` (lowercase, ending in `:`) or `namespaced` is set; `anthropic`, `openai`, `gemini`
+  and `none` are kept by the core. A plugin that is off in the bubble serves nothing: its ids are refused with what
+  to turn on.
+- `login` lists the kinds, the first being the default: `oauth` (the plugin runs the browser flow), `key` (`--key`, the
+  core asks for the key hidden), `url` (`--url <address>`, the core asks with `url.default` prefilled; with `key` also
+  listed, `--key` adds a key). `settings` become `--<name> <value>` flags. `orca login <name> [profile] [flags]`,
+  `/login` (picker), `/logout <name> <profile>`, `/accounts` and the selection (`<name>Account` in config.toml) are the
+  core's; logins need a chat (they run in its plugin host).
+- Accounts are files the plugin writes with `writeStored(name, profile, value, signal)` and reads with
+  `readStored(name, profile)` (`~/.orca/.runtime/auth/api-keys/<name>/<profile>.json`, 0600). `/accounts` lists each
+  file as `<name>:<profile>`, described by the `account` template over its fields (`{label}`, `{name}` too); a file
+  the template cannot fill counts as not signed in. Never put a secret in the template.
+- `suffixes` (routing variants like `:nitro`) and `tag` (a default tag like `:latest`) only widen what `/model <id>`
+  accepts against the model list. `effort`/`fast`: whether `/effort` and `/fast` are allowed. `summaryEffort`: the
+  effort sent with summaries when the model reports none. `summaryRoom: "window"` lets summaries use the whole
+  remaining window as `max_tokens` (local servers); `slowMs` raises the 5 min timeout of one background summary part.
+
+```ts
+import { chatClient, readStored, writeStored, z } from "orca/plugin";
+
+host.provider("echo", {
+  models: async (profile, signal) => [{ id: "echo:coder", context: 131072, efforts: null, fast: null, detail: null, preferred: true }],
+  complete: async (request, stream) => chatClient({ name: "echo", account: `echo:${request.profile}`, baseURL, apiKey,
+    wireModel: model => model.slice("echo:".length), thinkTags: true, extraBody: () => ({}), maxTokens: () => null },
+    { idleMs: null, totalMs: null, backoffMs: null }).complete(request, stream),
+  login: async (login, ui) => { ui.say("checking…"); await writeStored("echo", login.profile, { url: login.url }, ui.signal); return { ok: true, data: "saved" }; },
+  warning: async (profile, model, signal) => null,
+  search: null,
+});
+```
+
+- `models(profile, signal)`: the account's models now. `context` feeds the window, `efforts`/`fast` the `/effort` and
+  `/fast` choices, `detail` the `/model` picker line, the first `preferred` one is chosen when the user switches to the
+  account. The core caches nothing between processes; list live.
+- `complete(request, stream)`: `request` is `{ model, profile, system, messages, tools, maxTokens, format, settings,
+  cacheScope, signal }` (Anthropic-shaped messages and tools); answer a `Turn` (`content` blocks, `stop`, `usage`
+  `{ input, cachedInput, cacheWriteInput, output, reasoning }`, `inputTokens`, `completion`). While it runs send
+  `stream.text(delta)` for the answer, `stream.token()` once at the first token (it is the trace's ttft),
+  `stream.notice(text)` for a chat notice and `stream.retry(event)` per retry. Throw a `ModelRequestError` (from
+  `orca/plugin`) to keep the core's error kinds (restart after an interrupted stream, the model-list hint on a 404).
+  The deltas go over the host socket as they come; the agent writes the trace line, so usage and cache tokens land
+  in `traces.jsonl` like a native provider's.
+- `chatClient(endpoint, limits)` is the core's Chat Completions client (streaming, tool calls, `reasoning_content`
+  and `<think>` blocks as thinking, image parts, retries and idle/total deadlines, rate-limit coordination per
+  account): an OpenAI-compatible provider is the handlers above around it. `chatBody`, `chatMessages`,
+  `readChatStream`, `thinkSplit`, `mapImages`, `serverAddress` (https, http only for loopback) and `loginOAuth` (PKCE
+  with a local callback) are exported too.
+- `login(login, ui)`: `login` is `{ profile, kind, url, key, settings }` (what the core collected); check it once,
+  save with `writeStored`, answer the line the user reads. `ui.say(text)` prints, `ui.browse(url)` opens a browser in
+  the frontend that asked, `ui.signal` is its cancel (Esc in the TUI). `warning(profile, model, signal)`: a line shown
+  after `/model` and `/accounts` (a small context, say), or `null`. `search`: `null`, or web search for the
+  `web_search` tool when `"search": true`.
+- When the host cannot start, a turn on a plugin provider fails with `<name> (plugin <plugin>) did not answer: …; orca
+  reload restarts the plugin host`. When it is lost mid-stream (`orca reload`, `orca pull`, a crash), the turn is asked
+  again on a new host after 2 s and 8 s, like an interrupted native stream.
+- A plugin that contributes only `providers` is left out of the system prompt's "Plugins on in this bubble" list:
+  agents have nothing of it to call, and the prompt (and its cache) stays what it was before the provider moved out of
+  the core. Add any other contribution and it is listed.
+
 ## Tests (plugin.json shape)
 
 `orca/plugin/testing` has `loadManifestPlugin(dir, conversation)`, the same adapter the host uses:
@@ -111,4 +191,8 @@ const chat = await createConversation(import.meta.dir, "t");
 const plugin = unwrap(await loadManifestPlugin(import.meta.dir, chat.id));
 expect((await plugin.tool("note", { action: "list" }, toolContext(chat.id, import.meta.dir))).content).toBe("no notes");
 ```
+
+A provider: `callProvider(plugin, "echo", "models" | "complete" | "login" | "warning", params)` answers `{ answer,
+deltas, said, browsed }` (the stream deltas, `ui.say` lines and `ui.browse` urls). Run it in `tempHome(...)` so
+`writeStored` writes a temporary home.
 

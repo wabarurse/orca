@@ -18,7 +18,7 @@ import type { Assembled } from "./plugins/assemble";
 import type { SessionInput } from "./session";
 import type { Spans } from "./spans";
 import { closeInterrupted, type Transcript } from "./transcript";
-import type { Message } from "./types";
+import type { Message, SpanDetail } from "./types";
 import { composeSystem } from "./system-prompt";
 import { web_search } from "./tools/web-search";
 
@@ -120,7 +120,7 @@ export async function runAntigravityChat(input: SessionInput, selected: NonNulla
     const searchPath = process.env.PATH ?? "";
     const reply = await spans.time("model", model, () => useBridge
       ? runWithTools(turn, input, assembled, spans, trusted, selected.profile, searchPath)
-      : runAntigravityTurn(turn, searchPath), result => result.ok ? {} : { error: result.error });
+      : runAntigravityTurn(turn, searchPath), (result): SpanDetail => result.ok ? {} : { error: result.error });
     if (!reply.ok) return stopped() ? cancelled : failed(reply.error);
     if (reply.data.conversationId !== conversationId) {
       const keep = sessions.filter(session => session.profile !== selected.profile || session.transport !== transport);

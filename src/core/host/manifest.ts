@@ -34,6 +34,21 @@ const BundleRecord = z.object({ name: z.string().regex(PLUGIN_NAME), role: Role,
 const GuardRecord = z.object({ id: z.string(), group: z.enum(["efficiency", "security"]), reason: z.string() });
 const ServiceRecord = z.object({ name: z.string(), about: z.string() });
 const LinkRecord = z.object({ pattern: z.string().min(1), command: z.string(), env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/)).default([]) });
+export const NATIVE_PROVIDERS: readonly string[] = ["anthropic", "openai", "gemini", "none"];
+const ProviderSettingRecord = z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/), about: z.string(), type: z.enum(["string", "integer"]).default("string") });
+const ProviderRecord = z.object({
+  name: z.string().regex(PLUGIN_NAME), label: z.string().min(1), about: z.string(),
+  prefix: z.string().regex(/^[a-z][a-z0-9-]{0,39}:$/).nullable().default(null), namespaced: z.boolean().default(false),
+  login: z.array(z.enum(["key", "oauth", "url"])).min(1),
+  url: z.object({ default: z.string().nullable().default(null), example: z.string().nullable().default(null) }).nullable().default(null),
+  settings: z.array(ProviderSettingRecord).default([]),
+  account: z.string().nullable().default(null),
+  suffixes: z.array(z.string().regex(/^:[a-z0-9-]{1,40}$/)).default([]), tag: z.string().regex(/^:[a-z0-9._-]{1,40}$/).nullable().default(null),
+  effort: z.boolean().default(false), fast: z.boolean().default(false),
+  summaryEffort: z.string().nullable().default(null), summaryRoom: z.enum(["cap", "window"]).default("cap"),
+  slowMs: z.number().int().positive().nullable().default(null),
+  search: z.boolean().default(false),
+});
 
 const ContributesRecord = z.object({
   tools: z.array(ToolRecord).default([]),
@@ -54,6 +69,7 @@ const ContributesRecord = z.object({
   guard: z.array(GuardRecord).default([]),
   services: z.array(ServiceRecord).default([]),
   links: z.array(LinkRecord).default([]),
+  providers: z.array(ProviderRecord).default([]),
 });
 
 export const RepoRecord = z.object({
@@ -82,10 +98,24 @@ export type ManifestCommand = Contributes["commands"][number];
 export type ManifestTab = Contributes["tabs"][number];
 export type ManifestLink = Contributes["links"][number];
 export type ManifestFold = z.infer<typeof FoldRecord>;
+export type ManifestProvider = Contributes["providers"][number];
 
 export const MANIFEST_FILE = "plugin.json";
 
 const issues = (error: z.ZodError): string => error.issues.map(issue => `${issue.path.join(".")}: ${issue.message}`).join("; ");
+
+function providerProblems(providers: Contributes["providers"]): string[] {
+  const out: string[] = [];
+  const names = new Set<string>();
+  for (const entry of providers) {
+    if (names.has(entry.name)) out.push(`provider ${entry.name} is declared twice`);
+    names.add(entry.name);
+    if (NATIVE_PROVIDERS.includes(entry.name)) out.push(`provider ${entry.name} has a name the core keeps`);
+    if ((entry.prefix === null) === !entry.namespaced) out.push(`provider ${entry.name} needs exactly one of prefix (like "${entry.name}:") or namespaced: true (ids like vendor/model)`);
+    if (entry.login.includes("oauth") && entry.login.includes("url")) out.push(`provider ${entry.name}: login is oauth or url, not both`);
+  }
+  return out;
+}
 
 export function manifestProblems(manifest: Manifest, folder: string | null): string[] {
   const out: string[] = [];
@@ -111,7 +141,8 @@ export function manifestProblems(manifest: Manifest, folder: string | null): str
   for (const tab of c.tabs) for (const action of tab.actions) if (action.command !== null && !commands.has(action.command)) out.push(`tab ${tab.id} action ${action.key} runs command ${action.command}, which is not declared`);
   out.push(...c.links.flatMap(link => linkProblems(link, commands)));
   for (const retention of c.retention) if (!c.tabs.some(tab => tab.id === retention.tab) && manifest.main !== null) out.push(`retention names tab ${retention.tab}, which is not declared`);
-  for (const event of manifest.activation ?? []) if (!/^on(Start|Tool:.+|Event:.+|Tab:.+|Command:.+|Status:.+)$/.test(event)) out.push(`activation ${event} is not onStart, onTool:, onEvent:, onTab:, onCommand: or onStatus:`);
+  out.push(...providerProblems(c.providers));
+  for (const event of manifest.activation ?? []) if (!/^on(Start|Tool:.+|Event:.+|Tab:.+|Command:.+|Status:.+|Provider:.+)$/.test(event)) out.push(`activation ${event} is not onStart, onTool:, onEvent:, onTab:, onCommand:, onStatus: or onProvider:`);
   return out;
 }
 
@@ -152,6 +183,7 @@ export function activationEvents(manifest: Manifest): string[] {
   for (const tab of c.tabs) events.add(`onTab:${tab.id}`);
   for (const command of c.commands) events.add(`onCommand:${command.name}`);
   for (const status of c.status) events.add(`onStatus:${status.id}`);
+  for (const entry of c.providers) events.add(`onProvider:${entry.name}`);
   if (c.memory !== null) events.add("onEvent:core/memory.collect");
   if (c.retention.length > 0) events.add("onEvent:core/retention.settled");
   if (c.runner !== null) events.add("onEvent:core/agent.launch");
@@ -243,6 +275,7 @@ export function deriveManifest(loaded: LoadedPlugin, ui: PluginUi | null, backgr
       guard: p.guard.map(rule => ({ id: rule.id, group: rule.group, reason: rule.reason })),
       services: p.provides.map(service => ({ name: service.name, about: service.about })),
       links: [],
+      providers: [],
     },
   };
 }

@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { basename } from "node:path";
-import { bubbleServes, listBubbles, memoryNodes, OVERVIEW, type Bubble } from "../core/bubbles";
+import { bubbleDir, bubbleServes, isMisc, listBubbles, memoryNodes, OVERVIEW, type Bubble } from "../core/bubbles";
 import { listConversations, type Conversation } from "../core/conversations";
 import type { Row, Section } from "../core/plugins/types";
 
@@ -9,10 +9,13 @@ export type BubbleTarget = { kind: "bubble"; id: string } | { kind: "conversatio
 
 const NO_BUBBLE = "no bubble";
 
-export function bubbleFolder(bubble: Bubble): string {
-  if (bubble.directory === null) return "no folder";
+const tilde = (path: string): string => {
   const home = homedir();
-  return bubble.directory === home || bubble.directory.startsWith(`${home}/`) ? `~${bubble.directory.slice(home.length)}` : bubble.directory;
+  return path === home || path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
+};
+
+export function bubbleFolder(bubble: Bubble): string {
+  return bubble.directory === null ? "no folder" : tilde(bubble.directory);
 }
 
 export async function bubbleEntries(directory: string): Promise<{ entries: BubbleEntry[]; loose: Conversation[] }> {
@@ -35,7 +38,7 @@ const children = (list: Conversation[], current: string): Row[] => list.map((c, 
 export function bubbleRows(found: { entries: BubbleEntry[]; loose: Conversation[] }, current: string): Row[] {
   const rows = found.entries.flatMap(e => [
     { id: `bubble:${e.bubble.id}`, name: e.bubble.name, status: `${e.nodes} node${e.nodes === 1 ? "" : "s"}`,
-      info: `${e.conversations.length} chat${e.conversations.length === 1 ? "" : "s"}${e.here ? "" : ` · ${bubbleFolder(e.bubble)}`}`, tone: e.conversations.some(c => c.id === current) ? "good" : "normal" } satisfies Row,
+      info: `${e.conversations.length} chat${e.conversations.length === 1 ? "" : "s"} · ${e.bubble.id}${e.here ? "" : ` · ${bubbleFolder(e.bubble)}`}`, tone: e.conversations.some(c => c.id === current) ? "good" : "normal" } satisfies Row,
     ...children(e.conversations, current)]);
   if (found.loose.length === 0) return rows;
   return [...rows, { id: "none", name: NO_BUBBLE, status: "", info: `${found.loose.length} chat${found.loose.length === 1 ? "" : "s"}`, tone: "dim" }, ...children(found.loose, current)];
@@ -52,7 +55,7 @@ export function bubbleDetails(found: { entries: BubbleEntry[]; loose: Conversati
   if (target.kind === "bubble") {
     const e = found.entries.find(x => x.bubble.id === target.id);
     if (e === undefined) return [];
-    return [{ title: "Bubble", lines: [`id ${e.bubble.id}`, `folder ${e.bubble.directory ?? "none"}`, `created ${e.bubble.createdAt.slice(0, 10)}`, `${e.nodes} memory nodes`,
+    return [{ title: "Bubble", lines: [`id ${e.bubble.id}`, `files ${tilde(bubbleDir(e.bubble.id))}`, `folder ${e.bubble.directory ?? "none"}`, `created ${e.bubble.createdAt.slice(0, 10)}`, `${e.nodes} memory nodes`,
       ...(e.overview === null ? [] : [`overview ${e.overview}`])] },
     { title: "Chats", lines: e.conversations.length === 0 ? ["none yet: Enter starts one here"] : e.conversations.map(c => `${c.name} · ${c.directory}`) }];
   }
@@ -67,9 +70,11 @@ export function bubbleDetails(found: { entries: BubbleEntry[]; loose: Conversati
 export type BubbleChoice = { kind: "new" } | { kind: "join"; id: string } | { kind: "none" };
 
 export async function bubbleChoices(directory: string): Promise<{ options: string[]; choices: BubbleChoice[] }> {
-  const { entries } = await bubbleEntries(directory);
+  const all = (await bubbleEntries(directory)).entries;
+  const misc = await Promise.all(all.map(e => isMisc(e.bubble.id)));
+  const entries = all.filter((_, i) => misc[i] !== true);
   return {
-    options: ["New bubble", ...entries.map(e => `${e.bubble.name} · ${e.nodes} nodes · ${e.conversations.length} chats${e.here ? "" : ` · ${bubbleFolder(e.bubble)}`}`), "No bubble (no shared memory)"],
-    choices: [{ kind: "new" }, ...entries.map((e): BubbleChoice => ({ kind: "join", id: e.bubble.id })), { kind: "none" }],
+    options: ["misc (no project)", "New bubble", ...entries.map(e => `${e.bubble.name} · ${e.nodes} nodes · ${e.conversations.length} chats${e.here ? "" : ` · ${bubbleFolder(e.bubble)}`}`)],
+    choices: [{ kind: "none" }, { kind: "new" }, ...entries.map((e): BubbleChoice => ({ kind: "join", id: e.bubble.id }))],
   };
 }

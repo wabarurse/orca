@@ -5,7 +5,8 @@ import { markSeen, saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { configuredProfile, DEFAULT_PROFILE } from "../api/auth";
-import { contextWindow, providerFor } from "../api/model";
+import { contextWindow } from "../api/model";
+import { providerOf } from "../core/providers";
 import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
 import { createConversation, deleting, listConversations, markDeleting, readConversation, type Conversation } from "../core/conversations";
 import { daemonPid, readStatus, type DaemonStatus } from "../core/daemon/channel";
@@ -20,12 +21,13 @@ import type { PluginProblem } from "../core/plugins/loader";
 import type { RegistryPlugin } from "../core/host/plugin";
 import { hostRegistry, pluginCounts } from "../core/host/remote";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
-import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
+import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin, settleBubble } from "../core/bubbles";
 import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
+import { tabHolder, tabName, type Holder } from "./tab-holder";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
-import { codeBlocks, dim, editor, fit, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
@@ -106,7 +108,10 @@ export type AppDeps = {
   exit: (code: number) => void;
   conversation: string | null;
   newTab: (argv: string[], directory: string) => Promise<Result<string>>;
+  tab: TabName | null;
 };
+
+export type TabName = Pick<Holder, "hold" | "pause" | "resume">;
 
 const POLL_MS = 250;
 const FRAME_MS = 40;
@@ -118,7 +123,6 @@ const PLUGIN_WAIT_MS = 1000;
 const HOST_SILENT = "plugins not answering";
 const AGAIN_MS = 2000;
 const PICK_ROWS = 8;
-const HEADER_ROWS = 2;
 const TAIL_BLOCKS = 60;
 const KEPT_CHATS = 8;
 const EDITING_CHORDS = new Set(["d", "e", "j", "u", "w", "y", "z"]);
@@ -180,6 +184,10 @@ export class App {
   private readonly seen = new Map<string, number>();
   private bubbles: Awaited<ReturnType<typeof bubbleEntries>> = { entries: [], loose: [] };
   private readonly alerts: Alerts;
+  private tabFailed = false;
+  private tabHeld: string | null = null;
+  private handing = 0;
+  private pausing: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: AppDeps) {
     this.alerts = new Alerts(deps.terminal, process.env);
@@ -267,6 +275,44 @@ export class App {
 
   private shownTab(): string | null { return this.page === null ? null : this.tabs()[this.page.tab]?.id ?? null; }
 
+  private retitle(name: string, directory: string): void {
+    const tab = this.deps.tab;
+    if (tab === null || this.tabFailed) { this.deps.terminal.setTitle?.(tabTitle(name, directory), directory); return; }
+    this.deps.terminal.setTitle?.("", directory);
+    const wanted = tabName(name, directory);
+    if (wanted === this.tabHeld) return;
+    this.tabHeld = wanted;
+    this.watchTab(tab.hold(wanted));
+  }
+
+  private watchTab(held: Promise<Result<null>>): void {
+    held.then(result => { if (!result.ok) this.tabNameFailed(result.error); }, (error: unknown) => { this.tabNameFailed(errorMessage(error)); });
+  }
+
+  private tabNameFailed(error: string): void {
+    if (this.tabFailed) return;
+    this.tabFailed = true;
+    this.retitle(this.conversation.name, this.conversation.directory);
+    this.flash(`tab name: ${error}`, true);
+  }
+
+  private async handingOver<T>(run: () => Promise<T>): Promise<T> {
+    const tab = this.deps.tab;
+    this.handing += 1;
+    if (this.handing === 1 && tab !== null) this.pausing = tab.pause();
+    try {
+      await this.pausing;
+      return await run();
+    } finally {
+      this.handing -= 1;
+      if (this.handing === 0 && tab !== null && !this.tabFailed) this.watchTab(tab.resume());
+    }
+  }
+
+  async suspend(): Promise<void> {
+    await this.handingOver(async () => { await this.deps.terminal.stopSelf?.(); });
+  }
+
   private showTab(page: Page | null, id: string | null): void {
     if (page !== null && id !== null) page.tab = Math.max(0, this.tabs().findIndex(tab => tab.id === id));
   }
@@ -325,7 +371,7 @@ export class App {
     this.showTab(page, shown);
     this.page = page;
     this.render();
-    this.deps.terminal.setTitle?.(`orca · ${conversation.name}`);
+    this.retitle(conversation.name, conversation.directory);
     this.alerts.focus({ id: conversation.id, name: conversation.name });
     this.deps.terminal.scroll("end");
     this.draw();
@@ -530,7 +576,9 @@ export class App {
   private async refreshHeader(): Promise<void> {
     const id = this.conversation.id;
     const config = await loadConfig();
-    const meta = await readConversation(id);
+    const read = await readConversation(id);
+    const settled = read !== null && (read.bubble === null || read.noBubble) ? await settleBubble(id) : null;
+    const meta = settled !== null && settled.ok ? await readConversation(id) : read;
     const bubbleName = meta?.noBubble === true ? null : meta === null || meta.bubble === null ? null : (await readBubble(meta.bubble))?.name ?? meta.bubble;
     const subscription = meta?.antigravity ?? null;
     const profiles = subscription === null ? null : await readAntigravityProfiles();
@@ -543,7 +591,7 @@ export class App {
     if (meta !== null) {
       const renamed = meta.name !== this.conversation.name;
       this.current = { conversation: meta, chat: this.opened };
-      if (renamed) this.deps.terminal.setTitle?.(`orca · ${meta.name}`);
+      if (renamed) this.retitle(meta.name, meta.directory);
     }
     this.alerts.configure(config.notifications, config.notificationChannel);
     this.model = subscription === null ? meta?.model ?? config.model : subscription.model ?? "Gemini default";
@@ -552,7 +600,7 @@ export class App {
     this.bubbleName = bubbleName;
     this.noBubble = meta?.noBubble === true;
     if (subscription === null || profiles === null) {
-      const name = providerFor(this.model), profile = configuredProfile(config, name);
+      const name = await providerOf(this.conversation.id, this.model), profile = configuredProfile(config, name);
       this.account = `${name}:${profile.length > 0 ? profile : "default"}`;
     } else {
       const status = profiles.selected === subscription.profile ? "" : profiles.profiles.includes(subscription.profile) ? " (inactive)" : " (signed out)";
@@ -625,7 +673,7 @@ export class App {
   private learn(model: string): void {
     if (this.learning.has(model)) return;
     this.learning.add(model);
-    learnModel(model).then(learned => { if (learned) this.draw(); }, () => undefined);
+    learnModel(this.conversation.id, model).then(learned => { if (learned) this.draw(); }, () => undefined);
   }
 
   private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.draw(); }
@@ -662,7 +710,7 @@ export class App {
     if (key.shift === true || key.alt === true || key.cmd === true) return false;
     if ((key.name === "a" && this.composer.text.length > 0) || EDITING_CHORDS.has(key.name)) return false;
     if (key.name === "n") { await this.newConversation(); return true; }
-    const own = new Map<string, () => Promise<void>>([["v", () => this.pasteImage()], ["o", () => this.copyCode()], ["k", () => this.openPalette()]]).get(key.name);
+    const own = new Map<string, () => Promise<void>>([["v", () => this.pasteImage()], ["x", () => this.removeImage()], ["o", () => this.copyCode()], ["k", () => this.openPalette()]]).get(key.name);
     if (own !== undefined) { await own(); return true; }
     const chat = this.opened;
     const chord = (): number => this.tabs().findIndex(t => t.chord === key.name);
@@ -782,7 +830,7 @@ export class App {
     if (message === null) return;
     this.input.setValue(message.text);
     this.history = browsing(this.history.entries);
-    this.images = message.images;
+    this.images = [...new Set([...this.images, ...message.images])];
     await this.poll();
   }
 
@@ -794,6 +842,13 @@ export class App {
     const lines = code.split("\n").length;
     if (osc || system.ok) this.flash(`copied the last code block (${lines} line${lines === 1 ? "" : "s"})`);
     else this.flash(`copy failed: ${system.error}`, true);
+  }
+
+  private async removeImage(): Promise<void> {
+    const last = this.images.at(-1);
+    if (last === undefined) { this.flash("no image attached", true); return; }
+    this.images = this.images.slice(0, -1);
+    this.flash(`image removed (${this.images.length} left)`);
   }
 
   private async pasteImage(): Promise<void> {
@@ -899,7 +954,7 @@ export class App {
   }
 
   private async applyBubble(conversation: string, choice: BubbleChoice): Promise<boolean> {
-    if (choice.kind === "none") { const left = await leaveBubbles(conversation); if (!left.ok) this.flash(left.error, true); return left.ok; }
+    if (choice.kind === "none") { const misc = await joinMisc(conversation); if (!misc.ok) this.flash(misc.error, true); return misc.ok; }
     if (choice.kind === "join") { const joined = await joinBubble(conversation, choice.id); if (!joined.ok) this.flash(joined.error, true); return joined.ok; }
     const name = await this.ask({ kind: "input", prompt: "name the new bubble: ", initial: basename(this.folder()), secret: false });
     if (name === null) return false;
@@ -909,8 +964,7 @@ export class App {
   }
 
   private async offerBubble(): Promise<void> {
-    const choice = await this.chooseBubble("bubble for this chat");
-    if (choice === null) return;
+    const choice = await this.chooseBubble("bubble for this chat") ?? { kind: "none" as const };
     const id = this.conversation.id;
     if (!await this.applyBubble(id, choice)) return;
     const conversation = await readConversation(id);
@@ -980,7 +1034,7 @@ export class App {
   }
 
   private help(): void {
-    this.flash(`Enter send · Shift+Enter new line · Tab queue after the work · Esc take back · Ctrl+C or /stop stop the turn · Ctrl+C twice or /kill stop this chat's agents and quit · /close quit, the daemon and agents keep running · Ctrl+K orcs: this folder's chats, typing searches every folder (Enter open here · Ctrl+O new terminal tab · Ctrl+N new · Ctrl+R rename · Ctrl+D delete) · Ctrl+A agents · Ctrl+B bubbles · Ctrl+P plugins · Ctrl+V image · Ctrl+O or /copy copy the last code block · Ctrl+N new orc · ↑/↓ earlier input · ⌥←/→ words · ⌘←/→ line · ⌘A select all · ⌘Z/⌘⇧Z undo/redo (Ctrl+Z/Ctrl+Y) · ⌘C/⌘X/⌘V copy/cut/paste · ${COMMANDS.map(c => `/${c.name}`).join(" ")}${this.commands().map(c => ` /${c.name}`).join("")}`);
+    this.flash(`Enter send · Shift+Enter new line · Tab queue after the work · Esc take back · Ctrl+C or /stop stop the turn · Ctrl+C twice or /kill stop this chat's agents and quit · /close quit, the daemon and agents keep running · Ctrl+K orcs: this folder's chats, typing searches every folder (Enter open here · Ctrl+O new terminal tab · Ctrl+N new · Ctrl+R rename · Ctrl+D delete) · Ctrl+A agents · Ctrl+B bubbles · Ctrl+P plugins · Ctrl+V image · Ctrl+X remove image · Ctrl+O or /copy copy the last code block · Ctrl+N new orc · ↑/↓ earlier input · ⌥←/→ words · ⌘←/→ line · ⌘A select all · ⌘Z/⌘⇧Z undo/redo (Ctrl+Z/Ctrl+Y) · ⌘C/⌘X/⌘V copy/cut/paste · ${COMMANDS.map(c => `/${c.name}`).join(" ")}${this.commands().map(c => ` /${c.name}`).join("")}`);
   }
 
   private async command(text: string): Promise<void> {
@@ -1015,7 +1069,7 @@ export class App {
       stopAgents: conversation => this.deps.stopAgents(conversation),
       write,
       openBrowser: async url => { await this.deps.openUrl(url); },
-      handOver: async argv => ok(await this.deps.terminal.handOver(argv, fallback.directory)),
+      handOver: async argv => ok(await this.handingOver(() => this.deps.terminal.handOver(argv, fallback.directory))),
       secret: async prompt => {
         const typed = await this.ask({ kind: "input", prompt, initial: "", secret: true });
         return typed === null ? fail("API key entry cancelled.") : ok(typed);
@@ -1303,7 +1357,7 @@ export class App {
 
   private async attach(plan: Attach): Promise<void> {
     if (plan.kind === "shown") { this.flash(plan.note); return; }
-    const code = await this.deps.terminal.handOver(plan.argv, process.cwd());
+    const code = await this.handingOver(() => this.deps.terminal.handOver(plan.argv, process.cwd()));
     this.render();
     this.flash(code === 0 ? "back from the window" : `the window exited ${code}`);
   }
@@ -1356,7 +1410,7 @@ export class App {
     if (this.note.length > 0) for (const line of wordWrap(this.note, cols).slice(0, NOTE_ROWS)) footer.push(this.noteError ? errorText(line) : dim(line));
     const waiting = this.busy ? this.queued : [];
     for (const m of waiting.slice(-4)) footer.push(dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols)));
-    if (this.images.length > 0) footer.push(dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached`));
+    if (this.images.length > 0) footer.push(dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached · ctrl+x remove`));
     const others = waitingLine(this.orcs, this.conversation.id, cols);
     if (others !== null) footer.push(others);
     let cursor: { row: number; col: number } | null = null;
@@ -1376,7 +1430,7 @@ export class App {
       account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null };
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
     t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy),
-      welcome: whaleRows(cols, t.rows - HEADER_ROWS - footer.length), footer, cursor, overlay: this.overlay() });
+      welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length), footer, cursor, overlay: this.overlay() });
   }
 
   private overlay(): screens.ScreenOverlay | null {
@@ -1434,7 +1488,10 @@ export async function startTui(directory: string, conversation: string | null): 
   const opened = openTuiTerminal();
   if (!opened.ok) { process.stderr.write(`orca: ${opened.error}\n`); return 1; }
   const terminal = opened.data;
+  const holder = inRex(process.env) ? tabHolder() : null;
   return new Promise<number>(resolve => {
+    const stop = (): void => { app.suspend().catch(() => undefined); };
+    const done = (code: number): void => { process.off("SIGTSTP", stop); holder?.release(); resolve(code); };
     const app = new App({ terminal, directory, now: () => Date.now(),
       ensureDaemon: conversation => ensureDaemon(conversation, null),
       clipboard: async () => { const image = await readClipboardImage(); return image.ok ? ok(image.data.bytes) : image; },
@@ -1444,9 +1501,11 @@ export async function startTui(directory: string, conversation: string | null): 
       stopAgents,
       conversation,
       newTab: (argv, folder) => openInNewTab(argv, folder),
+      tab: holder,
       open: async path => { await Bun.spawn(process.platform === "darwin" ? ["open", path] : ["xdg-open", path], { stdout: "ignore", stderr: "ignore" }).exited; },
-      exit: code => { terminal.released.then(() => { resolve(code); }, () => { resolve(code); }); } });
-    const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); resolve(1); };
+      exit: code => { terminal.released.then(() => { done(code); }, () => { done(code); }); } });
+    const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); done(1); };
+    if (holder !== null) process.on("SIGTSTP", stop);
     terminal.launched.then(launched => { if (!launched.ok) abandon(launched.error); }, (error: unknown) => { abandon(errorMessage(error)); });
     app.start().catch((error: unknown) => { abandon(errorMessage(error)); });
   });

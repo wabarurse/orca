@@ -1,9 +1,10 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { z } from "zod";
 
 export const SCOPE = /^(?:bubble-[a-f0-9]{8}|user)$/;
 export const USER_SCOPE = "user";
 export const DEVICE = /^d-[a-f0-9]{8}$/;
+export const DEVICE_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const PLUGIN = /^[a-z][a-z0-9-]{0,39}$/;
 export const PLUGIN_HASH = /^[a-f0-9]{16}$/;
 export const STAMP = /^\d{13}:\d{6}:d-[a-f0-9]{8}$/;
@@ -40,7 +41,19 @@ export type BundleFile = z.infer<typeof BundleFile>;
 export const PutPlugin = z.object({ stamp: z.string().regex(STAMP), files: z.array(BundleFile).min(1).max(MAX_BUNDLE_FILES) });
 export const PutPluginReply = z.object({ result: z.enum(["stored", "older", "missing"]), missing: z.array(z.string().regex(BLOB)) });
 export const PluginFiles = z.object({ files: z.array(BundleFile).max(MAX_BUNDLE_FILES) });
-export const Paired = z.object({ device: z.string().regex(DEVICE), name: z.string(), token: z.string() });
+export const Register = z.object({ name: z.string().regex(DEVICE_NAME) });
+export const Registered = z.object({ device: z.string().regex(DEVICE), name: z.string(), token: z.string() });
+export const NONCE = /^[a-f0-9]{64}$/;
+export const ProofRequest = z.object({ device: z.string().regex(DEVICE), nonce: z.string().regex(NONCE) });
+export const Proof = z.object({ proof: z.string().regex(/^[a-f0-9]{64}$/) });
+export const tokenProof = (tokenSha256: string, nonce: string): string => createHmac("sha256", tokenSha256).update(nonce).digest("hex");
+export const tokenSha256 = (token: string): string => createHash("sha256").update(token).digest("hex");
+export const Me = z.object({ device: z.string().regex(DEVICE), name: z.string() });
+
+export function deviceName(host: string): string {
+  const name = (host.split(".")[0] ?? "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+/, "").slice(0, 32).replace(/-+$/, "");
+  return DEVICE_NAME.test(name) ? name : "device";
+}
 
 export const hashText = (text: string | null): string => text === null ? "" : createHash("sha256").update(text).digest("hex").slice(0, 32);
 
@@ -95,3 +108,16 @@ export function bundleProblem(files: readonly BundleFile[], maxBytes: number): s
   const clash = [...names].find(name => folders.has(name));
   return clash === undefined ? null : `${clash} is both a file and a folder`;
 }
+
+export const MISC_ID = "bubble-00000000";
+export const MISC_NAME = "misc";
+export const SERVER_DEVICE = "d-00000000";
+export const memoryEntryKey = (e: { text: string; at: string; author: string; sources: readonly string[] }): string => hashText(JSON.stringify([e.text, e.at, e.author, e.sources])).slice(0, 16);
+
+export const App = z.object({ id: z.string(), name: z.string(), created: z.string(), lastUsed: z.string().nullable() });
+export type App = z.infer<typeof App>;
+export const AddedApp = z.object({ id: z.string(), name: z.string(), secret: z.string(), url: z.string().nullable() });
+export type AddedApp = z.infer<typeof AddedApp>;
+export type PageMeta = { title: string; summary: string; author: string; createdAt: string };
+export const pageItemHash = (id: string, contentHash: string, meta: PageMeta): string =>
+  hashText(JSON.stringify({ id, content: contentHash, title: meta.title, summary: meta.summary, author: meta.author, createdAt: meta.createdAt }));

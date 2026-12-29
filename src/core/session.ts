@@ -1,10 +1,9 @@
 import { runAntigravityChat } from "./antigravity-chat";
 import { rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { provider as loadProvider } from "../api";
-import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, modelNameProblem, prefetchContextLimits, providerFor, validateSettings, type RequestSettings } from "../api/model";
-import type { Provider } from "../api";
-import { configuredProfile } from "../api/auth";
+import { metered } from "../api";
+import { catalogLimitEntries, catalogReported, contextWindow, knownEfforts, modelContextLimit, modelNameProblem, prefetchContextLimits, UNROUTED, validateSettings, type RequestSettings } from "../api/model";
+import type { Provider, TraceParent } from "../api";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { ensureDataDirs } from "./bubbles";
 import { readConversation } from "./conversations";
@@ -12,6 +11,7 @@ import { referenceSections } from "./knowledge";
 import { composeSystem, prepareUserPrompt } from "./system-prompt";
 import { abortable, createAgent, type Resolved, type RunResult } from "./loop/agent";
 import { RollingCompactor } from "./loop/rolling";
+import { compactionTrigger } from "./compaction-trigger";
 import { assemble, type Assembled } from "./plugins/assemble";
 import { memoryText } from "./host/remote";
 import type { Runtime } from "./tools/registry";
@@ -19,6 +19,7 @@ import { openTranscript, type Transcript } from "./transcript";
 import { trustState } from "./trust";
 import type { AgentEvent } from "./types";
 import { scriptedProvider } from "./scripted";
+import { modelProvider } from "./providers";
 import { ensureBuiltinSkills } from "./builtin-skills";
 import { spanRecorder, type Spans } from "./spans";
 
@@ -38,6 +39,7 @@ export type SessionInput = {
   effort: string | null;
   keep: { transcript: Transcript; rolling: RollingCompactor | null } | null;
   resolve: (() => Promise<Result<Resolved>>) | null;
+  trace: TraceParent | null;
 };
 
 export type Session = { assembled: Assembled; transcript: Transcript; run: () => Promise<RunResult>; rolling: RollingCompactor | null };
@@ -49,12 +51,11 @@ export async function resolveModel(conversation: string, override: string | null
   const model = override ?? chat;
   const own = model !== chat;
   const scripted = process.env.ORCA_SCRIPTED;
-  if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: scriptedProvider(scripted), settings: null, contextLimit: null });
+  if (scripted !== undefined && scripted.length > 0) return ok({ model, provider: metered(scriptedProvider(scripted)), settings: null, contextLimit: null });
   const problem = modelNameProblem(model);
   if (problem !== null) return fail(`unknown model ${JSON.stringify(model)}${own ? "" : " saved for this chat"}: ${problem}. ${MODEL_FIX}`);
-  const name = providerFor(model);
-  const provider = await loadProvider(name, { profile: configuredProfile(config, name) });
-  if (!provider.ok) return fail(`model ${JSON.stringify(model)} uses ${name}: ${provider.error} Or choose another model with /model.`);
+  const { name, provider } = await modelProvider(conversation, model, config);
+  if (!provider.ok) return fail(`${name === UNROUTED ? provider.error : `model ${JSON.stringify(model)} uses ${name}: ${provider.error}`} Or choose another model with /model.`);
   const effort = effortOverride ?? (own ? null : meta?.effort ?? null);
   const fast = !own && meta?.fast === true;
   const unsure = contextWindow({}, model).estimated || (effort !== null && !knownEfforts(model).includes(effort)) || fast;
@@ -140,7 +141,7 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
       const memory = plugin.manifest.contributes.memory;
       return memory === null ? [] : [{ title: memory.title, text: () => memoryText(input.conversation, plugin.name) }];
     });
-    rolling = new RollingCompactor(input.conversation, transcript, { small: config.smallSummaries, triggerTokens: null, tailTokens: null, sections });
+    rolling = new RollingCompactor(input.conversation, transcript, { small: config.smallSummaries, triggerTokens: null, tailTokens: null, trigger: compactionTrigger, sections });
   }
   const resolved = await (resolving ?? resolveNow());
   await announce(input, assembled, transcript, resolved, meta.model ?? config.model);
@@ -150,7 +151,7 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
     resolve,
     context: query => referenceSections({ conversation: input.conversation, role: assembled.bundle.role, cwd, trusted, pluginSkills: skills, query }),
     hooks: assembled.hooks, guard: assembled.guard, runtime: input.runtime, emit: input.emit, signal: input.signal, concurrency: config.toolConcurrency,
-    rolling, requireInput: input.requireInput, compactRequested: input.compactRequested, spans,
+    rolling, requireInput: input.requireInput, compactRequested: input.compactRequested, spans, bubble: meta.bubble, trace: input.trace,
   });
   return ok({ assembled, transcript, run: agent.run, rolling });
 }
