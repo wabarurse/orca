@@ -48,6 +48,39 @@ export function linkSpanAt(row: string, col: number): LinkSpan | undefined {
   return osc8Spans(row).find(inside) ?? bareSpans(Bun.stripANSI(row)).find(inside);
 }
 
+export type LinkRule = { plugin: string; command: string; pattern: RegExp; args: string[] };
+export type RuleSpan = LinkSpan & { rule: LinkRule; text: string };
+
+let linkRules: LinkRule[] = [];
+
+export function setLinkRules(rules: LinkRule[]): void {
+  linkRules = rules;
+}
+
+export function ruleSpans(row: string): RuleSpan[] {
+  if (linkRules.length === 0) return [];
+  const plain = Bun.stripANSI(row);
+  const taken = [...osc8Spans(row), ...bareSpans(plain)];
+  const spans: RuleSpan[] = [];
+  for (const rule of linkRules) {
+    for (const m of plain.matchAll(rule.pattern)) {
+      if (m[0] === "") continue;
+      const start = Bun.stringWidth(plain.slice(0, m.index)), end = start + Bun.stringWidth(m[0]);
+      if ([...taken, ...spans].some(s => start < s.end && s.start < end)) continue;
+      spans.push({ url: m[0], text: m[0], start, end, rule });
+    }
+  }
+  return spans;
+}
+
+export function ruleSpanAt(row: string, col: number): RuleSpan | undefined {
+  return ruleSpans(row).find(s => col >= s.start && col < s.end);
+}
+
+export function underlineRules(row: string): string {
+  return ruleSpans(row).reduce((out, span) => underlineSpan(out, span), row);
+}
+
 export function linkAt(row: string, col: number): string | undefined {
   return linkSpanAt(row, col)?.url;
 }

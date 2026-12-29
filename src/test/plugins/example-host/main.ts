@@ -52,6 +52,10 @@ export const activate: Activate<ExampleHostContract> = async host => {
     parts: [{ kind: "text", spans: [{ text: `◆ ${note.id}  ${note.text}`, tone: "normal", bold: true, link: null }] }, { kind: "fields", rows: [{ key: "notes", value: String(note.total), tone: "dim" }] }],
   }));
   host.command("drop", async ([id]) => drop(id ?? ""));
+  host.command("show", async ([id]) => {
+    const note = (await read()).find(n => n.id === id);
+    return note === undefined ? { ok: false, error: `no note ${id ?? ""}` } : { ok: true, data: `${note.id}: ${note.text}` };
+  });
   host.command("add", async ([text], ui) => {
     const body = text !== undefined && text.length > 0 ? text : await ui.input("note", "");
     if (body === null || body.length === 0) return { ok: false, error: "nothing to note" };

@@ -19,6 +19,7 @@ import { hostRegistry, memoryText, runPluginCommand, statusCounts, tabAction, ta
 import { definePlugin, defineUi, noHooks } from "../plugins/types";
 import { StoredViewRecord, type UiAsk } from "./protocol";
 import { socketFile, viewsFile } from "./where";
+import { parseManifest } from "./manifest";
 import { removeConversation } from "../lifecycle";
 import { pidAlive } from "../lock";
 
@@ -215,4 +216,22 @@ describe("the plugin host", () => {
     expect(String(passed.content)).toContain("(plugin coding-rules did not see this result: plugin host unavailable");
     await expect(run(worker, "task", { action: "list" }, context(c.id, "worker-fix", "worker", work, "fix-login"))).rejects.toThrow("plugin host unavailable");
   }, 60_000);
+});
+
+describe("plugin.json links", () => {
+  test("a link must run a declared command with a regular expression that matches some text", () => {
+    const manifest = (link: Record<string, unknown>) => ({ name: "crsr", description: "d", contributes: { commands: [{ name: "open", description: "o", args: [{ name: "file", type: "rest" }] }], links: [link] } });
+    const cases: [Record<string, unknown>, string | null][] = [
+      [{ pattern: "[\\w/]+\\.ts", command: "open", env: ["REX_BLOCK"] }, null],
+      [{ pattern: "[\\w/]+\\.ts", command: "close" }, "link [\\w/]+\\.ts runs command close, which is not declared"],
+      [{ pattern: "(unclosed", command: "open" }, "link (unclosed: not a regular expression"],
+      [{ pattern: "x*", command: "open" }, "link x*: matches empty text"],
+      [{ pattern: "x", command: "open", env: ["NOT A NAME"] }, "env.0"],
+    ];
+    for (const [link, problem] of cases) {
+      const parsed = parseManifest(manifest(link), "crsr");
+      if (problem === null) expect(parsed.ok).toBe(true);
+      else expect(parsed.ok ? "" : parsed.error).toContain(problem);
+    }
+  });
 });

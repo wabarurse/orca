@@ -29,7 +29,7 @@ import { agentRows, type AgentRun, type Clock } from "./agents";
 import { App, type AppDeps } from "./app";
 import { groupHeading, isHeading } from "./archive";
 import { toolLabel } from "../core/toolview";
-import { keyLogRedacted, type Key, type screens, selectionMarks, type Terminal } from "./components";
+import { keyLogRedacted, ruleSpanAt, setLinkRules, type Key, type screens, selectionMarks, type Terminal } from "./components";
 import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
 import { paletteSelected } from "./orcs";
@@ -229,6 +229,27 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(toolLabel("note", { action: "add", text: "buy milk" })).toBe("note(add: buy milk)");
       expect(toolLabel("note", { action: "list" })).toBe("note(list)");
       t.app.stop();
+      await saveConfig({ plugins: [], approved: [] });
+    });
+
+    test("a plugin.json link: the chat learns its pattern when the plugins load, and a click runs its command in the host and shows the answer", async () => {
+      registerBuiltins([]);
+      const dest = join(paths.plugins, "example-host");
+      mkdirSync(paths.plugins, { recursive: true });
+      cpSync(join(import.meta.dir, "../test/plugins/example-host"), dest, { recursive: true });
+      await saveConfig({ plugins: ["example-host"], approved: [`example-host@${await pluginHash(dest)}`] });
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-link-")));
+      await t.type("/example-host add buy milk");
+      await t.press({ name: "enter" });
+      expect(await t.shows("noted n1")).toContain("noted n1");
+      const span = ruleSpanAt("noted n1 just now", 6);
+      expect([span?.text, span?.rule.plugin, span?.rule.command]).toEqual(["n1", "example-host", "show"]);
+      await t.act({ kind: "command", plugin: "example-host", command: "show", args: ["n1"] });
+      expect(await t.shows("n1: buy milk")).toContain("n1: buy milk");
+      await t.act({ kind: "command", plugin: "example-host", command: "gone", args: [] });
+      expect(await t.shows("has no command")).toContain("not opened: example-host has no command gone");
+      t.app.stop();
+      setLinkRules([]);
       await saveConfig({ plugins: [], approved: [] });
     });
 

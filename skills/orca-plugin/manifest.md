@@ -24,6 +24,7 @@ Every section is optional; missing ones are empty. A worked example of every sec
     "commands": [{ "name": "drop", "description": "drop a note", "args": [{ "name": "id", "type": "string" }], "confirm": "drop note {id}?" }],
     "tabs":     [{ "id": "notes", "title": "Notes", "chord": null, "actions": [{ "key": "d", "label": "drop", "command": "drop", "args": ["{row}"] }] }],
     "status":   [{ "id": "notes", "one": "{n} note", "many": "{n} notes" }],
+    "links":    [{ "pattern": "(?<=\\bnoted )n\\d+", "command": "show", "env": [] }],
     "memory":   { "title": "Notes" },
     "retention":[{ "tab": "notes", "archiveAfterDays": null, "purgeAfterDays": 30 }],
     "runner":   null,
@@ -41,6 +42,11 @@ Every section is optional; missing ones are empty. A worked example of every sec
 - `hooks` filter which calls reach the plugin at all: a call to another tool or role never leaves the agent.
 - `activation` is inferred (onTool, onEvent, onTab, onCommand, onStatus). List `"onStart"` only to activate at host
   start, for `every` timers.
+- `links`: text in the chat (replies, tool lines, boxes) that matches `pattern` (a JavaScript regular expression,
+  matched with the `u` flag on each drawn row) is underlined, and a click runs `command` with the values of the TUI's
+  environment variables `env` first and the matched text last (declare the command's last arg as `rest`). A link is
+  shown only while every variable in `env` is set to one word, so `["REX_BLOCK"]` limits it to a TUI inside Rex.
+  Web links win where both match.
 - `repos`: external git repositories the plugin needs, pinned to an exact commit (`url` https/ssh, `commit` 40 hex,
   `path` inside the plugin folder). `orca sync` uploads the plugin without them (and without `node_modules`, `.venv`,
   `venv`, `__pycache__`, `dist`, `build`, dotfiles and what `.gitignore` lists); a device installing the plugin clones

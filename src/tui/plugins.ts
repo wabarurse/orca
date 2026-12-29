@@ -1,7 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { pluginData } from "../core/bubbles";
 import { readConversation } from "../core/conversations";
-import { countLabel } from "../core/host/manifest";
+import { countLabel, linkPattern } from "../core/host/manifest";
 import type { RegistryPlugin } from "../core/host/plugin";
 import { StoredViewRecord, type StoredView, type UiAsk } from "../core/host/protocol";
 import { enabledOf, hostRegistry, remoteLinks, runPluginCommand, tabAction, tabDetails, tabRows } from "../core/host/remote";
@@ -10,6 +10,7 @@ import type { Frontend } from "../core/host/client";
 import { parseJson } from "../config";
 import type { EventDisplay, Fold, PluginContext, PluginUi, UiHost } from "../core/plugins/types";
 import { setToolViews } from "../core/toolview";
+import { setLinkRules, type LinkRule } from "./components";
 
 export type BoundUi = { name: string; ui: PluginUi; ctx: PluginContext };
 
@@ -76,6 +77,15 @@ export class ToolViews {
   get(id: string): StoredView | undefined { return this.views.get(id); }
 }
 
+export function linkRules(plugins: RegistryPlugin[], env: Record<string, string | undefined>): LinkRule[] {
+  return plugins.flatMap(plugin => plugin.manifest.contributes.links.flatMap(link => {
+    const args = link.env.map(key => env[key] ?? "");
+    const pattern = linkPattern(link.pattern);
+    if (!pattern.ok || args.some(value => value === "" || /\s/.test(value))) return [];
+    return [{ plugin: plugin.name, command: link.command, pattern: pattern.data, args }];
+  }));
+}
+
 export type LoadedUis = { uis: BoundUi[]; folds: Map<string, Fold>; problems: string[]; active: string[]; displays: Map<string, EventDisplay<unknown>>; views: ToolViews; plugins: RegistryPlugin[] };
 
 export async function loadUis(conversation: string): Promise<LoadedUis> {
@@ -87,6 +97,7 @@ export async function loadUis(conversation: string): Promise<LoadedUis> {
   const registry = await hostRegistry(conversation);
   if (!registry.ok) {
     setToolViews(id => views.get(id), new Map());
+    setLinkRules([]);
     return { uis: [], folds, problems: [`plugins: ${registry.error}`], active: [], displays: new Map(), views, plugins: [] };
   }
   const enabled = enabledOf(registry.data);
@@ -103,6 +114,7 @@ export async function loadUis(conversation: string): Promise<LoadedUis> {
     }
   }
   setToolViews(id => views.get(id), labels);
+  setLinkRules(linkRules(enabled, process.env));
   const problems = [...registry.data.problems.map(p => `plugin ${p.name}: ${p.problem}`), ...enabled.flatMap(p => p.problems.map(problem => `plugin ${p.name}: ${problem}`))];
   return { uis, folds, problems, active: enabled.map(p => p.name), displays: new Map(), views, plugins: registry.data.plugins };
 }

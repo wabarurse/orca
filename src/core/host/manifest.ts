@@ -33,6 +33,7 @@ const RetentionRecord = z.object({ tab: z.string().min(1), archiveAfterDays: z.n
 const BundleRecord = z.object({ name: z.string().regex(PLUGIN_NAME), role: Role, prompt: z.string(), plugins: z.array(z.string()) });
 const GuardRecord = z.object({ id: z.string(), group: z.enum(["efficiency", "security"]), reason: z.string() });
 const ServiceRecord = z.object({ name: z.string(), about: z.string() });
+const LinkRecord = z.object({ pattern: z.string().min(1), command: z.string(), env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/)).default([]) });
 
 const ContributesRecord = z.object({
   tools: z.array(ToolRecord).default([]),
@@ -52,6 +53,7 @@ const ContributesRecord = z.object({
   bundles: z.array(BundleRecord).default([]),
   guard: z.array(GuardRecord).default([]),
   services: z.array(ServiceRecord).default([]),
+  links: z.array(LinkRecord).default([]),
 });
 
 export const RepoRecord = z.object({
@@ -78,6 +80,7 @@ export type ManifestHook = Contributes["hooks"][number];
 export type ManifestEvent = Contributes["events"][string];
 export type ManifestCommand = Contributes["commands"][number];
 export type ManifestTab = Contributes["tabs"][number];
+export type ManifestLink = Contributes["links"][number];
 export type ManifestFold = z.infer<typeof FoldRecord>;
 
 export const MANIFEST_FILE = "plugin.json";
@@ -106,9 +109,24 @@ export function manifestProblems(manifest: Manifest, folder: string | null): str
   const commands = new Set<string>();
   for (const command of c.commands) { if (commands.has(command.name)) out.push(`command ${command.name} is declared twice`); commands.add(command.name); }
   for (const tab of c.tabs) for (const action of tab.actions) if (action.command !== null && !commands.has(action.command)) out.push(`tab ${tab.id} action ${action.key} runs command ${action.command}, which is not declared`);
+  out.push(...c.links.flatMap(link => linkProblems(link, commands)));
   for (const retention of c.retention) if (!c.tabs.some(tab => tab.id === retention.tab) && manifest.main !== null) out.push(`retention names tab ${retention.tab}, which is not declared`);
   for (const event of manifest.activation ?? []) if (!/^on(Start|Tool:.+|Event:.+|Tab:.+|Command:.+|Status:.+)$/.test(event)) out.push(`activation ${event} is not onStart, onTool:, onEvent:, onTab:, onCommand: or onStatus:`);
   return out;
+}
+
+function linkProblems(link: ManifestLink, commands: Set<string>): string[] {
+  const pattern = linkPattern(link.pattern);
+  return [
+    ...(commands.has(link.command) ? [] : [`link ${link.pattern} runs command ${link.command}, which is not declared`]),
+    ...(pattern.ok ? [] : [`link ${link.pattern}: ${pattern.error}`]),
+  ];
+}
+
+export function linkPattern(source: string): Result<RegExp> {
+  let pattern: RegExp;
+  try { pattern = new RegExp(source, "gu"); } catch (error) { return fail(`not a regular expression: ${error instanceof Error ? error.message : String(error)}`); }
+  return new RegExp(source, "u").test("") ? fail("matches empty text") : ok(pattern);
 }
 
 export function parseManifest(raw: unknown, folder: string | null): Result<Manifest> {
@@ -224,6 +242,7 @@ export function deriveManifest(loaded: LoadedPlugin, ui: PluginUi | null, backgr
       bundles: p.bundles,
       guard: p.guard.map(rule => ({ id: rule.id, group: rule.group, reason: rule.reason })),
       services: p.provides.map(service => ({ name: service.name, about: service.about })),
+      links: [],
     },
   };
 }

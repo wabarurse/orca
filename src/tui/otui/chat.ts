@@ -1,7 +1,14 @@
 import { BoxRenderable, RGBA, ScrollBoxRenderable, StyledText, TextAttributes, TextRenderable, type MouseEvent, type RenderContext, type TextChunk } from "@opentui/core";
 import { CollapsiblePanelRenderable, CollapsibleRootRenderable, CollapsibleTriggerRenderable } from "@tuiparts/core/collapsible";
-import { linkAt, linkSpanAt, type screens, underlineSpan, type LinkSpan } from "../components";
+import { linkAt, linkSpanAt, ruleSpanAt, type screens, underlineRules, underlineSpan, type LinkSpan } from "../components";
 import { applySgr, styledRows } from "./ansi";
+
+function linkAction(row: string, col: number): screens.ScreenAction | null {
+  const url = linkAt(row, col);
+  if (url !== undefined) return { kind: "link", url };
+  const span = ruleSpanAt(row, col);
+  return span === undefined ? null : { kind: "command", plugin: span.rule.plugin, command: span.rule.command, args: [...span.rule.args, span.text] };
+}
 
 export const COLOURS = {
   light: "#afd7ff",
@@ -245,7 +252,8 @@ export class ChatView {
     return box;
   }
 
-  private rows(rows: string[]): TextRenderable {
+  private rows(source: string[]): TextRenderable {
+    const rows = source.map(underlineRules);
     const text = new TextRenderable(this.ctx, { content: styledRows(rows), wrapMode: "char", selectable: true });
     let hovered: { row: number; span: LinkSpan } | null = null;
     const hover = (next: { row: number; span: LinkSpan } | null): void => {
@@ -256,7 +264,7 @@ export class ChatView {
     text.onMouseMove = (event: MouseEvent) => {
       const at = sourceAt(text, event);
       const row = rows[at.row];
-      const span = row === undefined ? undefined : linkSpanAt(row, at.col);
+      const span = row === undefined ? undefined : linkSpanAt(row, at.col) ?? ruleSpanAt(row, at.col);
       hover(span === undefined ? null : { row: at.row, span });
     };
     text.onMouseOut = () => { hover(null); };
@@ -264,9 +272,8 @@ export class ChatView {
     text.onMouseUp = (event: MouseEvent) => { this.click(event, () => {
       const at = sourceAt(text, event);
       const row = rows[at.row];
-      if (row === undefined) return;
-      const url = linkAt(row, at.col);
-      if (url !== undefined) this.events.action({ kind: "link", url });
+      const action = row === undefined ? null : linkAction(row, at.col);
+      if (action !== null) this.events.action(action);
     }); };
     return text;
   }

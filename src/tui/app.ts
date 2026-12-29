@@ -1154,11 +1154,20 @@ export class App {
       const text = action.text;
       this.copyText(text).then(done => { this.flash(done.ok ? `copied ${text.length} character${text.length === 1 ? "" : "s"}` : `copy failed: ${done.error}`, !done.ok); },
         (error: unknown) => { this.failed(error); });
+    } else if (action.kind === "command") {
+      this.runLink(action.plugin, action.command, action.args).catch((error: unknown) => { this.failed(error); });
     } else {
       const url = action.url;
       if (!OPENABLE.test(url)) { this.flash(`not opened: ${url}`); return; }
       this.deps.openUrl(url).then(done => { this.flash(done.ok ? `opened ${url}` : `${done.error}: ${url}`, !done.ok); }, (error: unknown) => { this.failed(error); });
     }
+  }
+
+  private async runLink(plugin: string, name: string, args: string[]): Promise<void> {
+    const bound = this.uis.find(b => b.name === plugin);
+    const command = bound?.ui.commands.find(c => c.name === name);
+    if (bound === undefined || command === undefined) { this.flash(`not opened: ${plugin} has no command ${name}`, true); return; }
+    try { await command.run(args.join(" "), this.host(bound)); } catch (error) { this.flash(`${plugin} ${name}: ${errorMessage(error)}`, true); }
   }
 
   private tabs(): (WorkTab & { chord: string | null; plugin: BoundUi | null })[] {

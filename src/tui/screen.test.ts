@@ -17,6 +17,9 @@ import { Display } from "./otui/display";
 import { TextInput } from "./components";
 import { paletteOverlay, type Orc } from "./orcs";
 import { items, type Piece, pieces, tail, USER_ROWS, userItem } from "./view";
+import { setLinkRules, type LinkRule } from "./components/links";
+import { linkRules } from "./plugins";
+import { RegistryPluginRecord, type RegistryPlugin } from "../core/host/plugin";
 
 describe("the conversation view", () => {
   const NOW = Date.parse("2026-01-01T00:10:00.000Z");
@@ -643,5 +646,44 @@ describe("alerts", () => {
     test("the gist is the reply's first paragraph without markdown marks", () => {
       expect(gistOf("**Done.** PR #3 is open.\n\nDetails follow")).toBe("Done. PR #3 is open.");
     });
+  });
+});
+
+describe("plugin links", () => {
+  const rule: LinkRule = { plugin: "crsr", command: "open", pattern: /[\w./-]+\.ts(?::\d+)?/gu, args: ["block:1"] };
+  const chat = (rows: string[]): screens.ChatScreen => ({ kind: "chat", header: null, items: [{ kind: "rows", key: "r", gap: false, rows }], tail: [], welcome: [], footer: ["› "], cursor: null, overlay: null });
+
+  test("text a plugin's link pattern matches is underlined in the chat, and a click asks to run its command with its args and the text; web links keep priority", async () => {
+    setLinkRules([rule]);
+    const setup = await createTestRenderer({ width: 70, height: 10 });
+    const actions: screens.ScreenAction[] = [];
+    const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
+    display.show(chat(["checkout \x1b[36msrc/agents.ts:12\x1b[0m for the changes", "docs at https://example.com/a.ts"]));
+    await setup.renderOnce();
+    const underlined = setup.captureSpans().lines.flatMap(l => l.spans).filter(s => (s.attributes & TextAttributes.UNDERLINE) !== 0).map(s => s.text).join("");
+    expect(underlined).toBe("src/agents.ts:12");
+    const frame = setup.captureCharFrame().split("\n");
+    const y = frame.findIndex(line => line.includes("checkout"));
+    await setup.mockMouse.click((frame[y] ?? "").indexOf("agents"), y);
+    expect(actions).toContainEqual({ kind: "command", plugin: "crsr", command: "open", args: ["block:1", "src/agents.ts:12"] });
+    await setup.mockMouse.click((frame[y + 1] ?? "").indexOf("a.ts"), y + 1);
+    expect(actions).toContainEqual({ kind: "link", url: "https://example.com/a.ts" });
+    expect(actions.filter(a => a.kind === "command")).toHaveLength(1);
+    setLinkRules([]);
+    await setup.dispose();
+  });
+
+  test("a link shows only when every environment variable it names is set to one word", () => {
+    const plugin = (env: string[]): RegistryPlugin => RegistryPluginRecord.parse({ name: "crsr", dir: "/p/crsr", source: "user", hash: "h", shape: "manifest", problems: [], active: false,
+      manifest: { name: "crsr", description: "d", contributes: { commands: [{ name: "open", description: "o", args: [{ name: "file", type: "rest" }] }], links: [{ pattern: "\\w+\\.ts", command: "open", env }] } } });
+    const cases: [string[], Record<string, string | undefined>, string[][]][] = [
+      [[], {}, [[]]],
+      [["REX_BLOCK"], { REX_BLOCK: "block:1" }, [["block:1"]]],
+      [["REX_SESSION", "REX_BLOCK"], { REX_SESSION: "s", REX_BLOCK: "b" }, [["s", "b"]]],
+      [["REX_BLOCK"], {}, []],
+      [["REX_BLOCK"], { REX_BLOCK: "" }, []],
+      [["REX_BLOCK"], { REX_BLOCK: "two words" }, []],
+    ];
+    for (const [env, values, expected] of cases) expect(linkRules([plugin(env)], values).map(r => r.args)).toEqual(expected);
   });
 });
