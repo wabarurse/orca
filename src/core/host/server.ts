@@ -1,3 +1,5 @@
+import { forCommand, nowServing } from "../guard/gate";
+import { startGuard } from "../guard/guard";
 import { createServer, type Server, type Socket } from "node:net";
 import { appendFile, mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -273,7 +275,7 @@ export class PluginHost {
       pluginSkills: caller.pluginSkills, guard: [], callId: caller.callId, signal, model: caller.model, provider: lazyProvider(this.conversation, caller), settings: null,
       runtime: runtimeFor(this.conversation, caller.agent, fileConfirm(this.conversation, caller.agent, signal)), links: this.links(name),
     };
-    const run = await plugin.tool(tool, input, ctx);
+    const run = await forCommand(typeof input.command === "string" ? input.command : null, () => plugin.tool(tool, input, ctx));
     if (run.view !== null) await this.view({ id: caller.callId, agent: caller.agent, tool, ...run.view, label: run.view.label ?? label, whole });
     return { content: run.content, ok: run.ok };
   }
@@ -592,6 +594,8 @@ export async function bindHost(conversation: string, log: (text: string) => void
 
 export async function runHost(conversation: string, log: (text: string) => void): Promise<number> {
   if (await readConversation(conversation) === null) { log(`no conversation ${conversation}\n`); return 1; }
+  nowServing("host");
+  const unguard = startGuard(null, log);
   let stopping: (() => void) | null = null;
   const done = new Promise<void>(resolve => { stopping = resolve; });
   const stop = (): void => { stopping?.(); };
@@ -615,6 +619,7 @@ export async function runHost(conversation: string, log: (text: string) => void)
   }, 2000);
   log(`plugin host ${String(process.pid)} for ${conversation} (${BUILD_ID})\n`);
   await done;
+  unguard();
   clearInterval(idle);
   await rm(socketPathFile(conversation), { force: true });
   await serving.close();

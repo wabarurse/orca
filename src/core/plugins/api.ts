@@ -26,6 +26,6 @@ export { withStorageLock } from "../lock";
 export { exec, launchCommand, which } from "../runner/launch";
 export { readViewer } from "../viewer";
 export { settled } from "../tools/registry";
-export { agentEnv, MAX_TIMEOUT_MS, truncateMiddle } from "../tools/bash";
+export { pluginAgentEnv as agentEnv, MAX_TIMEOUT_MS, truncateMiddle } from "../tools/bash";
 export { imageBlock, imageFile } from "../images";
 export { z } from "zod";
