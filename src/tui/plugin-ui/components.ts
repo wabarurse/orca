@@ -2,15 +2,16 @@ import { z } from "zod";
 import type { RegistryPlugin } from "../../core/host/plugin";
 import type { BlockEntry } from "../../core/types";
 import type { screens } from "../components";
-import { noCustomBoxes, type CustomBoxes } from "../view";
+import { noCustomBoxes, type Block, type CustomBoxes } from "../view";
 import type { BoxComponent, TabComponent, UiActions } from "./api";
+import { orcaActions } from "./faults";
 import { loadUi, type Loaded } from "./load";
 import { drawBox, FRAME_BOXES_MS, MountedTab, uiTheme } from "./mount";
 
 export type ComponentsEnv = {
   conversation: string;
   directory: () => string;
-  actions: (plugin: RegistryPlugin) => UiActions;
+  actions: (plugin: RegistryPlugin, signal: AbortSignal) => UiActions;
   changed: () => void;
   problem: (plugin: string, text: string) => void;
 };
@@ -18,6 +19,8 @@ export type ComponentsEnv = {
 const schemaOf = (raw: Record<string, unknown>): z.ZodType => {
   try { return z.fromJSONSchema(raw); } catch { return z.unknown(); }
 };
+
+type BoxSignal = { plugin: string; hash: string; uuid: string; controller: AbortController };
 
 export class ChatComponents {
   private plugins = new Map<string, RegistryPlugin>();
@@ -28,6 +31,8 @@ export class ChatComponents {
   private key = "";
   private spent = 0;
   private skipped = false;
+  private readonly signals = new Map<string, BoxSignal>();
+  readonly tools = new UserTools();
   custom: CustomBoxes = noCustomBoxes;
 
   constructor(private readonly env: ComponentsEnv) {}
@@ -38,6 +43,7 @@ export class ChatComponents {
     if (key === this.key) return;
     this.key = key;
     this.plugins = new Map(withUi.map(plugin => [plugin.name, plugin]));
+    this.stopWhere(signal => this.plugins.get(signal.plugin)?.hash !== signal.hash);
     this.ready.clear();
     this.schemas.clear();
     this.rebuild();
@@ -45,7 +51,18 @@ export class ChatComponents {
 
   frame(): void { this.spent = 0; }
 
+  keep(blocks: Block[]): void {
+    const kept = new Set(blocks.flatMap(block => block.kind === "piece" && block.piece.kind === "block" ? [block.piece.block.uuid] : []));
+    this.stopWhere(signal => !kept.has(signal.uuid));
+  }
+
+  close(): void {
+    this.stopWhere(() => true);
+    this.tools.stop();
+  }
+
   fault(plugin: string): void {
+    this.stopWhere(signal => signal.plugin === plugin);
     if (!this.plugins.has(plugin)) return;
     this.ready.set(plugin, { boxes: new Map(), tabs: new Map() });
     this.rebuild();
@@ -58,11 +75,29 @@ export class ChatComponents {
     const loaded = await this.load(plugin);
     const component: TabComponent | undefined = loaded?.tabs.get(id);
     if (component === undefined) return null;
-    return new MountedTab(`${name}\0${id}\0${plugin.hash}\0${crypto.randomUUID()}`, name, component, this.base(plugin), error => { this.env.problem(name, `tab ${id} ${error}`); });
+    const stop = new AbortController();
+    return new MountedTab(`${name}\0${id}\0${plugin.hash}\0${crypto.randomUUID()}`, name, component, this.base(plugin, stop.signal), error => { this.env.problem(name, `tab ${id} ${error}`); }, stop);
   }
 
-  private base(plugin: RegistryPlugin): { theme: ReturnType<typeof uiTheme>; actions: UiActions; plugin: { name: string; conversation: string; directory: string } } {
-    return { theme: uiTheme(), actions: this.env.actions(plugin), plugin: { name: plugin.name, conversation: this.env.conversation, directory: this.env.directory() } };
+  private stopWhere(test: (signal: BoxSignal) => boolean): void {
+    for (const [key, signal] of this.signals) {
+      if (!test(signal)) continue;
+      signal.controller.abort();
+      this.signals.delete(key);
+    }
+  }
+
+  private signalOf(plugin: RegistryPlugin, block: BlockEntry): AbortSignal {
+    const key = `${plugin.name}\0${plugin.hash}\0${block.uuid}\0${String(Bun.hash(String(JSON.stringify(block.data))))}`;
+    const known = this.signals.get(key);
+    if (known !== undefined) return known.controller.signal;
+    const made: BoxSignal = { plugin: plugin.name, hash: plugin.hash, uuid: block.uuid, controller: new AbortController() };
+    this.signals.set(key, made);
+    return made.controller.signal;
+  }
+
+  private base(plugin: RegistryPlugin, signal: AbortSignal): { theme: ReturnType<typeof uiTheme>; actions: UiActions; plugin: { name: string; conversation: string; directory: string } } {
+    return { theme: uiTheme(), actions: orcaActions(this.env.actions(plugin, signal)), plugin: { name: plugin.name, conversation: this.env.conversation, directory: this.env.directory() } };
   }
 
   private async load(plugin: RegistryPlugin): Promise<Loaded | null> {
@@ -116,7 +151,7 @@ export class ChatComponents {
       mount: ctx => {
         if (this.slow.has(slot)) return null;
         if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); return null; }
-        const drawn = drawBox(component, { ...this.base(plugin), ctx, data: block.data, title: block.title, width });
+        const drawn = drawBox(component, { ...this.base(plugin, this.signalOf(plugin, block)), ctx, data: block.data, title: block.title, width });
         this.spent += drawn.ms;
         if (drawn.ok) return drawn.node;
         if (drawn.slow) this.slow.add(slot);
@@ -124,5 +159,22 @@ export class ChatComponents {
         return null;
       },
     };
+  }
+}
+
+export class UserTools {
+  private controller = new AbortController();
+  private running = 0;
+
+  async run<T>(work: (stop: AbortSignal) => Promise<T>): Promise<T> {
+    this.running += 1;
+    try { return await work(this.controller.signal); } finally { this.running -= 1; }
+  }
+
+  stop(): boolean {
+    if (this.running === 0) return false;
+    this.controller.abort();
+    this.controller = new AbortController();
+    return true;
   }
 }

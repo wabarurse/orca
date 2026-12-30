@@ -9,6 +9,7 @@ export const paths = {
   get config(): string { return join(root(), "config.toml"); },
   get runtime(): string { return join(root(), ".runtime"); },
   get memory(): string { return join(root(), ".runtime", "state.sqlite"); },
+  get tuiLog(): string { return join(root(), ".runtime", "tui.log"); },
   get traces(): string { return join(root(), "traces.jsonl"); },
   get tracesLock(): string { return join(root(), ".runtime", "traces.lock"); },
   get tracesMigrationFailed(): string { return join(root(), ".runtime", "traces-migration-failed"); },

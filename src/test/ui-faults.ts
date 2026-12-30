@@ -11,18 +11,22 @@ import { App } from "../tui/app";
 import { lostTerminal, openTuiTerminal, type Proc } from "../tui/otui/terminal";
 
 const mode = process.argv[2] ?? "async";
+Reflect.set(globalThis, "ORCA_UI_FAULT", mode);
+const KEYS: Record<string, string> = { async: "x", timer: "t", "timer-string": "s", "reject-number": "n" };
 process.env.ORCA_HOST = "inprocess";
 
 const UI = `import { BoxRenderable, TextRenderable } from "orca/ui";
 export const components = { boxes: {}, tabs: { board: ({ ctx, width, height }) => {
   const root = new BoxRenderable(ctx, { width, height, flexDirection: "column" });
   const text = new TextRenderable(ctx, { content: "faulty board: click me", height: 3 });
-  text.onMouseDown = () => { throw new Error("mouse boom"); };
+  text.onMouseDown = () => { if (globalThis.ORCA_UI_FAULT === "mouse-string") throw "mouse boom string"; throw new Error("mouse boom"); };
   root.add(text);
   return { node: root, hint: "x throws later", resize: null, refresh: null, dispose: null,
     key: key => {
       if (key.text === "x") { void Promise.reject(new Error("async boom")); return true; }
       if (key.text === "t") { setTimeout(() => { throw new Error("timer boom"); }, 1); return true; }
+      if (key.text === "s") { setTimeout(() => { throw "timer boom string"; }, 1); return true; }
+      if (key.text === "n") { void Promise.reject(7); return true; }
       return false;
     } };
 } } };
@@ -75,14 +79,17 @@ await press("TAB", false);
 await until("[Notes]");
 await press("TAB", false);
 const board = await until("faulty board");
-if (mode === "mouse") {
+if (mode === "mouse" || mode === "mouse-string") {
   const row = board.split("\n").findIndex(line => line.includes("faulty board"));
   await setup.mockMouse.click(5, row);
-} else await press(mode === "timer" ? "t" : "x", false);
-const after = await until("buy milk");
+} else if (mode === "orca") void Promise.reject(new Error("core boom"));
+else await press(KEYS[mode] ?? "x", false);
+const after = await until(mode === "orca" ? "orca: core boom" : "buy milk");
 await Bun.sleep(100);
-const log = (() => { try { return readFileSync(join(paths.logs(conversation.id), "ui.log"), "utf8"); } catch { return ""; } })();
-process.stdout.write(`${JSON.stringify({ shown: process.env.DEBUG_UI === "1" ? [board, after] : [], board: board.includes("faulty board"), fallback: after.includes("buy milk") && !after.includes("faulty board"), log })}\n`);
+const read = (file: string): string => { try { return readFileSync(file, "utf8"); } catch { return ""; } };
+const log = read(join(paths.logs(conversation.id), "ui.log"));
+const global = read(paths.tuiLog);
+process.stdout.write(`${JSON.stringify({ shown: process.env.DEBUG_UI === "1" ? [board, after] : [], board: board.includes("faulty board"), fallback: after.includes("buy milk") && !after.includes("faulty board"), log, global, flash: after.includes("orca: core boom") })}\n`);
 app.stop();
 await stopHost(conversation.id);
 process.exit(0);
