@@ -23,7 +23,7 @@ export const USAGE = `orca [start] [folder]            open the TUI for a folder
   orca spans [conversation] [--json]   where the wall-clock time went
   ${TRACES_USAGE}  the global trace log (model and tool calls, tokens, TTFT); migrate moves usage.jsonl into it
   orca delete --conversation id        stop its agents and remove it
-  orca bubbles                         bubbles and each one's home folder
+  orca bubbles [--all]                 bubbles and each one's home folder; --all also lists those merged into another
   orca bubble <name|id> --dir <folder>  set a bubble's home folder (chats there see it first)
   ${BUBBLE_MERGE_USAGE}  merge memory, notebook, behavior, chats, plugins; keep <from> as a backup
   ${BUBBLE_RENAME_USAGE}  rename a bubble (no other bubble may have the name)

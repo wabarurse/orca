@@ -75,7 +75,7 @@ const until = async (wanted: string): Promise<string> => {
 const press = async (name: string, ctrl: boolean): Promise<void> => { setup.mockInput.pressKey(name, { ctrl }); await Bun.sleep(40); };
 await press("a", true);
 await until("[Agents]");
-await press("TAB", false);
+await press("4", false);
 await until("[Notes]");
 await press("TAB", false);
 const board = await until("faulty board");

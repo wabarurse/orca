@@ -10,7 +10,7 @@ import { BEHAVIOR, behavior, replaceBehavior, type BehaviorLine } from "./behavi
 import { ensureDataDirs } from "./data";
 import { LIMITS, memoryNodes, replaceNodes, type Entry, type MemoryNode } from "./nodes";
 import { copyPages, pageIndex } from "./notebook";
-import { listBubbles, readBubble, removeBubble, renameBubble, setBubblePlugin, type Bubble } from "./store";
+import { leavingChats, listBubbles, markMerged, readBubble, readDeletion, removeBubble, renameBubble, setBubblePlugin, type Bubble } from "./store";
 
 export type MergeOptions = { dryRun: boolean; force: boolean; now: string };
 export type MergePlan = {
@@ -191,8 +191,21 @@ async function apply(staged: Staged): Promise<Result<null>> {
     const linked = await ensureDataDirs(chat.id);
     if (!linked.ok) return linked;
   }
-  const renamed = await renameBubble(from, plan.backupName);
-  return renamed.ok ? ok(null) : renamed;
+  return retire(plan);
+}
+
+async function retire(plan: MergePlan): Promise<Result<null>> {
+  const renamed = await renameBubble(plan.from.id, plan.backupName);
+  if (!renamed.ok) return renamed;
+  const marked = await markMerged(plan.from.id, plan.into.id);
+  return marked.ok ? ok(null) : marked;
+}
+
+async function mergeable(fromId: string, intoId: string): Promise<Result<{ from: Bubble; into: Bubble }>> {
+  const from = await readBubble(fromId), into = await readBubble(intoId);
+  if (from === null || into === null) return fail("a bubble disappeared while merging");
+  for (const bubble of [from, into]) if (await readDeletion(bubble.id) !== null) return fail(`${bubble.name} is being deleted`);
+  return ok({ from, into });
 }
 
 export async function mergeBubbles(fromName: string, intoName: string, options: MergeOptions): Promise<Result<MergePlan>> {
@@ -203,14 +216,13 @@ export async function mergeBubbles(fromName: string, intoName: string, options: 
   return withStorageLock(join(paths.runtime, "bubble-merge-lock"), async (): Promise<Result<MergePlan>> => {
     const busy = await busyChats([from.data.id, into.data.id]);
     if (busy.length > 0 && !options.dryRun) return fail(`a bubble is in use; stop these first (orca daemon stop --conversation id):\n${busy.map(b => `  ${b.conversation}: ${b.what}`).join("\n")}`);
-    const fresh = [await readBubble(from.data.id), await readBubble(into.data.id)];
-    const [f, i] = fresh;
-    if (f === null || f === undefined || i === null || i === undefined) return fail("a bubble disappeared while merging");
-    const staged = await stage(f, i, options, busy);
+    const pair = await mergeable(from.data.id, into.data.id);
+    if (!pair.ok) return pair;
+    const staged = await stage(pair.data.from, pair.data.into, options, busy);
     if (!staged.ok) return staged;
     if (options.dryRun) return ok(staged.data.plan);
     const applied = await apply(staged.data);
-    return applied.ok ? ok(staged.data.plan) : fail(`${applied.error} (the merge stopped part way; ${f.name} is still on disk)`);
+    return applied.ok ? ok(staged.data.plan) : fail(`${applied.error} (the merge stopped part way; ${pair.data.from.name} is still on disk)`);
   });
 }
 
@@ -240,6 +252,8 @@ export async function removeUnusedBubble(which: string): Promise<Result<Bubble>>
   if (!found.ok) return found;
   const chats = (await listConversations()).filter(c => c.bubble === found.data.id);
   if (chats.length > 0) return fail(`${found.data.name} still has chats: ${chats.map(c => c.id).join(", ")}; merge it or move them first`);
+  const leaving = await leavingChats(found.data.id);
+  if (leaving.length > 0) return fail(`${found.data.name} still has chats whose delete did not finish: ${leaving.join(", ")}; finish each with: orca delete --conversation <id>`);
   await removeBubble(found.data.id);
   return ok(found.data);
 }

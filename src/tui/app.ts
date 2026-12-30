@@ -10,6 +10,7 @@ import { providerOf } from "../core/providers";
 import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
 import { createConversation, deleting, listConversations, markDeleting, readConversation, type Conversation } from "../core/conversations";
 import { daemonPid, readStatus, type DaemonStatus } from "../core/daemon/channel";
+import { beginBubbleDelete, previewBubbleDelete, type DeletePreview, type Removal } from "../core/bubble-delete";
 import { removeConversation, renameConversation, renameNamedBubble } from "../core/lifecycle";
 import { ensureDaemon, say, unsay } from "../core/daemon/client";
 import { readLive } from "../core/daemon/live";
@@ -30,7 +31,7 @@ import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
 import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
-import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
+import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, deletePanel, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
@@ -41,7 +42,7 @@ import type { UiActions } from "./plugin-ui/api";
 import type { MountedTab } from "./plugin-ui/mount";
 import { blocks, composerRows, earlierItem, ItemCache, noBlockView, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
-import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab } from "./work";
+import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab, type WorkView } from "./work";
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { learnModel, type Choice } from "../core/settings";
 import { Alerts, gistOf, type Notice } from "./alerts";
@@ -49,11 +50,22 @@ import { loadOrcs, paletteAction, paletteFilter, paletteMove, paletteRefresh, pa
 import { openInNewTab } from "./new-tab";
 
 type Modal =
-  | { kind: "confirm"; question: string; resolve: (yes: boolean) => void }
+  | { kind: "confirm"; question: string; panel: Section[]; resolve: (yes: boolean) => void }
   | { kind: "input"; prompt: string; input: TextInput; secret: boolean; resolve: (text: string | null) => void }
   | { kind: "pick"; state: PickState; search: TextInput | null; resolve: (index: number | null) => void };
 
+function confirmKey(modal: Extract<Modal, { kind: "confirm" }>, key: Key): void {
+  const char = key.name === "char" ? key.text?.toLowerCase() : null;
+  if (char === "y") modal.resolve(true);
+  else if (char === "n" || key.name === "escape" || (key.name === "enter" && modal.panel.length > 0)) modal.resolve(false);
+}
+
 type Page = { tab: number; index: number; top: number; detailTop: number; rows: Row[]; details: Section[]; error: string | null; status: string; archiveOpen: boolean; view: MountedTab | null; viewTried: boolean };
+
+function panelView(panel: Section[], page: Page, cols: number): Pick<WorkView, "rows" | "index" | "top" | "details" | "detailTop"> {
+  return { rows: page.rows.slice(page.index, page.index + 1), index: 0, top: 0, detailTop: 0,
+    details: panel.map(section => ({ title: section.title, lines: section.lines.flatMap(line => wordWrap(line, Math.max(1, cols - 2))) })) };
+}
 
 function selectRow(page: Page, index: number): void {
   if (index !== page.index) page.detailTop = 0;
@@ -79,7 +91,7 @@ async function agentRuns(conversation: string): Promise<AgentRun[]> {
 
 type Loaded = Awaited<ReturnType<typeof loadUis>>;
 
-const FIXED_ACTIONS: Record<string, string> = { agents: "enter attach · s stop", bubbles: "enter open a chat, or start one in the bubble · e rename a bubble · d delete a chat", plugins: "enter open its page · t on/off for this bubble" };
+const FIXED_ACTIONS: Record<string, string> = { agents: "enter attach · s stop", bubbles: "enter open or start a chat · d delete bubble/chat · e rename bubble", plugins: "enter open its page · t on/off for this bubble" };
 
 function pageActions(tab: { id: string; plugin: BoundUi | null } | undefined): string {
   if (tab === undefined) return "";
@@ -148,6 +160,7 @@ export class App {
   private current: { conversation: Conversation; chat: Opened } | null = null;
   private readonly chats = new Map<string, Opened>();
   private readonly removing = new Set<string>();
+  private previewing = false;
   private loading: Promise<void> = Promise.resolve();
   private settling: Promise<void> = Promise.resolve();
   private switches = 0;
@@ -315,7 +328,7 @@ export class App {
         if (ran.ok) await this.deliverQueued();
         return ran.ok ? ok(null) : ran;
       },
-      tool: (name, input) => tools.run(stop => userTool({ conversation: id, plugin, tool: name, input, cwd: directory, confirm: question => this.ask({ kind: "confirm", question }), signal: AbortSignal.any([signal, stop]) })),
+      tool: (name, input) => tools.run(stop => userTool({ conversation: id, plugin, tool: name, input, cwd: directory, confirm: question => this.ask({ kind: "confirm", question, panel: [] }), signal: AbortSignal.any([signal, stop]) })),
       rows: tab => settle(() => tabRows(id, plugin.name, tab)),
       details: (tab, row) => settle(() => tabDetails(id, plugin.name, tab, row)),
       data: async scope => pluginData(id, plugin.name, scope),
@@ -693,17 +706,17 @@ export class App {
 
   private async answerConfirms(): Promise<void> {
     for (const confirm of this.confirms) {
-      const yes = await this.ask({ kind: "confirm", question: `${confirm.agent} asks: ${confirm.question}` });
+      const yes = await this.ask({ kind: "confirm", question: `${confirm.agent} asks: ${confirm.question}`, panel: [] });
       await answerConfirm(this.conversation.id, confirm.id, yes);
     }
   }
 
-  private ask(modal: { kind: "confirm"; question: string }): Promise<boolean>;
+  private ask(modal: { kind: "confirm"; question: string; panel: Section[] }): Promise<boolean>;
   private ask(modal: { kind: "input"; prompt: string; initial: string; secret: boolean }): Promise<string | null>;
   private ask(modal: { kind: "pick"; title: string; options: string[]; opts: PickOptions | undefined }): Promise<number | null>;
-  private ask(modal: { kind: "confirm"; question: string } | { kind: "input"; prompt: string; initial: string; secret: boolean } | { kind: "pick"; title: string; options: string[]; opts: PickOptions | undefined }): Promise<boolean | string | number | null> {
+  private ask(modal: { kind: "confirm"; question: string; panel: Section[] } | { kind: "input"; prompt: string; initial: string; secret: boolean } | { kind: "pick"; title: string; options: string[]; opts: PickOptions | undefined }): Promise<boolean | string | number | null> {
     return new Promise(resolve => {
-      if (modal.kind === "confirm") this.modal = { kind: "confirm", question: modal.question, resolve: yes => { this.modal = null; resolve(yes); this.draw(); } };
+      if (modal.kind === "confirm") this.modal = { kind: "confirm", question: modal.question, panel: modal.panel, resolve: yes => { this.modal = null; resolve(yes); this.draw(); } };
       else if (modal.kind === "input") {
         const secret = modal.secret;
         if (secret) redactKeyLog(true);
@@ -729,7 +742,7 @@ export class App {
     };
     const links = { ...bound.ctx.links, emit };
     return { ...bound.ctx, links, note: text => { this.flash(text); },
-      confirm: question => this.ask({ kind: "confirm", question }),
+      confirm: question => this.ask({ kind: "confirm", question, panel: [] }),
       input: (prompt, initial) => this.ask({ kind: "input", prompt, initial, secret: false }),
       pick: (title, options, opts) => this.ask({ kind: "pick", title, options, opts }),
       say: async text => { await say(this.conversation.id, text, [], "steer"); await this.startDaemon(this.conversation.id); },
@@ -859,16 +872,13 @@ export class App {
   private async remember(text: string): Promise<void> {
     const id = this.conversation.id;
     this.history = browsing(remember(this.history.entries, text));
+    if (await readConversation(id) === null || await this.doomed(id)) return;
     const saved = await recordInput(id, text).catch(() => null);
     if (saved !== null && this.conversation.id === id && this.history.at === null) this.history = browsing(saved);
   }
 
   private async modalKey(modal: Modal, key: Key): Promise<void> {
-    if (modal.kind === "confirm") {
-      if (key.name === "char" && (key.text === "y" || key.text === "Y")) modal.resolve(true);
-      else if ((key.name === "char" && (key.text === "n" || key.text === "N")) || key.name === "escape") modal.resolve(false);
-      return;
-    }
+    if (modal.kind === "confirm") { confirmKey(modal, key); return; }
     if (modal.kind === "pick" && modal.search !== null) {
       const step = searchKey(modal.state, key);
       if (step.kind === "done") { modal.resolve(step.index); return; }
@@ -1074,32 +1084,87 @@ export class App {
     this.flash(`${renamed.data.from} → ${renamed.data.bubble.name}`);
   }
 
-  private async deleteChat(row: Row | undefined): Promise<void> {
+  private async deleteRow(row: Row | undefined): Promise<void> {
     const target = bubbleTarget(row);
-    if (target.kind !== "conversation") { this.flash("d deletes a chat: select one under its bubble"); return; }
-    await this.deleteOrc(target.id);
+    switch (target.kind) {
+      case "conversation": await this.deleteOrc(target.id); return;
+      case "bubble": await this.deleteBubble(target.id, false); return;
+      case "none": this.flash("d deletes a bubble or a chat: select its row"); return;
+    }
+  }
+
+  private async deleteBubble(id: string, changed: boolean): Promise<void> {
+    const found = await this.bubblePreview(id);
+    if (found === null) return;
+    const count = found.chats.length;
+    const yes = await this.ask({ kind: "confirm", question: `delete it${count === 0 ? "" : ` and its ${count} chat${count === 1 ? "" : "s"}`}?`, panel: deletePanel(found, changed) });
+    if (!yes) return;
+    const begun = await beginBubbleDelete(id, found.chats.map(c => c.id));
+    if (!begun.ok) { this.flash(`delete: ${begun.error}`, true); return; }
+    if (begun.data.kind === "changed") { await this.deleteBubble(id, true); return; }
+    await this.bubbleGoing(found, begun.data.finish);
+  }
+
+  private async bubblePreview(id: string): Promise<DeletePreview | null> {
+    const page = this.page, tab = this.shownTab();
+    if (this.previewing) return null;
+    this.previewing = true;
+    this.flash("checking what goes with the bubble…");
+    const found = await previewBubbleDelete(id).catch((error: unknown) => fail(errorMessage(error))).finally(() => { this.previewing = false; });
+    this.note = "";
+    if (!found.ok) { this.flash(found.error, true); return null; }
+    return this.page !== null && this.page === page && this.shownTab() === tab && this.modal === null ? found.data : null;
+  }
+
+  private async bubbleGoing(found: DeletePreview, finish: () => Promise<Result<Removal>>): Promise<void> {
+    const name = found.bubble.name, progress = { text: `deleting bubble ${name}…`, error: false };
+    for (const chat of found.chats) this.forget(chat.id);
+    if (this.page !== null) this.page.rows = this.page.rows.filter(shown => shown.id !== `bubble:${found.bubble.id}`);
+    this.flash(progress.text);
+    finish().catch((error: unknown) => fail(errorMessage(error))).then(done => {
+      progress.error = !done.ok || done.data.warning !== null;
+      progress.text = done.ok ? this.bubbleGone(name, done.data) : `bubble ${name} not deleted: ${done.error}`;
+      this.lastSlow = Number.NEGATIVE_INFINITY;
+      this.flash(progress.text, progress.error);
+    }, (error: unknown) => { this.failed(error); });
+    const open = found.chats.find(chat => chat.id === this.conversation.id);
+    if (open !== undefined) await this.leave(open, progress);
+    for (const chat of found.chats) this.drafts.delete(chat.id);
+  }
+
+  private bubbleGone(name: string, done: Removal): string {
+    const chats = done.chats === 0 ? "" : ` and ${done.chats} chat${done.chats === 1 ? "" : "s"}`;
+    const extra = [...(done.warning === null ? [] : [done.warning]), ...done.notes];
+    return `deleted bubble ${name}${chats}${extra.length > 0 ? ` (${extra.join("; ")})` : ""}`;
+  }
+
+  private forget(id: string): void {
+    this.removing.add(id);
+    this.chats.delete(id);
+    this.orcs = this.orcs.filter(orc => orc.id !== id);
+    if (this.page !== null) this.page.rows = this.page.rows.filter(shown => shown.id !== `conversation:${id}`);
+  }
+
+  private async leave(gone: Conversation, progress: { text: string; error: boolean }): Promise<void> {
+    const other = await this.nextOrc(gone);
+    this.switchTo(other ?? await createConversation(gone.directory, null), "keep");
+    await this.loading;
+    this.flash(progress.text, progress.error);
   }
 
   private async deleteOrc(id: string): Promise<void> {
     const meta = await readConversation(id);
     if (meta === null) return;
-    const yes = await this.ask({ kind: "confirm", question: `delete chat ${meta.name}? its transcript, agents, worktrees and data go (the bubble stays)` });
+    const yes = await this.ask({ kind: "confirm", question: `delete chat ${meta.name}? its transcript, agents, worktrees and data go (the bubble stays)`, panel: [] });
     if (!yes) return;
     this.removing.add(meta.id);
     const marked = await markDeleting(meta.id);
     if (!marked.ok) { this.removing.delete(meta.id); this.flash(`delete: ${marked.error}`, true); return; }
-    this.chats.delete(meta.id);
-    this.orcs = this.orcs.filter(orc => orc.id !== meta.id);
-    if (this.page !== null) this.page.rows = this.page.rows.filter(shown => shown.id !== `conversation:${meta.id}`);
+    this.forget(meta.id);
     const progress = { text: `deleting ${meta.name}…`, error: false };
     this.flash(progress.text);
     this.removal(meta).then(done => { progress.text = done.text; progress.error = done.error; this.flash(done.text, done.error); }, (error: unknown) => { this.failed(error); });
-    if (meta.id === this.conversation.id) {
-      const other = await this.nextOrc(meta);
-      this.switchTo(other ?? await createConversation(meta.directory, null), "keep");
-      await this.loading;
-      this.flash(progress.text, progress.error);
-    }
+    if (meta.id === this.conversation.id) await this.leave(meta, progress);
     this.drafts.delete(meta.id);
   }
 
@@ -1305,10 +1370,10 @@ export class App {
   }
 
   private tabs(): (WorkTab & { chord: string | null; plugin: BoundUi | null })[] {
-    return [{ id: "agents", title: "Agents", count: null, chord: "a", plugin: null },
-      ...this.uis.flatMap(bound => bound.ui.tabs.map(tab => ({ id: tab.id, title: tab.title, count: null, chord: tab.chord, plugin: bound }))),
-      { id: "bubbles", title: "Bubbles", count: null, chord: "b", plugin: null },
-      { id: "plugins", title: "Plugins", count: null, chord: "p", plugin: null }];
+    return [{ id: "agents", title: "Agents", count: null, native: true, chord: "a", plugin: null },
+      { id: "bubbles", title: "Bubbles", count: null, native: true, chord: "b", plugin: null },
+      { id: "plugins", title: "Plugins", count: null, native: true, chord: "p", plugin: null },
+      ...this.uis.flatMap(bound => bound.ui.tabs.map(tab => ({ id: tab.id, title: tab.title, count: null, native: false, chord: tab.chord, plugin: bound })))];
   }
 
   private async openPage(tab: number): Promise<void> {
@@ -1417,7 +1482,7 @@ export class App {
     else if (key.name === "pageup") page.detailTop = Math.max(0, page.detailTop - 10);
     else if (char === "r") page.status = "";
     else if (tab?.id === "bubbles" && (key.name === "enter" || char === "n")) { await this.bubbleEnter(page.rows[page.index]); return; }
-    else if (tab?.id === "bubbles" && char === "d") await this.deleteChat(page.rows[page.index]);
+    else if (tab?.id === "bubbles" && char === "d") await this.deleteRow(page.rows[page.index]);
     else if (tab?.id === "bubbles" && char === "e") await this.renameBubbleRow(page.rows[page.index]);
     else if (tab?.id === "plugins" && key.name === "enter") { this.openPluginPage(page.rows[page.index]); return; }
     else if (tab?.id === "plugins" && char === "t") { await this.togglePlugin(page.rows[page.index]); return; }
@@ -1453,7 +1518,7 @@ export class App {
     if (char === "A") {
       const active = page.rows.filter(r => !isHeading(r) && entry.archived[r.id] === undefined);
       if (active.length === 0) { page.status = "nothing to archive"; return; }
-      if (!await this.ask({ kind: "confirm", question: `archive all ${active.length} on this tab? (u restores)` })) return;
+      if (!await this.ask({ kind: "confirm", question: `archive all ${active.length} on this tab? (u restores)`, panel: [] })) return;
       await archiveItems(id, key, active.map(r => r.id), now);
       page.status = `archived ${active.length}`;
       return;
@@ -1495,7 +1560,11 @@ export class App {
 
   private async bubbleEnter(row: Row | undefined): Promise<void> {
     const target = bubbleTarget(row);
-    if (target.kind === "bubble") { await this.newConversation(target.id); return; }
+    if (target.kind === "bubble") {
+      if (this.bubbles.entries.some(e => e.bubble.id === target.id && e.unfinished !== null)) { this.flash("this bubble is half deleted; d finishes it", true); return; }
+      await this.newConversation(target.id);
+      return;
+    }
     if (target.kind !== "conversation") return;
     const conversation = await readConversation(target.id);
     if (conversation === null) return;
@@ -1523,7 +1592,7 @@ export class App {
     const hint = view.hint();
     const status = this.modal !== null ? this.modalLine(this.modal) : this.note.length > 0 ? this.note : page.status.length > 0 ? page.status
       : dim(`${hint}${hint.length > 0 ? " · " : ""}tab switch · esc close`);
-    const head = renderWork({ tabs: tabs.map(x => ({ id: x.id, title: x.title, count: x.count })), active: page.tab, rows: [], index: 0, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, t.cols, t.rows)[0] ?? "";
+    const head = renderWork({ tabs, active: page.tab, rows: [], index: 0, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, t.cols, t.rows)[0] ?? "";
     const height = Math.max(1, t.rows - 3);
     const rows = [head, "", ...Array.from({ length: height }, () => ""), fit(status, t.cols)];
     const before = view.mounted();
@@ -1532,21 +1601,24 @@ export class App {
     else if (!before && view.mounted() && view.hint() !== hint) this.draw();
   }
 
+  private drawPage(page: Page): void {
+    const t = this.deps.terminal;
+    const tabs = this.tabs();
+    const tab = tabs[page.tab];
+    const actions = pageActions(tab);
+    const status = this.modal !== null ? this.modalLine(this.modal) : this.note.length > 0 ? this.note : page.status.length > 0 ? page.status
+      : dim(`j/k move · tab/h/l switch · ${actions}${actions.length > 0 ? " · " : ""}r reload · esc close`);
+    page.top = workTop(page, t.rows);
+    const asked = this.modal?.kind === "confirm" && this.modal.panel.length > 0 ? panelView(this.modal.panel, page, t.cols) : null;
+    const shown = asked ?? { rows: page.rows, index: page.index, top: page.top, details: page.details, detailTop: page.detailTop };
+    t.show({ kind: "page", rows: renderWork({ tabs, active: page.tab, ...shown, pick: this.modal?.kind === "pick" ? this.modal.state : null, status, error: page.error }, t.cols, t.rows), cursor: 0, col: 0, component: null });
+  }
+
   private draw(): void {
     const t = this.deps.terminal;
     this.focusComposer();
     if (this.drewComponent()) return;
-    if (this.page !== null) {
-      const tabs = this.tabs();
-      const tab = tabs[this.page.tab];
-      const actions = pageActions(tab);
-      const status = this.modal !== null ? this.modalLine(this.modal) : this.note.length > 0 ? this.note : this.page.status.length > 0 ? this.page.status
-        : dim(`j/k move · tab/h/l switch · ${actions}${actions.length > 0 ? " · " : ""}r reload · esc close`);
-      this.page.top = workTop(this.page, t.rows);
-      t.show({ kind: "page", rows: renderWork({ tabs: tabs.map(x => ({ id: x.id, title: x.title, count: x.count })), active: this.page.tab, rows: this.page.rows, index: this.page.index, top: this.page.top,
-        pick: this.modal?.kind === "pick" ? this.modal.state : null, details: this.page.details, detailTop: this.page.detailTop, status, error: this.page.error }, t.cols, t.rows), cursor: 0, col: 0, component: null });
-      return;
-    }
+    if (this.page !== null) { this.drawPage(this.page); return; }
     const cols = t.cols;
     const footer: string[] = [];
     if (this.signing !== null) for (const line of this.signing.text.split("\n").flatMap(row => wordWrap(row, cols)).slice(0, SIGN_IN_ROWS)) footer.push(dim(line));
@@ -1584,7 +1656,7 @@ export class App {
   }
 
   private modalLine(modal: Modal): string {
-    if (modal.kind === "confirm") return `${modal.question}  y yes · n/esc no`;
+    if (modal.kind === "confirm") return `${modal.question}  y yes · ${modal.panel.length > 0 ? "n/enter/esc" : "n/esc"} no`;
     if (modal.kind === "pick") return dim(modal.search === null ? pickHint(modal.state) : searchHint(modal.state));
     return `${modal.prompt}${modal.secret ? "•".repeat(modal.input.value.length) : modal.input.value}`;
   }

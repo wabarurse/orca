@@ -47,6 +47,12 @@ async function asAgentOf(conversation: string | null, run: () => Promise<void>):
   }
 }
 
+async function bubbleNamed(name: string): Promise<string> {
+  const chat = await createConversation(process.cwd(), name), made = await createBubble(chat.id, name);
+  if (!made.ok) throw new Error(made.error);
+  return made.data.id;
+}
+
 describe("orca skill and help", () => {
   async function run(argv: string[]): Promise<{ code: number; text: string; error: string }> {
     const chunks: string[] = [], errors: string[] = [];
@@ -100,6 +106,15 @@ describe("orca skill and help", () => {
     expect(await run(["bubble", "merge", "a", "b", "--nope"])).toEqual({ code: 2, text: "", error: "orca: unknown flag --nope for orca bubble merge\nusage: orca bubble merge <from> <into> [--dry-run] [--force]\n" });
     expect(await run(["bubble", "rename", "a"])).toEqual({ code: 2, text: "", error: "orca: bubble rename needs a bubble and one new name (quote a name with spaces)\nusage: orca bubble rename <name|id> <new name>\n" });
     expect((await run(["-p"])).error).toStartWith("orca: -p needs a task\nusage: orca -p \"task\"");
+  });
+
+  test("orca bubbles leaves merged bubbles out and says so; --all lists them", async () => {
+    const from = await bubbleNamed("cli-source"), into = await bubbleNamed("cli-target");
+    expect((await run(["bubble", "merge", from, into])).code).toBe(0);
+    const short = await run(["bubbles"]), all = await run(["bubbles", "--all"]);
+    expect([short.text.includes(from), short.text.includes(into), short.error]).toEqual([false, true, "1 merged bubble hidden; orca bubbles --all lists them too\n"]);
+    expect(all.text).toContain(`merged into ${into}`);
+    expect((await run(["bubbles", "--nope"])).code).toBe(2);
   });
 
   test("the guide and help list every command of the shared table: runnable ones as CLI commands, the rest as TUI-only", async () => {

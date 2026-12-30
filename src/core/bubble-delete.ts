@@ -1,0 +1,125 @@
+import { join } from "node:path";
+import { errorMessage, fail, ok, paths, type Result } from "../config";
+import {
+  behavior, clearDeletion, isMisc, leavingChats, listBubbles, listPages, memoryNodes, readBubble, readDeletion, removeUnusedBubble, writeDeletion, type Bubble,
+} from "./bubbles";
+import { gitState, mapLimit, LIMIT, readNames } from "./clean-util";
+import { conversationRemains, listConversations, markDeleting, readConversation, type Conversation } from "./conversations";
+import { daemonPid, readStatus } from "./daemon/channel";
+import { removeConversation } from "./lifecycle";
+import { lockHeld, tryStorageLock } from "./lock";
+import { listRuns, live } from "./runner/runs";
+import { deleteEverywhere, LOCK_WAIT_MS, readSettings, silent, underSyncLock } from "./sync/client";
+
+export type SyncReach = "none" | "off" | "everywhere";
+export type DeletePreview = {
+  bubble: Bubble; chats: Conversation[]; unfinished: string[]; working: number; nodes: number; pages: number; behavior: number;
+  worktrees: number; dirty: string[] | null; backups: string[]; sync: SyncReach;
+};
+export type Removal = { chats: number; notes: string[]; warning: string | null };
+export type Begun = { kind: "changed" } | { kind: "started"; chats: string[]; finish: () => Promise<Result<Removal>> };
+
+const DIRTY_WAIT_MS = 3000;
+const lockOf = (id: string): string => join(paths.runtime, "bubble-locks", `delete-${id}`);
+export const bubbleLeaving = (id: string): Promise<boolean> => lockHeld(lockOf(id));
+
+async function deletable(id: string): Promise<Result<Bubble>> {
+  const bubble = await readBubble(id);
+  if (bubble === null) return fail(`no bubble ${id}`);
+  if (await isMisc(id)) return fail(`${bubble.name} can't be deleted: chats without a project live there; d on one of its chats deletes that chat`);
+  return ok(bubble);
+}
+
+async function working(chat: string): Promise<boolean> {
+  if ((await listRuns(chat)).some(run => run.agent !== "orchestrator" && live(run))) return true;
+  return (await readStatus(chat))?.state === "turn" && await daemonPid(chat) !== null;
+}
+
+async function syncReach(id: string): Promise<SyncReach> {
+  const settings = await readSettings();
+  if (settings === null) return "none";
+  return settings.off.includes(id) ? "off" : "everywhere";
+}
+
+async function dirtyTrees(trees: readonly { path: string; label: string }[]): Promise<string[] | null> {
+  const checked = mapLimit(trees, LIMIT.git, async tree => {
+    const state = await gitState(tree.path);
+    return state.readable && !state.clean ? [tree.label] : [];
+  });
+  return Promise.race([checked.then(found => found.flat(), () => null), Bun.sleep(DIRTY_WAIT_MS).then(() => null)]);
+}
+
+const chatsOf = async (id: string): Promise<Conversation[]> => (await listConversations()).filter(c => c.bubble === id);
+
+export async function previewBubbleDelete(id: string): Promise<Result<DeletePreview>> {
+  const found = await deletable(id);
+  if (!found.ok) return found;
+  const chats = await chatsOf(id);
+  const trees = chats.flatMap(chat => readNames(paths.worktrees(chat.id)).map(name => ({ path: join(paths.worktrees(chat.id), name), label: `${chat.name}/${name}` })));
+  const [unfinished, busy, nodes, pages, lines, bubbles, sync, dirty] = await Promise.all([
+    leavingChats(id), Promise.all(chats.map(chat => working(chat.id))), memoryNodes(id), listPages(id), behavior({ kind: "bubble", bubble: id }), listBubbles(), syncReach(id), dirtyTrees(trees),
+  ]);
+  return ok({ bubble: found.data, chats, unfinished, working: busy.filter(Boolean).length, nodes: nodes.length, pages: pages.length, behavior: lines.length,
+    worktrees: trees.length, dirty, backups: bubbles.filter(b => b.mergedInto === id).map(b => b.name), sync });
+}
+
+export async function beginBubbleDelete(id: string, confirmed: readonly string[]): Promise<Result<Begun>> {
+  const found = await deletable(id);
+  if (!found.ok) return found;
+  const release = await tryStorageLock(lockOf(id), null);
+  if (release === null) return fail(`${found.data.name} is already being deleted`);
+  try {
+    const begun = await markAll(found.data, confirmed);
+    if (!begun.ok || begun.data === null) { await release(); return begun.ok ? ok({ kind: "changed" }) : begun; }
+    const chats = begun.data;
+    return ok({ kind: "started", chats, finish: () => finish(found.data, chats).finally(release) });
+  } catch (error) { await release(); return fail(`${found.data.name} was not deleted: ${errorMessage(error)}`); }
+}
+
+async function markAll(bubble: Bubble, confirmed: readonly string[]): Promise<Result<string[] | null>> {
+  const before = await readDeletion(bubble.id);
+  await writeDeletion(bubble.id, before ?? []);
+  const listed = (await chatsOf(bubble.id)).map(c => c.id);
+  if (listed.length !== confirmed.length || listed.some(chat => !confirmed.includes(chat))) {
+    if (before === null) await clearDeletion(bubble.id);
+    return ok(null);
+  }
+  const chats = [...new Set([...listed, ...await leavingChats(bubble.id)])];
+  await writeDeletion(bubble.id, chats);
+  for (const chat of listed) {
+    const marked = await markDeleting(chat);
+    if (!marked.ok) return fail(`${bubble.name} was not deleted: ${marked.error}`);
+  }
+  return ok(chats);
+}
+
+async function removeChat(id: string, notes: string[]): Promise<string | null> {
+  const name = (await readConversation(id))?.name ?? id;
+  const removed = await removeConversation(id, text => { notes.push(text.trim()); }).catch((error: unknown) => fail(errorMessage(error)));
+  if (removed.ok || (await conversationRemains(id)).length === 0) return null;
+  return `${name}: ${removed.error}`;
+}
+
+async function finish(bubble: Bubble, chats: readonly string[]): Promise<Result<Removal>> {
+  const notes: string[] = [];
+  const problems = (await mapLimit(chats, LIMIT.removals, chat => removeChat(chat, notes))).filter(problem => problem !== null);
+  if (problems.length > 0) return fail(`${problems.length} of ${chats.length} chats failed, so the bubble stays (d on it tries again): ${problems.join("; ")}`);
+  const reach = await syncReach(bubble.id);
+  const removed = reach === "everywhere" ? await removeSynced(bubble) : await removeHere(bubble);
+  return removed.ok ? ok({ chats: chats.length, notes, warning: removed.data }) : removed;
+}
+
+async function removeHere(bubble: Bubble): Promise<Result<string | null>> {
+  const removed = await removeUnusedBubble(bubble.id).catch((error: unknown) => fail(errorMessage(error)));
+  return removed.ok ? ok(null) : removed;
+}
+
+async function removeSynced(bubble: Bubble): Promise<Result<string | null>> {
+  const done = await underSyncLock(bubble.id, `deleting ${bubble.name}`, silent, LOCK_WAIT_MS, async (): Promise<Result<string | null>> => {
+    const removed = await removeHere(bubble);
+    if (!removed.ok) return removed;
+    const remote = await deleteEverywhere(bubble.id);
+    return ok(remote.ok ? null : `still on the sync server (${remote.error.message}); retry with: orca bubble remove ${bubble.id} --everywhere`);
+  });
+  return done.ok ? done.data : done;
+}

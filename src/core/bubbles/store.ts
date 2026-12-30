@@ -2,13 +2,13 @@ import { mkdir, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { z } from "zod";
 import { fail, ok, parseJson, paths, type Result } from "../../config";
-import { listConversations, readConversation, saveConversation, writeAtomic } from "../conversations";
+import { conversationRemains, listConversations, listDeleting, readConversation, saveConversation, writeAtomic } from "../conversations";
 import { MISC_ID, MISC_NAME } from "../sync/items";
 import { withStorageLock } from "../lock";
 import { ensureDataDirs } from "./data";
 
 export type PluginSwitches = { on: string[]; off: string[] };
-export type Bubble = { id: string; name: string; directory: string | null; createdAt: string; plugins: PluginSwitches };
+export type Bubble = { id: string; name: string; directory: string | null; createdAt: string; plugins: PluginSwitches; mergedInto: string | null };
 const ID = /^bubble-[a-f0-9]{8}$/;
 
 export function bubbleDir(id: string): string {
@@ -30,7 +30,7 @@ export function rows<T>(raw: unknown, schema: z.ZodType<T>): T[] {
 }
 
 const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
-const BubbleFile = z.object({ name: z.string(), directory: z.string().nullish(), createdAt: z.unknown(), plugins: z.object({ on: z.unknown(), off: z.unknown() }).partial().nullish() });
+const BubbleFile = z.object({ name: z.string(), directory: z.string().nullish(), createdAt: z.unknown(), plugins: z.object({ on: z.unknown(), off: z.unknown() }).partial().nullish(), mergedInto: z.string().nullable().catch(null).default(null) });
 
 export async function readBubble(id: string): Promise<Bubble | null> {
   if (!ID.test(id)) return null;
@@ -39,7 +39,7 @@ export async function readBubble(id: string): Promise<Bubble | null> {
   const raw = BubbleFile.safeParse(json.data);
   if (!raw.success) return null;
   return { id, name: raw.data.name, directory: typeof raw.data.directory === "string" ? raw.data.directory : null, createdAt: typeof raw.data.createdAt === "string" ? raw.data.createdAt : "",
-    plugins: { on: strings(raw.data.plugins?.on), off: strings(raw.data.plugins?.off) } };
+    plugins: { on: strings(raw.data.plugins?.on), off: strings(raw.data.plugins?.off) }, mergedInto: raw.data.mergedInto };
 }
 
 async function writeBubble(bubble: Bubble): Promise<void> {
@@ -98,7 +98,7 @@ export async function miscBubble(): Promise<Bubble> {
       retired.push(legacy.id);
     }
     const found = await readBubble(MISC_ID);
-    const bubble: Bubble = found ?? { id: MISC_ID, name: MISC, directory: null, createdAt: new Date().toISOString(), plugins: { on: [], off: [] } };
+    const bubble: Bubble = found ?? { id: MISC_ID, name: MISC, directory: null, createdAt: new Date().toISOString(), plugins: { on: [], off: [] }, mergedInto: null };
     if (found === null) await writeBubble(bubble);
     if (pointer === null || pointer.id !== MISC_ID || legacy !== null) await savePointer({ id: MISC_ID, retired: [...new Set(retired)] });
     return bubble;
@@ -145,7 +145,7 @@ export async function ensureBubble(conversation: string): Promise<Result<Bubble>
     if (current.bubble === null || current.noBubble) return joinMisc(conversation);
     const existing = await readBubble(current.bubble);
     if (existing !== null) return ok(existing);
-    const bubble: Bubble = { id: current.bubble, name: current.name, directory: current.directory, createdAt: new Date().toISOString(), plugins: { on: [], off: [] } };
+    const bubble: Bubble = { id: current.bubble, name: current.name, directory: current.directory, createdAt: new Date().toISOString(), plugins: { on: [], off: [] }, mergedInto: null };
     await writeBubble(bubble);
     await ensureDataDirs(conversation);
     return ok(bubble);
@@ -157,7 +157,7 @@ export async function createBubble(conversation: string, name: string): Promise<
   if (trimmed.length === 0 || trimmed.length > 60) return fail("a bubble name is 1 to 60 characters");
   const current = await readConversation(conversation);
   if (current === null) return fail(`no conversation ${conversation}`);
-  const bubble: Bubble = { id: `bubble-${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`, name: trimmed, directory: current.directory, createdAt: new Date().toISOString(), plugins: { on: [], off: [] } };
+  const bubble: Bubble = { id: `bubble-${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`, name: trimmed, directory: current.directory, createdAt: new Date().toISOString(), plugins: { on: [], off: [] }, mergedInto: null };
   await writeBubble(bubble);
   await saveConversation({ ...current, bubble: bubble.id, noBubble: false });
   await ensureDataDirs(conversation);
@@ -167,8 +167,10 @@ export async function createBubble(conversation: string, name: string): Promise<
 export async function joinBubble(conversation: string, id: string): Promise<Result<Bubble>> {
   const bubble = await readBubble(id);
   if (bubble === null) return fail(`no bubble ${id}`);
+  if (await readDeletion(id) !== null) return fail(`${bubble.name} is being deleted`);
   const current = await readConversation(conversation);
   if (current === null) return fail(`no conversation ${conversation}`);
+  if (bubble.mergedInto !== null) await writeBubble({ ...bubble, mergedInto: null });
   await saveConversation({ ...current, bubble: id, noBubble: false });
   await ensureDataDirs(conversation);
   return ok(bubble);
@@ -187,7 +189,7 @@ export function bubbleServes(bubble: Bubble, directory: string): boolean {
 }
 
 export async function bubblesFor(directory: string): Promise<Bubble[]> {
-  return (await listBubbles()).filter(bubble => bubbleServes(bubble, directory));
+  return (await listBubbles()).filter(bubble => bubble.mergedInto === null && bubbleServes(bubble, directory));
 }
 
 export async function setBubbleDirectory(id: string, directory: string): Promise<Result<Bubble>> {
@@ -221,12 +223,51 @@ export async function renameBubble(id: string, name: string): Promise<Result<Bub
   return ok(next);
 }
 
+export async function markMerged(id: string, into: string): Promise<Result<Bubble>> {
+  return withStorageLock(join(bubbleDir(id), ".plugins-lock"), async (): Promise<Result<Bubble>> => {
+    const bubble = await readBubble(id);
+    if (bubble === null) return fail(`no bubble ${id}`);
+    const next = { ...bubble, mergedInto: into };
+    await writeBubble(next);
+    return ok(next);
+  });
+}
+
+const deletionFile = (id: string): string => join(bubbleDir(id), "deleting");
+const DeletionFile = z.object({ chats: z.array(z.string()) });
+
+export async function readDeletion(id: string): Promise<string[] | null> {
+  if (!ID.test(id) || !await Bun.file(deletionFile(id)).exists()) return null;
+  const json = await readJson(deletionFile(id));
+  const parsed = json.ok ? DeletionFile.safeParse(json.data) : null;
+  return parsed !== null && parsed.success ? parsed.data.chats : [];
+}
+
+export async function writeDeletion(id: string, chats: readonly string[]): Promise<void> {
+  await writeFileAtomic(deletionFile(id), JSON.stringify({ chats }));
+}
+
+export async function clearDeletion(id: string): Promise<void> {
+  await rm(deletionFile(id), { force: true });
+}
+
+export async function leavingChats(id: string): Promise<string[]> {
+  const recorded = await Promise.all((await readDeletion(id) ?? []).map(async chat => await deletingLeft(chat) ? [chat] : []));
+  const marked = (await listDeleting()).filter(c => c.bubble === id).map(c => c.id);
+  return [...new Set([...recorded.flat(), ...marked])];
+}
+
+const deletingLeft = async (chat: string): Promise<boolean> => {
+  const meta = await readConversation(chat);
+  return meta === null && (await conversationRemains(chat)).length > 0;
+};
+
 export async function adoptBubble(id: string, name: string): Promise<Result<Bubble>> {
   if (!ID.test(id)) return fail(`invalid bubble id ${JSON.stringify(id)}`);
   return withStorageLock(join(bubbleDir(id), ".plugins-lock"), async (): Promise<Result<Bubble>> => {
     const existing = await readBubble(id);
     if (existing !== null) return ok(existing);
-    const bubble: Bubble = { id, name, directory: null, createdAt: new Date().toISOString(), plugins: { on: [], off: [] } };
+    const bubble: Bubble = { id, name, directory: null, createdAt: new Date().toISOString(), plugins: { on: [], off: [] }, mergedInto: null };
     await writeBubble(bubble);
     return ok(bubble);
   });

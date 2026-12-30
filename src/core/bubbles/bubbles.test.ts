@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { cp, lstat, mkdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createBubble, joinBubble, readBubble } from ".";
+import { createBubble, joinBubble, readBubble, recogniseMerged } from ".";
 import { paths } from "../../config";
 import { tempHome } from "../../test/home";
 import { renameNamedBubble } from "../lifecycle";
@@ -307,6 +307,42 @@ describe("merging bubbles", () => {
       const forced = await mergeBubbles(from.id, into.id, { ...options, force: true });
       expect(forced.ok && forced.data.behavior.dropped).toEqual(["f"]);
       expect((await behavior({ kind: "bubble", bubble: into.id })).length).toBe(BEHAVIOR.lines);
+    });
+
+    test("a merged source leaves the Bubbles page, the picker and the folder's count, and comes back when a chat joins it", async () => {
+      const from = await bubble("hide-from"), into = await bubble("hide-into");
+      const pageIds = async (): Promise<string[]> => (await bubbleEntries(home.path())).entries.map(e => e.bubble.id);
+      expect(await pageIds()).toContain(from.id);
+      expect((await mergeBubbles(from.id, into.id, options)).ok).toBe(true);
+      expect((await readBubble(from.id))?.mergedInto).toBe(into.id);
+      expect(await pageIds()).not.toContain(from.id);
+      expect(await pageIds()).toContain(into.id);
+      expect((await bubbleChoices(home.path())).options.join("\n")).not.toContain("hide-from");
+      expect((await bubblesFor(home.path())).some(b => b.id === from.id)).toBe(false);
+      expect((await listBubbles()).some(b => b.id === from.id)).toBe(true);
+      const back = await createConversation(home.path(), "back");
+      expect((await joinBubble(back.id, from.id)).ok).toBe(true);
+      expect(await pageIds()).toContain(from.id);
+    });
+
+    test("a source merged before there was a marker is recognised by its contents, never by its name", async () => {
+      const from = await bubble("old-from"), into = await bubble("old-into"), decoy = await bubble("decoy (merged into old-into)");
+      const write = (id: string, text: string) => writeNode(id, { node: "goals/old", title: "Old", summary: "old", keywords: null, add: [{ text, sources: [] }], retire: [], revision: null }, "o");
+      await write(from.id, "from fact");
+      await write(into.id, "into fact");
+      await write(decoy.id, "its own fact");
+      const page = await putPage(from.id, { title: "Log", summary: "a log", content: "hello" }, "o");
+      expect(page.ok).toBe(true);
+      expect((await mergeBubbles(from.id, into.id, options)).ok).toBe(true);
+      const file = join(paths.bubble(from.id), "bubble.json");
+      await writeFile(file, JSON.stringify({ ...await readBubble(from.id), name: "renamed since", mergedInto: undefined }));
+      await rm(paths.conversation(decoy.chat), { recursive: true, force: true });
+      const empty = await bubble("empty (merged into old-into)");
+      await rm(paths.conversation(empty.chat), { recursive: true, force: true });
+
+      const marks = new Map((await recogniseMerged(await listBubbles())).map(b => [b.id, b.mergedInto]));
+      expect([from, into, decoy, empty].map(b => marks.get(b.id))).toEqual([into.id, null, null, null]);
+      expect((await readBubble(from.id))?.mergedInto).toBe(into.id);
     });
 
     test("a bubble cannot merge into itself", async () => {

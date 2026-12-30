@@ -111,6 +111,16 @@ What the core is:
   then on the chat is in no list and gets no message, daemon, reload or TUI switch (`listConversations`, `say`,
   `ensureDaemon`, `runDaemon`, `reloadDaemon`), while `readConversation` still serves the plugins' `remove` hooks (run in the plugin host, which is then stopped and its socket removed). A
   delete that stops halfway stays hidden; `orca delete --conversation <id>` (or `orca clean`) finishes it.
+- Deleting a bubble (`d` on its row, `src/core/bubble-delete.ts`): `previewBubbleDelete` fills the question,
+  `beginBubbleDelete` takes the lock `.runtime/bubble-locks/delete-<id>` (while it is held the row is hidden), writes
+  `bubbles/<id>/deleting` (its chat ids; `joinBubble` and a merge refuse it from then on), compares the chats with the
+  ones the user confirmed (a difference deletes nothing and asks again) and marks them all `deleting`. Its `finish` runs
+  `removeConversation` per chat, then `removeUnusedBubble`, then `deleteEverywhere` when the bubble syncs. A failed chat
+  keeps the bubble, shown as "half deleted"; `d` again finishes it. Misc is refused.
+- A merged source has `mergedInto` in its `bubble.json` (local, not synced) and is left out of the Bubbles page, the
+  picker and `orca bubbles` (`--all` lists it) until a chat joins it. One merged before that field existed is recognised
+  by `recogniseMerged` when it has no chats and one other bubble holds all its memory entries (node, time, author, text)
+  and notebook page ids; the name is never looked at.
 - The plain runner (`src/core/runner/`): agents are detached child processes with a log and a run record
   (`runs/<agent>.json`); workers in a Git checkout get a worktree under `~/.orca/worktrees/`. Runner plugins (tmux,
   rex) start agents through the core's `launchCommand`; `/mux` saves the choice as `runner` in config.toml.
