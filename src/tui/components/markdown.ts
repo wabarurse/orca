@@ -102,7 +102,7 @@ function linkable(url: string): boolean {
   } catch { return false; }
 }
 
-export type InlineLinks = { claims: (scheme: string) => boolean; draw: (url: string, label: string) => string | null };
+export type InlineLinks = { claims: (scheme: string) => boolean; draw: (url: string, label: string) => string | null; misses: () => number };
 
 let inlineLinks: InlineLinks | null = null;
 

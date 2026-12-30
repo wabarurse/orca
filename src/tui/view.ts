@@ -185,7 +185,7 @@ export class ItemCache {
   private folds: Map<string, Fold> | null = null;
   private custom: CustomBoxes = noCustomBoxes;
   private links: InlineLinks | null = null;
-  private readonly kept = new Map<string, { block: Block; items: Item[]; open: boolean[] }>();
+  private readonly kept = new Map<string, { block: Block; items: Item[]; open: boolean[]; missed: boolean }>();
 
   reset(): void { this.kept.clear(); }
 
@@ -200,9 +200,10 @@ export class ItemCache {
     const out: Item[] = [];
     for (const block of list) {
       const old = this.kept.get(block.key);
-      if (old !== undefined && sameBlock(old.block, block) && old.items.every((item, i) => state.open.has(item.key) === old.open[i])) { out.push(...old.items); continue; }
+      if (old !== undefined && !old.missed && sameBlock(old.block, block) && old.items.every((item, i) => state.open.has(item.key) === old.open[i])) { out.push(...old.items); continue; }
+      const before = links?.misses() ?? 0;
       const made = blockItems(block, state, view, custom, links);
-      this.kept.set(block.key, { block, items: made, open: made.map(item => state.open.has(item.key)) });
+      this.kept.set(block.key, { block, items: made, open: made.map(item => state.open.has(item.key)), missed: (links?.misses() ?? 0) !== before });
       out.push(...made);
     }
     return out;

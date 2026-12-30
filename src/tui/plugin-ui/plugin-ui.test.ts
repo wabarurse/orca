@@ -378,6 +378,25 @@ describe("plugin inline links", () => {
     await c.close();
   }, 30_000);
 
+  test("links cheap one by one but over the frame budget together draw over a few frames, then stop calling the component; boxes are not remounted", async () => {
+    registerBuiltins([]);
+    await install(`import { fg, TextRenderable } from "orca/ui";\nconst count = (key) => { globalThis[key] = (globalThis[key] ?? 0) + 1; };\nexport const components = { boxes: { "example-host/noted": ({ ctx, data }) => { count("__boxCalls"); return new TextRenderable(ctx, { content: "box " + data.id }); } }, tabs: {}, inline: { note: ({ label, theme }) => { count("__inlineCalls"); const end = performance.now() + 15; while (performance.now() < end) { Math.sqrt(end); } return { spans: [fg(theme.accent)("◆"), label], onClick: null, onHover: null }; } } };\n`);
+    const c = await chat(null, 70, 40);
+    await c.note("buy milk");
+    const reply = Array.from({ length: 12 }, (_, i) => `- [l${String(i)}](note:${String(i)})`).join("\n");
+    await openTranscript(paths.transcript(c.conversation.id, "orchestrator")).append({ type: "message", inbox: [], message: { role: "assistant", content: reply } });
+    await c.app.refresh();
+    const calls = (key: string): number => { const n: unknown = Reflect.get(globalThis, key); return typeof n === "number" ? n : 0; };
+    let frame = "";
+    for (let waited = 0; waited < 4000 && !frame.includes("◆l11"); waited += 25) { frame = await c.frame(); await Bun.sleep(25); }
+    expect(Array.from({ length: 12 }, (_, i) => frame.includes(`◆l${String(i)}`))).toEqual(Array.from({ length: 12 }, () => true));
+    const [inline, boxes] = [calls("__inlineCalls"), calls("__boxCalls")];
+    expect(inline).toBeLessThanOrEqual(24);
+    for (let poll = 0; poll < 4; poll++) { await c.app.refresh(); await c.frame(); await Bun.sleep(100); }
+    expect([calls("__inlineCalls"), calls("__boxCalls")]).toEqual([inline, boxes]);
+    await c.close();
+  }, 30_000);
+
   test("a scheme goes to labels only after 3 overruns within a minute, and comes back as they age out", () => {
     const cases: [number[], number, boolean][] = [
       [[0], 1, false],

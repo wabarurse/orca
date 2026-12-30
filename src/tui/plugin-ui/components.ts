@@ -9,6 +9,7 @@ import { loadUi, nothingLoaded, type Loaded } from "./load";
 import { drawBox, FRAME_BOXES_MS, late, MountedTab, timed, uiTheme } from "./mount";
 
 export const INLINE_ACTION_MS = 250;
+const MEMO_LINKS = 2000;
 
 export type ComponentsEnv = {
   conversation: string;
@@ -28,6 +29,9 @@ export class ChatComponents {
   private readonly handlers = new Map<string, InlineHandlers & { plugin: RegistryPlugin; slot: string }>();
   private readonly strikes = new Strikes();
   private retry = false;
+  private missed = 0;
+  private readonly drawn = new Map<string, string | null>();
+  private readonly struck = new Set<string>();
   private readonly ready = new Map<string, Loaded>();
   private readonly loading = new Set<string>();
   private readonly slow = new Set<string>();
@@ -54,9 +58,10 @@ export class ChatComponents {
 
   frame(): void {
     this.spent = 0;
+    this.struck.clear();
     if (!this.retry) return;
     this.retry = false;
-    this.relink();
+    queueMicrotask(() => { this.env.changed(); });
   }
 
   fault(plugin: string): void {
@@ -112,8 +117,9 @@ export class ChatComponents {
 
   private relink(): void {
     const schemes = this.schemes;
-    this.links = schemes.size === 0 ? null : { claims: scheme => schemes.has(scheme), draw: (url, label) => this.inline(url, label) };
+    this.links = schemes.size === 0 ? null : { claims: scheme => schemes.has(scheme), draw: (url, label) => this.memo(url, label), misses: () => this.missed };
     this.handlers.clear();
+    this.drawn.clear();
   }
 
   private claims(plugins: RegistryPlugin[]): Map<string, RegistryPlugin> {
@@ -128,16 +134,36 @@ export class ChatComponents {
     return owners;
   }
 
+  private memo(url: string, label: string): string | null {
+    const key = `${url}\0${label}`;
+    const known = this.drawn.get(key);
+    if (known !== undefined) return known;
+    const missed = this.missed;
+    const text = this.inline(url, label);
+    if (this.missed !== missed) return text;
+    if (this.drawn.size >= MEMO_LINKS) this.drawn.clear();
+    this.drawn.set(key, text);
+    return text;
+  }
+
+  private miss(slot: string): void {
+    this.missed += 1;
+    this.retry = true;
+    if (this.struck.has(slot)) return;
+    this.struck.add(slot);
+    this.strikes.add(slot);
+  }
+
   private inline(url: string, label: string): string | null {
     const scheme = url.slice(0, url.indexOf(":")).toLowerCase();
     const plugin = this.schemes.get(scheme);
     if (plugin === undefined) return null;
     const loaded = this.ready.get(plugin.name);
-    if (loaded === undefined) { this.request(plugin); return null; }
+    if (loaded === undefined) { this.request(plugin); this.missed += 1; return null; }
     const component = loaded.inline.get(scheme);
     const slot = `${plugin.name}\0inline:${scheme}`;
     if (component === undefined || this.strikes.out(slot)) return null;
-    if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); this.retry = true; return null; }
+    if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); this.miss(slot); this.warnOut(plugin.name, slot, `inline ${scheme} links went over the ${String(FRAME_BOXES_MS)} ms frame budget`); return null; }
     const { theme, plugin: about } = this.base(plugin);
     const drawn = drawInline(component, { theme, plugin: about, label, target: url.slice(scheme.length + 1), url });
     this.spent += drawn.ms;
@@ -149,8 +175,11 @@ export class ChatComponents {
 
   private inlineFailed(plugin: string, slot: string, slow: boolean, error: string): void {
     if (!slow) { this.env.problem(plugin, `${error}; showing the label`); return; }
-    this.strikes.add(slot);
-    this.retry = true;
+    this.miss(slot);
+    this.warnOut(plugin, slot, error);
+  }
+
+  private warnOut(plugin: string, slot: string, error: string): void {
     if (this.strikes.out(slot)) this.env.problem(plugin, `${error}; ${String(STRIKES)} times within a minute, so its links show their label for a while`);
   }
 

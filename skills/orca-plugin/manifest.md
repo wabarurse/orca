@@ -163,8 +163,9 @@ export const components: Components<NotesContract> = {
   `null` the text is not clickable. Links in code spans and code blocks stay text, and a link whose scheme no enabled
   plugin's ui claims renders as before (`label (url)`). A claimed link shows its label alone, dim and underlined with
   no action, while ui.ts is not approved, loading or failed to load, or when the component is missing, throws or
-  returns no view; one render over 20 ms shows the label and is tried again on the next frame, and 3 overruns (or
-  slow or throwing clicks) within a minute keep that scheme on labels until they age out. Rendering never changes
+  returns no view. A link drawn once is kept (it is not drawn again until your plugin changes). One render over 20 ms,
+  or links that together go over the frame budget, show labels and only the blocks that fell back are tried again on
+  the next frame; 3 such misses (or slow or throwing clicks) within a minute keep that scheme on labels. Rendering never changes
   the saved reply, so old chats draw the same way. When two enabled plugins claim one scheme, the first by name
   keeps it.
 - Limits are measured, not enforced: orca runs your code on the TUI's thread and checks the time after it returns,
