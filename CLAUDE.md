@@ -147,6 +147,19 @@ What the core is:
   instead of being run again. Each of those starts adds its time to `ORCA_LAUNCH_CHAIN`, which everything below inherits;
   a chain ends at `maxLaunchDepth` (config.toml, 8) starts within 5 minutes. The daemons an `orca pull` handoff restarts
   begin a fresh chain: it replaces running daemons of another build one for one, so a loop cannot grow through it.
+- The guard (`src/core/guard/`) is shared by every chat through one SQLite file, `.runtime/guard/guard.sqlite`; its folder
+  is handed down as `ORCA_GUARD_DIR`, so a child with another `ORCA_HOME` still counts, while tests get their own.
+  Starting a daemon, host or agent claims a slot in one transaction (`claimLaunch`): `maxProcesses` (120) live ones and
+  `maxStartsPerMinute` (60); a row counts only while its pid still has the start time it was recorded with, a start that
+  never came up for 120 s. A refusal (`runner/refusal.ts`) is not retried for 30 s by the TUI's wake or by host calls.
+  Commands of agents (`bash`, and plugins through `agentEnv`) carry their id in `ORCA_COMMAND`; `trees.ts` finds a
+  command's processes by parent, process group and that mark. One daemon, agent or `-p` run holds the lease and samples
+  memory twice a second (`darwin.ts` through libSystem, `linux.ts` through /proc; no child processes); `level.ts` turns readings into
+  ok / warning / critical (floor `memoryFloorPercent`, 5; time left at the current rate; the system's pressure level).
+  Warning, or `maxCommandProcesses` (1000), holds new agents and commands (`heldBack`); critical stops the
+  fastest growing command tree, checking each pid's start time first. Never daemons, hosts, agents, apps or anything
+  with a terminal it was not started in. A failed reading or a state older than 10 s holds nothing. `memoryGuard = false`
+  turns the memory part off.
 - Accounts (`src/api/auth/`): a named account is `<provider>:<name>`. Only Claude and OpenAI are built in:
   subscriptions (Claude, Codex OAuth) and API keys (`orca login openai|anthropic <name> --key`; `src/api/auth/api-keys.ts`,
   stored 0600 under `.runtime/auth/api-keys/<provider>/`, checked once on save). Anthropic keys use the native Messages

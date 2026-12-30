@@ -94,26 +94,43 @@ async function tellStops(conversation: string): Promise<void> {
   }
 }
 
+class Sampler {
+  private readonly owner = crypto.randomUUID();
+  private guard: MemoryGuard | null = null;
+  private settings: { at: number; config: Config } | null = null;
+  private followed = Number.NEGATIVE_INFINITY;
+
+  constructor(private readonly conversation: string | null) {}
+
+  async step(now: number): Promise<void> {
+    const due = Math.abs(now - this.followed) >= FOLLOW_MS;
+    if (due) this.followed = now;
+    if (due && this.conversation !== null) await tellStops(this.conversation);
+    if (this.guard === null && (!due || leaseHeld(now))) return;
+    if (!holdLease(this.owner, now)) { this.guard = null; return; }
+    const config = await this.config(now);
+    this.guard ??= new MemoryGuard(system(), (pid, signal) => { process.kill(pid, signal); });
+    this.guard.tick(now, config);
+  }
+
+  private async config(now: number): Promise<Config> {
+    if (this.settings === null || Math.abs(now - this.settings.at) >= CONFIG_MS) this.settings = { at: now, config: await loadConfig() };
+    return this.settings.config;
+  }
+}
+
 export function startGuard(conversation: string | null, log: (text: string) => void): () => void {
-  const owner = crypto.randomUUID();
-  let guard: MemoryGuard | null = null;
-  let settings: { at: number; config: Config } | null = null;
-  let followed = Number.NEGATIVE_INFINITY, ticking = false, failed = "";
-  const step = async (): Promise<void> => {
-    const now = Date.now();
-    const due = Math.abs(now - followed) >= FOLLOW_MS;
-    if (due) followed = now;
-    if (due && conversation !== null) await tellStops(conversation);
-    if (guard === null && (!due || leaseHeld(now))) return;
-    if (!holdLease(owner, now)) { guard = null; return; }
-    if (settings === null || now - settings.at >= CONFIG_MS || now < settings.at) settings = { at: now, config: await loadConfig() };
-    guard ??= new MemoryGuard(system(), (pid, signal) => { process.kill(pid, signal); });
-    guard.tick(now, settings.config);
+  const sampler = new Sampler(conversation);
+  let ticking = false, failed = "";
+  const report = (error: unknown): void => {
+    const text = `memory guard: ${String(error)}\n`;
+    if (text !== failed) log(text);
+    failed = text;
   };
   const timer = setInterval(() => {
     if (ticking) return;
     ticking = true;
-    step().catch((error: unknown) => { const text = `memory guard: ${String(error)}\n`; if (text !== failed) log(text); failed = text; }).finally(() => { ticking = false; });
+    sampler.step(Date.now()).catch(report).finally(() => { ticking = false; });
   }, TICK_MS);
   timer.unref();
   return () => { clearInterval(timer); };
