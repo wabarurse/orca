@@ -1,3 +1,6 @@
+import { BUILTIN_SCHEMES } from "../core/host/manifest";
+
+
 export function pluginTemplate(name: string): Record<string, string> {
   const tool = name.replaceAll("-", "_");
   return {
@@ -51,7 +54,7 @@ const pascal = (name: string): string => name.split("-").map(part => part.slice(
 
 export function manifestTemplate(name: string): Record<string, string> {
   const tool = name.replaceAll("-", "_");
-  const scheme = name.length > 1 ? name.slice(0, 32) : `${name}-link`;
+  const scheme = name.length > 1 && !BUILTIN_SCHEMES.includes(name) ? name.slice(0, 32) : `${name}-link`;
   const manifest = {
     name, version: "0.1.0", description: `What ${name} adds, in one line.`, main: "main.ts", ui: "ui.ts",
     contributes: {
@@ -95,9 +98,9 @@ const page: TabComponent = ({ ctx, width, height, theme }) => {
   };
 };
 
-const link: InlineComponent = ({ label, target, theme, actions }) => ({
+const link: InlineComponent = ({ label, target, theme }) => ({
   spans: [fg(theme.accent)("● "), underline(fg(theme.text)(label))],
-  onClick: () => { actions.note(\`open \${target}\`); },
+  onClick: actions => { actions.note(\`open \${target}\`); },
   onHover: null,
 });
 

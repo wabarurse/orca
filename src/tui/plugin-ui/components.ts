@@ -4,7 +4,7 @@ import type { BlockEntry } from "../../core/types";
 import { inlineLinkOpen, LINK_CLOSE, type InlineLinks, type screens } from "../components";
 import { noCustomBoxes, type CustomBoxes } from "../view";
 import type { BoxComponent, TabComponent, UiActions } from "./api";
-import { drawInline, type InlineHandlers } from "./inline";
+import { drawInline, STRIKES, Strikes, type InlineHandlers } from "./inline";
 import { loadUi, nothingLoaded, type Loaded } from "./load";
 import { drawBox, FRAME_BOXES_MS, late, MountedTab, timed, uiTheme } from "./mount";
 
@@ -25,7 +25,9 @@ const schemaOf = (raw: Record<string, unknown>): z.ZodType => {
 export class ChatComponents {
   private plugins = new Map<string, RegistryPlugin>();
   private schemes = new Map<string, RegistryPlugin>();
-  private readonly handlers = new Map<string, InlineHandlers & { plugin: string; slot: string }>();
+  private readonly handlers = new Map<string, InlineHandlers & { plugin: RegistryPlugin; slot: string }>();
+  private readonly strikes = new Strikes();
+  private retry = false;
   private readonly ready = new Map<string, Loaded>();
   private readonly loading = new Set<string>();
   private readonly slow = new Set<string>();
@@ -50,7 +52,12 @@ export class ChatComponents {
     this.rebuild();
   }
 
-  frame(): void { this.spent = 0; }
+  frame(): void {
+    this.spent = 0;
+    if (!this.retry) return;
+    this.retry = false;
+    this.relink();
+  }
 
   fault(plugin: string): void {
     if (!this.plugins.has(plugin)) return;
@@ -100,7 +107,12 @@ export class ChatComponents {
 
   private rebuild(): void {
     this.custom = this.plugins.size === 0 ? noCustomBoxes : (block, width) => this.box(block, width);
-    this.links = this.schemes.size === 0 ? null : (url, label) => this.inline(url, label);
+    this.relink();
+  }
+
+  private relink(): void {
+    const schemes = this.schemes;
+    this.links = schemes.size === 0 ? null : { claims: scheme => schemes.has(scheme), draw: (url, label) => this.inline(url, label) };
     this.handlers.clear();
   }
 
@@ -124,39 +136,49 @@ export class ChatComponents {
     if (loaded === undefined) { this.request(plugin); return null; }
     const component = loaded.inline.get(scheme);
     const slot = `${plugin.name}\0inline:${scheme}`;
-    if (component === undefined || this.slow.has(slot)) return null;
-    if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); return null; }
-    const drawn = drawInline(component, { ...this.base(plugin), label, target: url.slice(scheme.length + 1), url });
+    if (component === undefined || this.strikes.out(slot)) return null;
+    if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); this.retry = true; return null; }
+    const { theme, plugin: about } = this.base(plugin);
+    const drawn = drawInline(component, { theme, plugin: about, label, target: url.slice(scheme.length + 1), url });
     this.spent += drawn.ms;
-    if (!drawn.ok) {
-      if (drawn.slow) this.slow.add(slot);
-      this.env.problem(plugin.name, `inline ${scheme} ${drawn.error}; showing the label`);
-      return null;
-    }
+    if (!drawn.ok) { this.inlineFailed(plugin.name, slot, drawn.slow, `inline ${scheme} ${drawn.error}`); return null; }
     if (drawn.handlers.onClick === null && drawn.handlers.onHover === null) return drawn.text;
-    this.handlers.set(url, { ...drawn.handlers, plugin: plugin.name, slot });
+    this.handlers.set(url, { ...drawn.handlers, plugin, slot });
     return `${inlineLinkOpen(url)}${drawn.text}${LINK_CLOSE}`;
+  }
+
+  private inlineFailed(plugin: string, slot: string, slow: boolean, error: string): void {
+    if (!slow) { this.env.problem(plugin, `${error}; showing the label`); return; }
+    this.strikes.add(slot);
+    this.retry = true;
+    if (this.strikes.out(slot)) this.env.problem(plugin, `${error}; ${String(STRIKES)} times within a minute, so its links show their label for a while`);
   }
 
   click(url: string): boolean {
     const handler = this.handlers.get(url);
-    if (handler?.onClick === null || handler === undefined) return false;
-    this.handle(handler, "click", handler.onClick);
+    const onClick = handler?.onClick ?? null;
+    if (handler === undefined || onClick === null) return false;
+    const actions = this.env.actions(handler.plugin);
+    this.handle(handler, "click", () => { onClick(actions); });
     return true;
   }
 
   hover(url: string): void {
     const handler = this.handlers.get(url);
-    if (handler !== undefined && handler.onHover !== null) this.handle(handler, "hover", handler.onHover);
+    const onHover = handler?.onHover ?? null;
+    if (handler === undefined || onHover === null) return;
+    const actions = this.env.actions(handler.plugin);
+    this.handle(handler, "hover", () => { onHover(text => { actions.note(text); }); });
   }
 
-  private handle(handler: { plugin: string; slot: string }, what: string, run: () => void): void {
+  private handle(handler: { plugin: RegistryPlugin; slot: string }, what: string, run: () => void): void {
     const done = timed(run);
     const problem = !done.ok ? done.error : done.ms > INLINE_ACTION_MS ? late(done.ms, INLINE_ACTION_MS) : null;
     if (problem === null) return;
-    this.slow.add(handler.slot);
-    this.env.problem(handler.plugin, `inline ${what} ${problem}; showing the label`);
-    this.rebuild();
+    this.strikes.add(handler.slot);
+    if (!this.strikes.out(handler.slot)) { this.env.problem(handler.plugin.name, `inline ${what} ${problem}`); return; }
+    this.env.problem(handler.plugin.name, `inline ${what} ${problem}; ${String(STRIKES)} times within a minute, so its links show their label for a while`);
+    this.relink();
     this.env.changed();
   }
 

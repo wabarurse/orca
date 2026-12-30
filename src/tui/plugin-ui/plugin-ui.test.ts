@@ -21,6 +21,7 @@ import { parseManifest } from "../../core/host/manifest";
 import { z } from "zod";
 import { userTool } from "../../core/host/user-tool";
 import type { BoxComponent, TabComponent } from "./api";
+import { Strikes } from "./inline";
 import { drawBoxForTest, fakeActions, openTabForTest, type TabProbe } from "./testing";
 
 const FIXTURE = resolve(import.meta.dir, "../../test/plugins/example-host");
@@ -283,6 +284,14 @@ async function fallsBack(source: string, logged: string): Promise<void> {
   await c.close();
 }
 
+const outAfter = (adds: number[], at: number): boolean => {
+  const clock = { now: 0 };
+  const strikes = new Strikes(() => clock.now);
+  for (const time of adds) { clock.now = time; strikes.add("slot"); }
+  clock.now = at;
+  return strikes.out("slot");
+};
+
 const answers = (schemes: string[], problem: string | null): boolean => {
   const parsed = parseManifest({ name: "p", description: "d", ui: "ui.ts", contributes: { schemes } }, "p");
   return parsed.ok ? problem === null : problem !== null && parsed.error.includes(problem);
@@ -299,10 +308,12 @@ describe("plugin inline links", () => {
     const until = await replied(c);
     const frame = await until("see ◆ n1 now");
     expect(frame).toContain("- also ◆ the first note");
-    expect(frame).toContain("[n9](note:n9) stays code, elsewhere is no plugin's");
-    expect(notUnderlined(c, ["n1", "the first note", "elsewhere"])).toEqual([]);
+    expect(frame).toContain("[n9](note:n9) stays code, elsewhere (zz:far) is no plugin's");
+    expect(notUnderlined(c, ["n1", "the first note"])).toEqual([]);
     const lines = frame.split("\n");
     const y = lines.findIndex(line => line.includes("see ◆ n1"));
+    await c.mouse.moveTo((lines[y] ?? "").indexOf("n1 now"), y);
+    expect(await until("example-host: click to show note n1")).toContain("example-host: click to show note n1");
     await c.mouse.click((lines[y] ?? "").indexOf("n1 now"), y);
     expect(await until("example-host: n1: buy milk")).toContain("example-host: n1: buy milk");
     const far = lines.findIndex(line => line.includes("elsewhere"));
@@ -323,7 +334,7 @@ describe("plugin inline links", () => {
     test(`the link shows its label, dim and underlined with no action, when ${name}, and the reason is logged`, () => fallsBack(source, logged), 30_000);
   }
 
-  test("a link of a plugin that is off or changed since approval shows its label; ui.ts is not imported", async () => {
+  test("a link of a plugin whose ui.ts changed since approval shows its label; once the plugin is off it is a plain link with its destination; ui.ts is never imported", async () => {
     registerBuiltins([]);
     const marker = join(mkdtempSync(join(tmpdir(), "orca-inline-marker-")), "imported");
     const dest = await install(null);
@@ -337,11 +348,48 @@ describe("plugin inline links", () => {
     if (!bubble.ok) throw new Error(bubble.error);
     expect((await setBubblePlugin(bubble.data.id, "example-host", "off")).ok).toBe(true);
     const off = await chat(c.conversation);
-    expect(await (await replied(off, false))("see n1 now")).not.toContain("see ◆");
+    expect(await (await replied(off, false))("see n1 (note:n1) now")).toContain("- also the first note (note:n1)");
     await off.close();
     expect(existsSync(marker)).toBe(false);
     expect((await setBubblePlugin(bubble.data.id, "example-host", "on")).ok).toBe(true);
   }, 30_000);
+
+  test("with no plugins at all, links of any other scheme render as before: the label and its destination", async () => {
+    registerBuiltins([]);
+    await saveConfig({ plugins: [], approved: [] });
+    rmSync(join(paths.plugins, "example-host"), { recursive: true, force: true });
+    const c = await chat(null, 140, 20);
+    const reply = "a [the server](localhost:3000) b [ftp](ftp://host/x) c [call](tel:+123) d [app](app.ts:42) e [n1](note:n1) f";
+    await openTranscript(paths.transcript(c.conversation.id, "orchestrator")).append({ type: "message", inbox: [], message: { role: "assistant", content: reply } });
+    await c.app.refresh();
+    expect(await c.until("e n1 (note:n1) f")).toContain("a the server (localhost:3000) b ftp (ftp://host/x) c call (tel:+123) d app (app.ts:42) e n1 (note:n1) f");
+    await c.close();
+  }, 30_000);
+
+  test("one slow render shows the label once, and the link is drawn again on a later frame without a resize", async () => {
+    registerBuiltins([]);
+    await install(`import { fg } from "orca/ui";\nlet calls = 0;\nexport const components = { boxes: {}, tabs: {}, inline: { note: ({ label, theme }) => { calls += 1; if (calls === 1) { const end = performance.now() + 60; while (performance.now() < end) { Math.sqrt(end); } } return { spans: [fg(theme.accent)("◆ "), label], onClick: null, onHover: null }; } } };\n`);
+    const c = await chat();
+    const until = await replied(c);
+    const started = performance.now();
+    expect(await until("see ◆ n1 now")).toContain("- also ◆ the first note");
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(uiLog(c.conversation.id)).not.toContain("times within a minute");
+    await c.close();
+  }, 30_000);
+
+  test("a scheme goes to labels only after 3 overruns within a minute, and comes back as they age out", () => {
+    const cases: [number[], number, boolean][] = [
+      [[0], 1, false],
+      [[0, 1_000], 2_000, false],
+      [[0, 1_000, 2_000], 3_000, true],
+      [[0, 1_000, 2_000], 59_000, true],
+      [[0, 1_000, 2_000], 60_500, false],
+      [[0, 30_000, 70_000], 71_000, false],
+      [[0, 30_000, 70_000, 80_000], 81_000, true],
+    ];
+    expect(cases.map(([adds, at]) => outAfter(adds, at))).toEqual(cases.map(([, , out]) => out));
+  });
 
   test("plugin.json schemes: a built-in or repeated scheme is refused, a valid one is kept", () => {
     const cases: [string[], string | null][] = [

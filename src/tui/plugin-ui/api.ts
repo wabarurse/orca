@@ -47,8 +47,8 @@ export type TabView = {
 };
 export type TabComponent = (props: TabProps) => TabView;
 
-export type InlineProps = { label: string; target: string; url: string; theme: Theme; actions: UiActions; plugin: UiPlugin };
-export type InlineView = { spans: (string | TextChunk)[]; onClick: (() => void) | null; onHover: (() => void) | null };
+export type InlineProps = { label: string; target: string; url: string; theme: Theme; plugin: UiPlugin };
+export type InlineView = { spans: (string | TextChunk)[]; onClick: ((actions: UiActions) => void) | null; onHover: ((note: (text: string) => void) => void) | null };
 export type InlineComponent = (props: InlineProps) => InlineView;
 
 export type Components<C extends Contract> = {

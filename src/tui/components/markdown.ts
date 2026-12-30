@@ -102,25 +102,25 @@ function linkable(url: string): boolean {
   } catch { return false; }
 }
 
-export type InlineLinks = (url: string, label: string) => string | null;
+export type InlineLinks = { claims: (scheme: string) => boolean; draw: (url: string, label: string) => string | null };
 
 let inlineLinks: InlineLinks | null = null;
 
-function pluginScheme(url: string): string | null {
+function claimed(url: string): boolean {
   const scheme = /^([a-z][a-z0-9+.-]{1,31}):\S/i.exec(url)?.[1]?.toLowerCase();
-  return scheme === undefined || BUILTIN_SCHEMES.includes(scheme) ? null : scheme;
+  return scheme !== undefined && !BUILTIN_SCHEMES.includes(scheme) && inlineLinks !== null && inlineLinks.claims(scheme);
 }
 
 function pluginLink(text: string, url: string, outer: string): string {
   const label = Bun.stripANSI(inline(text, "", false));
-  const drawn = inlineLinks?.(url, label) ?? null;
+  const drawn = inlineLinks?.draw(url, label) ?? null;
   return drawn === null ? `${SGR.dim}${SGR.underline}${label}${RESET}${outer}` : `${drawn}${RESET}${outer}`;
 }
 
 function link(rawText: string, rawUrl: string, outer: string): string {
   const url = cleanUrl(rawUrl);
   const text = rawText.trim() !== "" ? rawText : url;
-  if (pluginScheme(url) !== null) return pluginLink(text, url, outer);
+  if (claimed(url)) return pluginLink(text, url, outer);
   const label = inline(text, outer, false);
   const clickable = linkable(rawUrl);
   const shown = clickable ? `${linkOpen(url)}${label}${LINK_CLOSE}` : label;

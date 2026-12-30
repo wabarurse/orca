@@ -192,6 +192,8 @@ export class App {
   private readonly waking = new Set<string>();
   private lastCtrlC = Number.NEGATIVE_INFINITY;
   private quitting = false;
+  private stopped = false;
+  private get ended(): boolean { return this.quitting || this.stopped; }
   private noBubble = false;
   private activePlugins: string[] = [];
   private pluginsPage: { plugins: RegistryPlugin[]; problems: PluginProblem[]; enabled: string[] } | null = null;
@@ -271,6 +273,7 @@ export class App {
   }
 
   stop(): void {
+    this.stopped = true;
     this.signing?.controller.abort();
     if (this.timer !== null) clearInterval(this.timer);
     if (this.frame !== null) clearInterval(this.frame);
@@ -498,6 +501,7 @@ export class App {
   private tailBlocks(): number { return Math.max(TAIL_BLOCKS, this.deps.terminal.rows); }
 
   private render(): void {
+    if (this.stopped) return;
     const chat = this.opened;
     const cols = this.deps.terminal.cols;
     const head = chat.transcript.head();
@@ -541,7 +545,7 @@ export class App {
   }
 
   private async pollOnce(): Promise<void> {
-    if (this.quitting) return;
+    if (this.ended) return;
     const id = this.conversation.id;
     const chat = this.opened;
     const left = (): boolean => this.current?.chat !== chat;
@@ -1500,6 +1504,7 @@ export class App {
   }
 
   private drewComponent(): boolean {
+    if (this.stopped) return true;
     this.current?.chat.components.frame();
     const shown = this.page?.view ?? null;
     if (this.shownView !== null && this.shownView !== shown) this.shownView.dispose();

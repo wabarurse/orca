@@ -35,10 +35,11 @@ function* tokens(line: string): Generator<{ esc: string } | { text: string }> {
 }
 
 const UNSAFE = /\x1b(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[PX^_][^\x1b]*(?:\x1b\\)?|[ -\/]*[0-~])?|[\x00-\x08\x0a-\x1a\x1c-\x1f\x7f-\x9f]/g;
+const FORGED = /^\x1b\]8;[^;\x07\x1b]*orca=inline/;
 const KEPT = /^(?:\x1b\[[0-9;:]*m|\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\))$/;
 
 export function sanitize(line: string): string {
-  return line.replace(UNSAFE, (m) => (KEPT.test(m) ? m : ""));
+  return line.replace(UNSAFE, (m) => (KEPT.test(m) && !FORGED.test(m) ? m : ""));
 }
 
 export function plainText(text: string): string {

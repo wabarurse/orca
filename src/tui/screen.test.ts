@@ -14,7 +14,7 @@ import { CODE_ROW, codeBlocks, renderMarkdown } from "./components/markdown";
 import { swimming, WAVE_MS } from "./components/shimmer";
 import { wordWrap } from "./components/text";
 import { Display } from "./otui/display";
-import { TextInput } from "./components";
+import { sanitize, TextInput } from "./components";
 import { paletteOverlay, type Orc } from "./orcs";
 import { items, type Piece, pieces, tail, USER_ROWS, userItem } from "./view";
 
@@ -514,6 +514,16 @@ describe("wrapping text", () => {
 
 describe("links", () => {
   const osc8 = (url: string, text: string): string => `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\`;
+
+  test("a plugin link tag in tool or user text is stripped by sanitize, so only the chat's markdown can make a clickable plugin link", () => {
+    const forged = (params: string): string => `see \x1b]8;${params};crsr:~/.ssh/id_rsa\x1b\\README\x1b]8;;\x1b\\ now`;
+    expect(linkAt(forged("orca=inline"), 5)).toBe("crsr:~/.ssh/id_rsa");
+    for (const params of ["orca=inline", "id=1:orca=inline"]) {
+      const clean = sanitize(forged(params));
+      expect([linkAt(clean, 5), Bun.stripANSI(clean)]).toEqual([undefined, "see README now"]);
+    }
+    expect(linkAt(sanitize(osc8("https://example.com", "web")), 1)).toBe("https://example.com");
+  });
 
   test("a link's span is found for written-out addresses and OSC 8 links, and only openable ones count", () => {
     const bare = "see https://example.com/docs. then";

@@ -1,19 +1,25 @@
 import { RGBA, TextAttributes, type TextChunk } from "@opentui/core";
 import { z } from "zod";
 import { fit, noColour, plainText, RESET } from "../components";
-import type { InlineComponent, InlineProps } from "./api";
+import type { InlineComponent, InlineProps, InlineView } from "./api";
 import { late, timed } from "./mount";
 
 export const INLINE_RENDER_MS = 20;
 export const INLINE_COLUMNS = 60;
 
-export type InlineHandlers = { onClick: (() => void) | null; onHover: (() => void) | null };
+export const STRIKES = 3;
+export const STRIKE_MS = 60_000;
+
+export type InlineHandlers = Pick<InlineView, "onClick" | "onHover">;
 export type DrawnInline = { ok: true; text: string; handlers: InlineHandlers; ms: number } | { ok: false; error: string; slow: boolean; ms: number };
 
 const isFunction = (value: unknown): boolean => typeof value === "function";
 const isChunk = (value: unknown): boolean => typeof value === "object" && value !== null && "__isChunk" in value && "text" in value && typeof value.text === "string";
-const Handler = z.custom<() => void>(isFunction).nullable().default(null);
-const View = z.object({ spans: z.array(z.union([z.string(), z.custom<TextChunk>(isChunk)])), onClick: Handler, onHover: Handler });
+const View = z.object({
+  spans: z.array(z.union([z.string(), z.custom<TextChunk>(isChunk)])),
+  onClick: z.custom<NonNullable<InlineView["onClick"]>>(isFunction).nullable().default(null),
+  onHover: z.custom<NonNullable<InlineView["onHover"]>>(isFunction).nullable().default(null),
+});
 
 const ATTRIBUTES: [number, number][] = [[TextAttributes.BOLD, 1], [TextAttributes.DIM, 2], [TextAttributes.ITALIC, 3], [TextAttributes.UNDERLINE, 4], [TextAttributes.INVERSE, 7], [TextAttributes.STRIKETHROUGH, 9]];
 
@@ -55,4 +61,19 @@ export function drawInline(component: InlineComponent, props: InlineProps): Draw
   const text = inlineText(view.data.spans, !noColour());
   if (text === "") return { ok: false, error: "returned no text", slow: false, ms: drawn.ms };
   return { ok: true, text, handlers: { onClick: view.data.onClick, onHover: view.data.onHover }, ms: drawn.ms };
+}
+
+export class Strikes {
+  private readonly at = new Map<string, number[]>();
+
+  constructor(private readonly now: () => number = () => performance.now()) {}
+
+  add(slot: string): void { this.at.set(slot, [...this.recent(slot), this.now()]); }
+
+  out(slot: string): boolean { return this.recent(slot).length >= STRIKES; }
+
+  private recent(slot: string): number[] {
+    const since = this.now() - STRIKE_MS;
+    return (this.at.get(slot) ?? []).filter(at => at > since);
+  }
 }

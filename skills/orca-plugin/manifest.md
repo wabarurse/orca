@@ -132,7 +132,7 @@ const notes: TabComponent = ({ ctx, width, height, theme, actions }) => {
 export const components: Components<NotesContract> = {
   boxes: { "notes/added": ({ ctx, data, theme }) => new TextRenderable(ctx, { content: new StyledText([bold(fg(theme.accent)(data.text))]) }) },
   tabs: { notes },
-  inline: { note: ({ label, target, theme, actions }) => ({ spans: [fg(theme.accent)("◆ "), underline(label)], onClick: () => { actions.note(`note ${target}`); }, onHover: null }) },
+  inline: { note: ({ label, target, theme }) => ({ spans: [fg(theme.accent)("◆ "), underline(label)], onClick: actions => { actions.note(`note ${target}`); }, onHover: null }) },
 };
 ```
 
@@ -154,15 +154,19 @@ export const components: Components<NotesContract> = {
   fallback.
 - An inline link is a markdown link the model writes in a reply, `[app.ts](note:n1)`, whose scheme is in your
   `schemes`. Tell the model the syntax with a fixed `prompt` line (no dates or counts in it, so the prompt cache
-  holds). The TUI calls `inline[scheme]` with `{ label, target, url, theme, actions, plugin }` (`target` is the URL
-  after `scheme:`, `plugin.directory` the chat's folder) and draws the returned `{ spans, onClick, onHover }` in
-  place of the link, inside the paragraph or list item: `spans` are strings or `fg(...)`/`bold(...)` chunks, one line
-  of at most 60 columns (newlines are dropped, spaces do not wrap). `onClick` runs on a click and `onHover` when the
-  pointer comes onto it (both get 250 ms; start async work and return); with both `null` the text is not clickable.
-  Links in code spans and code blocks stay text. The label alone shows, dim and underlined with no action, when no
-  enabled plugin claims the scheme, ui.ts is not approved or does not load, the component is missing, throws, returns
-  no view or takes over 20 ms (that scheme then stays on labels until the TUI restarts). Rendering never changes the
-  saved reply, so old chats draw the same way. When two enabled plugins claim one scheme, the first by name keeps it.
+  holds). The TUI calls `inline[scheme]` with `{ label, target, url, theme, plugin }` (`target` is the URL after
+  `scheme:`, `plugin.directory` the chat's folder) and draws the returned `{ spans, onClick, onHover }` in place of
+  the link, inside the paragraph or list item: `spans` are strings or `fg(...)`/`bold(...)` chunks, one line of at
+  most 60 columns (newlines are dropped, spaces do not wrap). The render and `onHover` must have no side effects:
+  they run on every redraw and whenever the pointer passes, on text the model wrote. Only `onClick(actions)` acts;
+  `onHover(note)` may only show a hint with `note(text)`. Both get 250 ms (start async work and return); with both
+  `null` the text is not clickable. Links in code spans and code blocks stay text, and a link whose scheme no enabled
+  plugin's ui claims renders as before (`label (url)`). A claimed link shows its label alone, dim and underlined with
+  no action, while ui.ts is not approved, loading or failed to load, or when the component is missing, throws or
+  returns no view; one render over 20 ms shows the label and is tried again on the next frame, and 3 overruns (or
+  slow or throwing clicks) within a minute keep that scheme on labels until they age out. Rendering never changes
+  the saved reply, so old chats draw the same way. When two enabled plugins claim one scheme, the first by name
+  keeps it.
 - Limits are measured, not enforced: orca runs your code on the TUI's thread and checks the time after it returns,
   so a synchronous endless loop hangs orca and cannot be stopped. A throw that escapes (a rejected promise nobody
   catches, a throwing timer or mouse handler) is traced to your folder by its stack: it is logged, your boxes go back
@@ -179,7 +183,7 @@ export const components: Components<NotesContract> = {
 - `theme`: `text`, `muted`, `faint`, `accent`, `border`, `surface`, `tones` (normal, good, warn, bad, dim) as hex, and
   `colour` (false under `NO_COLOR`).
 - Test components with `orca/ui/testing`: `drawBoxForTest(component, data, width, actions)` gives the drawn text,
-  `drawInlineForTest(component, label, url, actions)` the drawn text with `click()` and `hover()`,
+  `drawInlineForTest(component, label, url, actions)` the drawn text with `click()` and `hover()` (the hint notes),
   `openTabForTest(component, width, height, actions)` a probe with `frame()`, `press(name, text)`, `resize`,
   `refresh`, `hint`, `failed`, `close`; `fakeActions()` records the calls. `orca plugin check` type-checks ui.ts
   against `orca/ui` and runs these tests.

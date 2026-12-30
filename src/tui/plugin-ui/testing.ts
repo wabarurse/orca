@@ -71,12 +71,16 @@ export async function openTabForTest(component: TabComponent, width: number, hei
   };
 }
 
-export type InlineProbe = { text: string; click: () => boolean; hover: () => boolean };
+export type InlineProbe = { text: string; click: () => boolean; hover: () => string[] | null };
 
 export function drawInlineForTest(component: InlineComponent, label: string, url: string, actions: UiActions): InlineProbe {
   const target = url.slice(url.indexOf(":") + 1);
-  const drawn = drawInline(component, { label, target, url, theme: uiTheme(), actions, plugin: PLUGIN });
+  const drawn = drawInline(component, { label, target, url, theme: uiTheme(), plugin: PLUGIN });
   if (!drawn.ok) throw new Error(drawn.error);
-  const run = (handler: (() => void) | null): boolean => { if (handler === null) return false; handler(); return true; };
-  return { text: Bun.stripANSI(drawn.text).replaceAll("\u00a0", " "), click: () => run(drawn.handlers.onClick), hover: () => run(drawn.handlers.onHover) };
+  const { onClick, onHover } = drawn.handlers;
+  return {
+    text: Bun.stripANSI(drawn.text).replaceAll("\u00a0", " "),
+    click: () => { if (onClick === null) return false; onClick(actions); return true; },
+    hover: () => { if (onHover === null) return null; const notes: string[] = []; onHover(text => { notes.push(text); }); return notes; },
+  };
 }
