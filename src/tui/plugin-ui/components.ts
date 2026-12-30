@@ -2,8 +2,9 @@ import { z } from "zod";
 import type { RegistryPlugin } from "../../core/host/plugin";
 import type { BlockEntry } from "../../core/types";
 import { inlineLinkOpen, LINK_CLOSE, type InlineLinks, type screens } from "../components";
-import { noCustomBoxes, type CustomBoxes } from "../view";
-import type { BoxComponent, TabComponent, UiActions } from "./api";
+import { noCustomBoxes, type Block, type CustomBoxes } from "../view";
+import type { BoxComponent, TabComponent, Theme, UiActions, UiPlugin } from "./api";
+import { asPlugin, orcaActions } from "./faults";
 import { drawInline, STRIKES, Strikes, type InlineHandlers } from "./inline";
 import { loadUi, nothingLoaded, type Loaded } from "./load";
 import { drawBox, FRAME_BOXES_MS, late, MountedTab, timed, uiTheme } from "./mount";
@@ -11,7 +12,7 @@ import { drawBox, FRAME_BOXES_MS, late, MountedTab, timed, uiTheme } from "./mou
 export const INLINE_ACTION_MS = 250;
 export const MEMO_LINKS = 2000;
 
-export function keep<V>(map: Map<string, V>, key: string, value: V): void {
+export function keepNewest<V>(map: Map<string, V>, key: string, value: V): void {
   map.delete(key);
   map.set(key, value);
   for (const oldest of map.keys()) {
@@ -23,7 +24,7 @@ export function keep<V>(map: Map<string, V>, key: string, value: V): void {
 export type ComponentsEnv = {
   conversation: string;
   directory: () => string;
-  actions: (plugin: RegistryPlugin) => UiActions;
+  actions: (plugin: RegistryPlugin, signal: AbortSignal) => UiActions;
   changed: () => void;
   problem: (plugin: string, text: string) => void;
 };
@@ -31,6 +32,8 @@ export type ComponentsEnv = {
 const schemaOf = (raw: Record<string, unknown>): z.ZodType => {
   try { return z.fromJSONSchema(raw); } catch { return z.unknown(); }
 };
+
+type ToolSignal = { plugin: string; hash: string; uuid: string | null; controller: AbortController };
 
 export class ChatComponents {
   private plugins = new Map<string, RegistryPlugin>();
@@ -48,6 +51,8 @@ export class ChatComponents {
   private key = "";
   private spent = 0;
   private skipped = false;
+  private readonly signals = new Map<string, ToolSignal>();
+  readonly tools = new UserTools();
   custom: CustomBoxes = noCustomBoxes;
   links: InlineLinks | null = null;
 
@@ -60,6 +65,7 @@ export class ChatComponents {
     this.key = key;
     this.plugins = new Map(withUi.map(plugin => [plugin.name, plugin]));
     this.schemes = this.claims(withUi);
+    this.stopWhere(signal => this.plugins.get(signal.plugin)?.hash !== signal.hash);
     this.ready.clear();
     this.schemas.clear();
     this.rebuild();
@@ -73,7 +79,20 @@ export class ChatComponents {
     queueMicrotask(() => { this.env.changed(); });
   }
 
+  keep(blocks: Block[]): void {
+    const kept = new Set(blocks.flatMap(block => block.kind === "piece" && block.piece.kind === "block" ? [block.piece.block.uuid] : []));
+    this.stopWhere(signal => signal.uuid !== null && !kept.has(signal.uuid));
+  }
+
+  cleared(): void { this.stopWhere(signal => signal.uuid === null); }
+
+  close(): void {
+    this.stopWhere(() => true);
+    this.tools.stop();
+  }
+
   fault(plugin: string): void {
+    this.stopWhere(signal => signal.plugin === plugin);
     if (!this.plugins.has(plugin)) return;
     this.ready.set(plugin, nothingLoaded());
     this.rebuild();
@@ -86,11 +105,40 @@ export class ChatComponents {
     const loaded = await this.load(plugin);
     const component: TabComponent | undefined = loaded?.tabs.get(id);
     if (component === undefined) return null;
-    return new MountedTab(`${name}\0${id}\0${plugin.hash}\0${crypto.randomUUID()}`, name, component, this.base(plugin), error => { this.env.problem(name, `tab ${id} ${error}`); });
+    const stop = new AbortController();
+    return new MountedTab(`${name}\0${id}\0${plugin.hash}\0${crypto.randomUUID()}`, name, component, this.base(plugin, stop.signal), error => { this.env.problem(name, `tab ${id} ${error}`); }, stop);
   }
 
-  private base(plugin: RegistryPlugin): { theme: ReturnType<typeof uiTheme>; actions: UiActions; plugin: { name: string; conversation: string; directory: string } } {
-    return { theme: uiTheme(), actions: this.env.actions(plugin), plugin: { name: plugin.name, conversation: this.env.conversation, directory: this.env.directory() } };
+  private stopWhere(test: (signal: ToolSignal) => boolean): void {
+    for (const [key, signal] of this.signals) {
+      if (!test(signal)) continue;
+      signal.controller.abort();
+      this.signals.delete(key);
+    }
+  }
+
+  private signalOf(plugin: RegistryPlugin, block: BlockEntry): AbortSignal {
+    return this.signal(`${plugin.name}\0${plugin.hash}\0${block.uuid}\0${String(Bun.hash(String(JSON.stringify(block.data))))}`, plugin, block.uuid);
+  }
+
+  private linkActions(plugin: RegistryPlugin): UiActions {
+    return this.base(plugin, this.signal(`${plugin.name}\0${plugin.hash}\0inline`, plugin, null)).actions;
+  }
+
+  private signal(key: string, plugin: RegistryPlugin, uuid: string | null): AbortSignal {
+    const known = this.signals.get(key);
+    if (known !== undefined) return known.controller.signal;
+    const made: ToolSignal = { plugin: plugin.name, hash: plugin.hash, uuid, controller: new AbortController() };
+    this.signals.set(key, made);
+    return made.controller.signal;
+  }
+
+  private look(plugin: RegistryPlugin): { theme: Theme; plugin: UiPlugin } {
+    return { theme: uiTheme(), plugin: { name: plugin.name, conversation: this.env.conversation, directory: this.env.directory() } };
+  }
+
+  private base(plugin: RegistryPlugin, signal: AbortSignal): { theme: Theme; actions: UiActions; plugin: UiPlugin } {
+    return { ...this.look(plugin), actions: orcaActions(this.env.actions(plugin, signal)) };
   }
 
   private async load(plugin: RegistryPlugin): Promise<Loaded | null> {
@@ -150,7 +198,7 @@ export class ChatComponents {
     const missed = this.missed;
     const text = this.inline(url, label);
     if (this.missed !== missed) return text;
-    keep(this.drawn, key, text);
+    keepNewest(this.drawn, key, text);
     return text;
   }
 
@@ -173,12 +221,11 @@ export class ChatComponents {
     if (component === undefined) return null;
     if (this.strikes.out(slot)) { this.missed += 1; return null; }
     if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); this.miss(slot); this.warnOut(plugin.name, slot, `inline ${scheme} links went over the ${String(FRAME_BOXES_MS)} ms frame budget`); return null; }
-    const { theme, plugin: about } = this.base(plugin);
-    const drawn = drawInline(component, { theme, plugin: about, label, target: url.slice(scheme.length + 1), url });
+    const drawn = drawInline(component, { ...this.look(plugin), label, target: url.slice(scheme.length + 1), url });
     this.spent += drawn.ms;
     if (!drawn.ok) { this.inlineFailed(plugin.name, slot, drawn.slow, `inline ${scheme} ${drawn.error}`); return null; }
     if (drawn.handlers.onClick === null && drawn.handlers.onHover === null) return drawn.text;
-    keep(this.handlers, url, { ...drawn.handlers, plugin, slot });
+    keepNewest(this.handlers, url, { ...drawn.handlers, plugin, slot });
     return `${inlineLinkOpen(url)}${drawn.text}${LINK_CLOSE}`;
   }
 
@@ -196,7 +243,7 @@ export class ChatComponents {
     const handler = this.handlers.get(url);
     const onClick = handler?.onClick ?? null;
     if (handler === undefined || onClick === null) return false;
-    const actions = this.env.actions(handler.plugin);
+    const actions = this.linkActions(handler.plugin);
     this.handle(handler, "click", () => { onClick(actions); });
     return true;
   }
@@ -205,12 +252,12 @@ export class ChatComponents {
     const handler = this.handlers.get(url);
     const onHover = handler?.onHover ?? null;
     if (handler === undefined || onHover === null) return;
-    const actions = this.env.actions(handler.plugin);
+    const actions = this.linkActions(handler.plugin);
     this.handle(handler, "hover", () => { onHover(text => { actions.note(text); }); });
   }
 
   private handle(handler: { plugin: RegistryPlugin; slot: string }, what: string, run: () => void): void {
-    const done = timed(run);
+    const done = timed(() => { asPlugin(handler.plugin.name, run); });
     const problem = !done.ok ? done.error : done.ms > INLINE_ACTION_MS ? late(done.ms, INLINE_ACTION_MS) : null;
     if (problem === null) return;
     this.strikes.add(handler.slot);
@@ -242,7 +289,7 @@ export class ChatComponents {
       mount: ctx => {
         if (this.slow.has(slot)) return null;
         if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); return null; }
-        const drawn = drawBox(component, { ...this.base(plugin), ctx, data: block.data, title: block.title, width });
+        const drawn = drawBox(component, { ...this.base(plugin, this.signalOf(plugin, block)), ctx, data: block.data, title: block.title, width });
         this.spent += drawn.ms;
         if (drawn.ok) return drawn.node;
         if (drawn.slow) this.slow.add(slot);
@@ -259,4 +306,21 @@ function inlineProblems(plugin: RegistryPlugin, loaded: Loaded): string[] {
     ...declared.filter(scheme => !loaded.inline.has(scheme)).map(scheme => `scheme ${scheme} has no components.inline.${scheme} in ${plugin.manifest.ui ?? "ui.ts"}; its links show their label`),
     ...[...loaded.inline.keys()].filter(scheme => !declared.includes(scheme)).map(scheme => `components.inline.${scheme} is not in plugin.json schemes, so it is never used`),
   ];
+}
+
+export class UserTools {
+  private controller = new AbortController();
+  private running = 0;
+
+  async run<T>(work: (stop: AbortSignal) => Promise<T>): Promise<T> {
+    this.running += 1;
+    try { return await work(this.controller.signal); } finally { this.running -= 1; }
+  }
+
+  stop(): boolean {
+    if (this.running === 0) return false;
+    this.controller.abort();
+    this.controller = new AbortController();
+    return true;
+  }
 }

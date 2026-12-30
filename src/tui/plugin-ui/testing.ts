@@ -50,7 +50,7 @@ export type TabProbe = {
 
 export async function openTabForTest(component: TabComponent, width: number, height: number, actions: UiActions): Promise<TabProbe> {
   const setup = await createTestRenderer({ width, height });
-  const tab = new MountedTab("test", "test", component, { theme: uiTheme(), actions, plugin: PLUGIN }, () => undefined);
+  const tab = new MountedTab("test", "test", component, { theme: uiTheme(), actions, plugin: PLUGIN }, () => undefined, new AbortController());
   const size = { width, height };
   const frame = async (): Promise<string> => {
     const node = tab.mount(setup.renderer, size.width, size.height);

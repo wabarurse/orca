@@ -170,15 +170,26 @@ export const components: Components<NotesContract> = {
   keeps it.
 - Limits are measured, not enforced: orca runs your code on the TUI's thread and checks the time after it returns,
   so a synchronous endless loop hangs orca and cannot be stopped. A throw that escapes (a rejected promise nobody
-  catches, a throwing timer or mouse handler) is traced to your folder by its stack: it is logged, your boxes go back
-  to their parts and your tab to its rows, and orca keeps running. Catch in your handlers all the same.
-- The TUI bundles ui.ts with its relative imports (`Bun.build`, `orca/*` kept external) into
-  `.runtime/ui/<name>-<hash>.js` and imports that file, so an updated plugin never mixes old and new modules and a
-  lazy `import("./x.ts")` inside ui.ts is part of the approved hash.
+  catches, a throwing timer or mouse handler, also of a string or number) is traced to your plugin: by the component,
+  key, timer or promise of yours it came from, by the renderable a mouse handler sits on, or by its stack. It is
+  logged, your boxes go back to their parts and your tab to its rows, and orca keeps running. One that cannot be
+  traced (for example a throw inside `queueMicrotask`, where Bun loses track) is logged as orca's in
+  `.runtime/tui.log`. A `dispose` that throws is logged too. Catch in your handlers
+  all the same.
+- The TUI bundles ui.ts with its relative imports (`Bun.build`, `orca/*` kept external) from the very bytes it hashed
+  into `.runtime/ui/<name>-<hash>-<build>.js` (with a `.sha256` it checks on every use) and imports that file, so an
+  updated plugin never mixes old and new modules and a lazy `import("./x.ts")` inside ui.ts is part of the approved
+  hash. ui.ts may import only `orca/*`, `node:` / Bun built-ins and files of its own folder: an import from
+  `node_modules` or outside the folder is not in the hash, so the ui is refused (its boxes show their parts). Bundles
+  unused for 7 days are deleted when another one is built.
 - `actions`: `command(name, args)` runs your declared command through the host (its `confirm` and `ui.*` dialogs
   show in the TUI); `tool(name, input)` runs one of your tools as the user the way an agent's call runs: every
   enabled plugin's `core/tool.before` first (a block refuses it, an ask shows a yes/no dialog, a host that does not
-  answer refuses it), then `core/tool.after`, with a `tool` span in `spans.jsonl`; `rows(tab)` / `details(tab, row)`
+  answer refuses it), then `core/tool.after`, with a `tool` span in `spans.jsonl`. The tool's `roles` must include
+  `orchestrator` (the user's role) and your plugin must still be on; the call is cancelled when your tab closes, your
+  box's block leaves the chat (not on a redraw or resize), the chat is cleared (a call from an inline link's
+  `onClick`), your plugin faults or is turned off, the chat closes, or
+  the user presses Esc in that chat; `rows(tab)` / `details(tab, row)`
   ask your `host.tab` provider, `data(scope)` is your data folder, `open(url)` opens an http(s)/mailto link,
   `note(text)` flashes a line.
 - `theme`: `text`, `muted`, `faint`, `accent`, `border`, `surface`, `tones` (normal, good, warn, bad, dim) as hex, and

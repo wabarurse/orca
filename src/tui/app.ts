@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { appendFile, mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { markSeen, saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
@@ -21,7 +21,7 @@ import type { PluginProblem } from "../core/plugins/loader";
 import type { RegistryPlugin } from "../core/host/plugin";
 import { hostRegistry, pluginCounts, tabDetails, tabRows } from "../core/host/remote";
 import { userTool } from "../core/host/user-tool";
-import { setFaultReport } from "./plugin-ui/faults";
+import { setFaultReport, type Fault } from "./plugin-ui/faults";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, pluginData, readBubble, setBubblePlugin, settleBubble } from "../core/bubbles";
 import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
@@ -36,7 +36,7 @@ import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
 import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
 import { loadUis, type BoundUi, type ToolViews } from "./plugins";
-import { ChatComponents } from "./plugin-ui/components";
+import { ChatComponents, type UserTools } from "./plugin-ui/components";
 import type { UiActions } from "./plugin-ui/api";
 import type { MountedTab } from "./plugin-ui/mount";
 import { blocks, composerRows, earlierItem, ItemCache, noBlockView, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
@@ -141,6 +141,7 @@ const AGAIN_MS = 2000;
 const PICK_ROWS = 8;
 const TAIL_BLOCKS = 60;
 const KEPT_CHATS = 8;
+const appendLog = (file: string, line: string): void => { mkdir(dirname(file), { recursive: true }).then(() => appendFile(file, line)).catch(() => undefined); };
 const EDITING_CHORDS = new Set(["d", "e", "j", "u", "w", "y", "z"]);
 
 export class App {
@@ -263,7 +264,7 @@ export class App {
     this.deps.terminal.onKey(key => { this.key(key).catch((error: unknown) => { this.failed(error); }); });
     this.deps.terminal.onResize(() => { this.draw(); });
     this.deps.terminal.onAction(action => { this.action(action); });
-    setFaultReport((plugin, error) => { this.fault(plugin, error); });
+    setFaultReport(fault => { this.fault(fault); });
     this.deps.terminal.open();
     this.timer = setInterval(() => { if (this.polling === null) this.poll().catch((error: unknown) => { this.failed(error); }); }, POLL_MS);
     this.frame = setInterval(() => { if (this.animating()) this.draw(); }, FRAME_MS);
@@ -279,6 +280,7 @@ export class App {
     if (this.frame !== null) clearInterval(this.frame);
     this.alerts.leave();
     setFaultReport(null);
+    for (const chat of this.chats.values()) chat.components.close();
     this.deps.terminal.close();
   }
 
@@ -287,8 +289,9 @@ export class App {
       lastText: "", lastCode: null, recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, views: null, blockView: noBlockView(), components: this.chatComponents(id), pluginSet: null, pluginsKey: "" };
     this.chats.delete(id);
     this.chats.set(id, chat);
-    for (const oldest of this.chats.keys()) {
+    for (const [oldest, dropped] of this.chats) {
       if (this.chats.size <= KEPT_CHATS) break;
+      dropped.components.close();
       this.chats.delete(oldest);
     }
     return chat;
@@ -296,13 +299,13 @@ export class App {
 
   private chatComponents(id: string): ChatComponents {
     const directory = (): string => this.current?.conversation.id === id ? this.current.conversation.directory : this.deps.directory;
-    const components: ChatComponents = new ChatComponents({ conversation: id, directory, actions: plugin => this.uiActions(id, plugin),
+    const components: ChatComponents = new ChatComponents({ conversation: id, directory, actions: (plugin, signal) => this.uiActions(id, plugin, signal, components.tools),
       changed: () => { if (this.current?.chat.components === components) { this.render(); this.draw(); } },
       problem: (plugin, text) => { this.uiProblem(id, plugin, text); } });
     return components;
   }
 
-  private uiActions(id: string, plugin: RegistryPlugin): UiActions {
+  private uiActions(id: string, plugin: RegistryPlugin, signal: AbortSignal, tools: UserTools): UiActions {
     const bound = (): BoundUi | undefined => this.uis.find(entry => entry.name === plugin.name);
     const directory = this.current?.conversation.id === id ? this.current.conversation.directory : this.deps.directory;
     const settle = async <T>(work: () => Promise<T>): Promise<Result<T>> => { try { return ok(await work()); } catch (error) { return fail(errorMessage(error)); } };
@@ -315,7 +318,7 @@ export class App {
         if (ran.ok) await this.deliverQueued();
         return ran.ok ? ok(null) : ran;
       },
-      tool: (name, input) => userTool(id, plugin, name, input, directory, question => this.ask({ kind: "confirm", question })),
+      tool: (name, input) => tools.run(stop => userTool({ conversation: id, plugin, tool: name, input, cwd: directory, confirm: question => this.ask({ kind: "confirm", question }), signal: AbortSignal.any([signal, stop]) })),
       rows: tab => settle(() => tabRows(id, plugin.name, tab)),
       details: (tab, row) => settle(() => tabDetails(id, plugin.name, tab, row)),
       data: async scope => pluginData(id, plugin.name, scope),
@@ -324,11 +327,15 @@ export class App {
     };
   }
 
-  private fault(plugin: string | null, error: string): void {
+  private fault({ plugin, error, detail }: Fault): void {
     const id = this.current?.conversation.id;
-    if (id === undefined) return;
-    this.uiProblem(id, plugin ?? "orca", `${plugin === null ? "unhandled rejection" : "uncaught error"}: ${error}`);
-    if (plugin === null) return;
+    if (plugin === null || id === undefined) {
+      const who = plugin ?? "orca";
+      appendLog(paths.tuiLog, `${new Date().toISOString()} ${who}: uncaught: ${detail}\n`);
+      this.flash(`${who}: ${error} (logged in ${paths.tuiLog})`, true);
+      return;
+    }
+    this.uiProblem(id, plugin, `uncaught error: ${error}`);
     this.current?.chat.components.fault(plugin);
     const view = this.page?.view ?? null;
     if (view !== null && view.plugin === plugin) { view.fail(`uncaught error: ${error}`); this.reloadPage(); }
@@ -342,7 +349,7 @@ export class App {
 
   private uiProblem(id: string, plugin: string, text: string): void {
     const line = `${new Date().toISOString()} ${plugin}: ${text}\n`;
-    mkdir(paths.logs(id), { recursive: true }).then(() => appendFile(join(paths.logs(id), "ui.log"), line)).catch(() => undefined);
+    appendLog(join(paths.logs(id), "ui.log"), line);
     const seen = `${id}\0${plugin}\0${text}`;
     if (this.uiProblems.has(seen) || this.current?.conversation.id !== id) return;
     this.uiProblems.add(seen);
@@ -510,11 +517,12 @@ export class App {
       const all = sinceClear(chat.transcript.all(), cleared);
       const list = pieces(all, agentNames(this.conversation.id));
       const next = blocks(list);
-      if (cleared !== chat.cleared) { chat.start = null; chat.cache.prune(next); }
+      if (cleared !== chat.cleared) { chat.start = null; chat.cache.prune(next); chat.components.cleared(); }
       const last = list.findLast(piece => piece.kind === "text");
       chat.lastText = last?.kind === "text" ? last.text : "";
       chat.lastCode = lastCodeBlock(list);
       chat.blocks = next;
+      chat.components.keep(next);
       chat.head = head;
       chat.cleared = cleared;
       chat.stale = false;
@@ -757,6 +765,12 @@ export class App {
 
   private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.draw(); }
 
+  private async escape(): Promise<void> {
+    if (this.signing !== null) this.signing.controller.abort();
+    else if (this.opened.components.tools.stop()) this.flash("stopped the plugin tool");
+    else await this.takeBack();
+  }
+
   private async key(key: Key): Promise<void> {
     keyLog(`app ${keyLogRedacted() ? JSON.stringify({ name: key.name }) : JSON.stringify(key)} modal=${this.modal?.kind ?? "none"} page=${String(this.page !== null)}`);
     if (key.ctrl === true && key.name === "c") { await this.interrupt(); return; }
@@ -769,7 +783,7 @@ export class App {
     if (handled) { this.draw(); return; }
     switch (key.name) {
       case "tab": await this.submit(this.busy ? "follow" : "steer"); break;
-      case "escape": if (this.signing !== null) this.signing.controller.abort(); else await this.takeBack(); break;
+      case "escape": await this.escape(); break;
       case "pageup": case "wheelup": this.deps.terminal.scroll(key.name === "pageup" ? "page-up" : "up"); break;
       case "pagedown": case "wheeldown": this.deps.terminal.scroll(key.name === "pagedown" ? "page-down" : "down"); break;
       default: break;

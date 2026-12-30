@@ -2,6 +2,7 @@ import { RGBA, TextAttributes, type TextChunk } from "@opentui/core";
 import { z } from "zod";
 import { fit, noColour, plainText, RESET } from "../components";
 import type { InlineComponent, InlineProps, InlineView } from "./api";
+import { asPlugin } from "./faults";
 import { late, timed } from "./mount";
 
 export const INLINE_RENDER_MS = 20;
@@ -53,7 +54,7 @@ export function inlineText(spans: (string | TextChunk)[], colour: boolean): stri
 }
 
 export function drawInline(component: InlineComponent, props: InlineProps): DrawnInline {
-  const drawn = timed(() => component(props));
+  const drawn = timed(() => asPlugin(props.plugin.name, () => component(props)));
   if (!drawn.ok) return { ok: false, error: drawn.error, slow: false, ms: drawn.ms };
   if (drawn.ms > INLINE_RENDER_MS) return { ok: false, error: late(drawn.ms, INLINE_RENDER_MS), slow: true, ms: drawn.ms };
   const view = View.safeParse(drawn.value);

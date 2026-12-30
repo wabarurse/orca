@@ -23,12 +23,17 @@ Rules:
   `orca2/plugin/testing` stay registered there as deprecated aliases for plugins written for orca2). What a plugin
   needs from the core is exported there. A plugin.json `ui` file (`ui.ts`) is the one exception to "the host is the
   only importer": only the TUI imports it (`src/tui/plugin-ui/`: lazily, after checking the folder still has the
-  approved hash the host loaded, bundled with `Bun.build` into `.runtime/ui/<name>-<hash>.js`), through `orca/ui` (`src/tui/plugin-ui/api.ts`, OpenTUI renderables re-exported from
+  approved hash the host loaded, bundled with `Bun.build` from the hashed bytes into `.runtime/ui/<name>-<hash>-<build>.js` with a `.sha256` checked on
+  every use; imports outside the folder or from node_modules are refused; bundles unused for 7 days go on the next build), through `orca/ui` (`src/tui/plugin-ui/api.ts`, OpenTUI renderables re-exported from
   the TUI's own copy, registered by `src/tui/plugin-ui/modules.ts`; `orca/ui/testing` for plugin tests). It exports
   `components: { boxes, tabs, inline }`; a box whose component is missing, failing or slow falls back to its saved parts, a tab
   to its `host.tab` rows, an inline link (a markdown link in a reply whose scheme the plugin claims in plugin.json
-  `schemes`, drawn by `src/tui/plugin-ui/inline.ts` while the markdown renders) to its label; a throw that escapes it (traced by stack, `src/tui/plugin-ui/faults.ts`) is logged instead of
-  ending the TUI. `actions.tool` runs through the same dispatch as an agent's call (`src/core/host/user-tool.ts`:
+  `schemes`, drawn by `src/tui/plugin-ui/inline.ts` while the markdown renders) to its label; a throw that escapes it (traced by the plugin callback it came from through an AsyncLocalStorage,
+  the renderable a mouse handler sits on, or the stack; `src/tui/plugin-ui/faults.ts`) is logged instead of ending
+  the TUI, and one of no known plugin goes to `.runtime/tui.log` as orca's. Known gaps (Bun/OpenTUI, no crash either way): Bun drops
+  the context in `queueMicrotask`, so a throw there is logged as orca's; OpenTUI timers that bypass the renderer's
+  `clock` (clipboard poll, scrollbox arrow repeat, tree-sitter init), first started inside a plugin call, keep that
+  plugin's context, so a core error thrown from them is blamed on the plugin. `actions.tool` runs through the same dispatch as an agent's call (`src/core/host/user-tool.ts`:
   tool.before/after hooks, a span). Agents, the daemon, the host, `-p` and the CLI never import it.
 - Keep tool descriptions and role prompts stable (the prompt cache depends on them); plugin prompt lines too.
 - The system prompt is rebuilt on every request (`src/core/system-prompt.ts`): the built-in role prompt

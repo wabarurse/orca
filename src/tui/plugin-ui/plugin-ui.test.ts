@@ -1,9 +1,11 @@
 import { afterAll, describe, expect, setSystemTime, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createTestRenderer } from "@opentui/core/testing";
-import { loadConfig, paths, saveConfig } from "../../config";
+import { BUILD_ID, loadConfig, paths, saveConfig, type Result } from "../../config";
+import type { RegistryPlugin } from "../../core/host/plugin";
 import { createConversation, type Conversation } from "../../core/conversations";
 import { drainEvents } from "../../core/events";
 import { stopHost } from "../../core/host/client";
@@ -20,9 +22,13 @@ import { BoxRenderable, TextAttributes, TextRenderable } from "@opentui/core";
 import { parseManifest } from "../../core/host/manifest";
 import { z } from "zod";
 import { userTool } from "../../core/host/user-tool";
-import type { BoxComponent, TabComponent } from "./api";
-import { keep, MEMO_LINKS } from "./components";
+import type { BoxComponent, TabComponent, TabProps } from "./api";
+import { faultPlugin, watchUiFolder } from "./faults";
+import { approvedUi, bundleUi, UI_KEEP_MS } from "./load";
+import { MountedTab, uiTheme } from "./mount";
+import { ChatComponents, keepNewest, MEMO_LINKS } from "./components";
 import { Strikes } from "./inline";
+import type { BlockEntry } from "../../core/types";
 import { drawBoxForTest, fakeActions, openTabForTest, type TabProbe } from "./testing";
 
 const FIXTURE = resolve(import.meta.dir, "../../test/plugins/example-host");
@@ -102,6 +108,55 @@ function guard(name: string, text: string, answer: string): void {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "plugin.json"), JSON.stringify({ name, description: name, main: "main.ts", contributes: { hooks: [{ event: "core/tool.before", tools: ["note"], roles: null }] } }));
   writeFileSync(join(dir, "main.ts"), `export const activate = async host => { host.on("core/tool.before", async ({ input }) => input.text === ${JSON.stringify(text)} ? ${answer} : { action: "allow" }); };\n`);
+}
+
+class Board {
+  node: BoxRenderable;
+  hint = "";
+  resize = null;
+  refresh = null;
+  disposed = 0;
+  constructor(ctx: TabProps["ctx"], readonly fails: boolean) { this.node = new BoxRenderable(ctx, { width: 30, height: 6 }); }
+  key(): boolean { return false; }
+  dispose(): void { this.disposed += 1; if (this.fails) throw new Error("dispose boom"); }
+}
+
+async function examplePlugin(conversation: string): Promise<RegistryPlugin> {
+  const registry = await hostRegistry(conversation);
+  if (!registry.ok) throw new Error(registry.error);
+  const found = registry.data.plugins.find(p => p.name === "example-host");
+  if (found === undefined) throw new Error("no example-host");
+  return found;
+}
+
+async function bundleOf(conversation: string): Promise<Result<string>> {
+  const plugin = await examplePlugin(conversation);
+  const path = await approvedUi(plugin);
+  return path.ok ? bundleUi(plugin, path.data) : path;
+}
+
+const noteAs = async (conversation: Conversation, text: string, signal: AbortSignal): Promise<Result<string>> =>
+  userTool({ conversation: conversation.id, plugin: await examplePlugin(conversation.id), tool: "note", input: { action: "add", text }, cwd: conversation.directory, confirm: async () => true, signal });
+
+const entry = (uuid: string): BlockEntry => ({ type: "block", uuid, parent: null, ts: "", id: uuid, plugin: "example-host", kind: "example-host/noted", title: null, data: { id: "n1", text: "t", by: "user", total: 1 }, model: null, parts: null });
+
+async function mountOnce(components: ChatComponents, signals: AbortSignal[], ctx: TabProps["ctx"], block: BlockEntry, width: number): Promise<AbortSignal> {
+  for (let waited = 0; waited < 4000 && components.custom(block, width) === null; waited += 25) await Bun.sleep(25);
+  const node = components.custom(block, width)?.mount(ctx) ?? null;
+  if (node === null) throw new Error("the box did not mount");
+  node.destroyRecursively();
+  const signal = signals.at(-1);
+  if (signal === undefined) throw new Error("no signal");
+  return signal;
+}
+
+async function slowGuard(): Promise<void> {
+  const slow = join(paths.plugins, "guard-slow");
+  mkdirSync(slow, { recursive: true });
+  writeFileSync(join(slow, "plugin.json"), JSON.stringify({ name: "guard-slow", description: "slow", main: "main.ts", contributes: { hooks: [{ event: "core/tool.before", tools: ["note"], roles: null }] } }));
+  writeFileSync(join(slow, "main.ts"), `export const activate = async host => { host.on("core/tool.before", async () => { await Bun.sleep(1500); return { action: "allow" }; }); };\n`);
+  const config = await loadConfig();
+  await saveConfig({ plugins: [...config.plugins, "guard-slow"], approved: [...config.approved, `guard-slow@${await pluginHash(slow)}`] });
 }
 
 const uiLog = (conversation: string): string => { try { return readFileSync(join(paths.logs(conversation), "ui.log"), "utf8"); } catch { return ""; } };
@@ -212,6 +267,20 @@ describe("plugin ui tabs", () => {
     expect(next).not.toContain("notes board");
     await c.close();
   }, 30_000);
+
+  test("a tab's dispose runs with its view as this, and a dispose that throws is reported", async () => {
+    const setup = await createTestRenderer({ width: 30, height: 6 });
+    const cases: [boolean, string[]][] = [[false, []], [true, ["dispose threw: dispose boom"]]];
+    for (const [fails, expected] of cases) {
+      const reported: string[] = [];
+      const views: Board[] = [];
+      const tab = new MountedTab("t", "test", ({ ctx }) => { const view = new Board(ctx, fails); views.push(view); return view; }, { theme: uiTheme(), actions: fakeActions().actions, plugin: { name: "test", conversation: "c", directory: "/tmp" } }, error => { reported.push(error); }, new AbortController());
+      expect(tab.mount(setup.renderer, 30, 6)).not.toBeNull();
+      tab.dispose();
+      expect([views.map(view => view.disposed), reported]).toEqual([[1], expected]);
+    }
+    await setup.dispose();
+  });
 
   test("a tab whose key, refresh or resize throws or is slow falls back, and a box's dispose runs when the box goes", async () => {
     const cases: [Poke, string][] = [["key throws", "key threw: key throws boom"], ["key slow", "key took"], ["resize throws", "resize threw"], ["refresh slow", "refresh took"]];
@@ -422,8 +491,8 @@ describe("plugin inline links", () => {
 
   test("the drawn-link and click-handler maps keep the newest entries up to their cap", () => {
     const map = new Map<string, number>();
-    for (let i = 0; i < MEMO_LINKS + 5; i++) keep(map, `k${String(i)}`, i);
-    keep(map, "k10", -1);
+    for (let i = 0; i < MEMO_LINKS + 5; i++) keepNewest(map, `k${String(i)}`, i);
+    keepNewest(map, "k10", -1);
     expect([map.size, map.has("k4"), map.has("k5"), map.get("k10"), [...map.keys()].at(-1)]).toEqual([MEMO_LINKS, false, true, -1, "k10"]);
   });
 
@@ -489,7 +558,7 @@ describe("what plugin ui never breaks", () => {
     const plugin = registry.data.plugins.find(p => p.name === "example-host");
     if (plugin === undefined) throw new Error("no example-host");
     const asked: string[] = [];
-    const run = (text: string, yes: boolean) => userTool(conversation.id, plugin, "note", { action: "add", text }, conversation.directory, async question => { asked.push(question); return yes; });
+    const run = (text: string, yes: boolean) => userTool({ conversation: conversation.id, plugin, tool: "note", input: { action: "add", text }, cwd: conversation.directory, confirm: async question => { asked.push(question); return yes; }, signal: new AbortController().signal });
     expect(await run("secret", true)).toEqual({ ok: false, error: "blocked by plugin guard-block: no secrets" });
     const declined = await run("ask me", false);
     expect(declined.ok ? "" : declined.error).toContain("the user declined (plugin guard-ask asked: note it?)");
@@ -505,18 +574,203 @@ describe("what plugin ui never breaks", () => {
 
 });
 
-describe("a throw that escapes ui.ts", () => {
-  const faults: [string, string][] = [["async", "async boom"], ["timer", "timer boom"], ["mouse", "mouse boom"]];
-  for (const [mode, error] of faults) {
-    test(`a ${mode} throw from ui.ts is logged and the tab falls back to its rows; the TUI keeps running`, async () => {
-      const home = mkdtempSync(join(tmpdir(), "orca-ui-faults-home-"));
-      const proc = Bun.spawn([process.execPath, resolve(import.meta.dir, "../../test/ui-faults.ts"), mode], { env: { ...process.env, ORCA_HOME: home }, stdout: "pipe", stderr: "pipe" });
-      const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-      expect(code).toBe(0);
-      const shown = z.object({ board: z.boolean(), fallback: z.boolean(), log: z.string() }).parse(JSON.parse(out.trim().split("\n").at(-1) ?? "{}"));
-      expect([shown.board, shown.fallback]).toEqual([true, true]);
-      expect(shown.log).toContain(`example-host: uncaught error: ${error}`);
-      rmSync(home, { recursive: true, force: true });
+describe("what a ui's tools and bundles may do", () => {
+  test("a tool run from ui.ts is refused when its roles leave out the user's or its plugin was turned off, and is cancelled by its signal", async () => {
+    registerBuiltins([]);
+    await install(null, json => json.replace(`"roles": ["orchestrator", "worker"]`, `"roles": ["worker"]`));
+    const conversation = await createConversation(mkdtempSync(join(tmpdir(), "orca-ui-tool-limits-")), "limits");
+    expect(await noteAs(conversation, "x", new AbortController().signal)).toEqual({ ok: false, error: "note was not run: plugin example-host offers it to worker only, and the user acts as orchestrator" });
+    await stopHost(conversation.id);
+    await install(null);
+    await slowGuard();
+    expect(await noteAs(conversation, "late", AbortSignal.timeout(300))).toEqual({ ok: false, error: "note was cancelled" });
+    const bubble = await ensureBubble(conversation.id);
+    if (!bubble.ok) throw new Error(bubble.error);
+    expect((await setBubblePlugin(bubble.data.id, "example-host", "off")).ok).toBe(true);
+    expect(await noteAs(conversation, "off", new AbortController().signal)).toEqual({ ok: false, error: "note was not run: plugin example-host is not enabled in this chat" });
+    expect((await setBubblePlugin(bubble.data.id, "example-host", "on")).ok).toBe(true);
+    await Bun.sleep(1600);
+    expect((await tabRows(conversation.id, "example-host", "notes")).map(row => row.name)).toEqual([]);
+    await stopHost(conversation.id);
+    await saveConfig({ plugins: ["example-host"] });
+  }, 60_000);
+
+  test("Esc in the chat stops a tool a box started, and the box hears it was cancelled", async () => {
+    registerBuiltins([]);
+    await install(`import { TextRenderable } from "orca/ui";\nlet asked = false;\nexport const components = { boxes: { "example-host/noted": ({ ctx, actions }) => {\n  if (!asked) { asked = true; void actions.tool("note", { action: "add", text: "from box" }).then(r => { actions.note(r.ok ? r.data : r.error); }); }\n  return new TextRenderable(ctx, { content: "box drawn" });\n} }, tabs: {} };\n`);
+    await slowGuard();
+    const c = await chat();
+    await c.note("first");
+    expect(await c.until("box drawn")).toContain("box drawn");
+    await c.press({ name: "escape" });
+    expect(await c.until("example-host: note was cancelled")).toContain("example-host: note was cancelled");
+    await Bun.sleep(1600);
+    expect((await tabRows(c.conversation.id, "example-host", "notes")).map(row => row.name)).toEqual(["first"]);
+    await c.close();
+    await saveConfig({ plugins: ["example-host"] });
+  }, 60_000);
+
+  test("a resize while a box's tool runs leaves the tool running", async () => {
+    registerBuiltins([]);
+    await install(`import { TextRenderable } from "orca/ui";\nlet asked = false;\nexport const components = { boxes: { "example-host/noted": ({ ctx, actions }) => {\n  if (!asked) { asked = true; void actions.tool("note", { action: "add", text: "from box" }).then(r => { actions.note(r.ok ? "TOOL OK " + r.data : "TOOL " + r.error); }); }\n  return new TextRenderable(ctx, { content: "box drawn" });\n} }, tabs: {} };\n`);
+    await slowGuard();
+    const c = await chat();
+    await c.note("first");
+    expect(await c.until("box drawn")).toContain("box drawn");
+    c.resize(60, 26);
+    expect(await c.until("TOOL", 6000)).toContain("example-host: TOOL OK noted n2");
+    await c.close();
+    await saveConfig({ plugins: ["example-host"] });
+  }, 60_000);
+
+});
+
+async function clickedLink(): Promise<Chat> {
+  registerBuiltins([]);
+  await install(`export const components = { boxes: {}, tabs: {}, inline: { note: ({ label }) => ({ spans: ["◆", label], onHover: null, onClick: actions => {\n  actions.note("asked");\n  void actions.tool("note", { action: "add", text: "from link" }).then(r => { actions.note(r.ok ? "TOOL OK " + r.data : "TOOL " + r.error); });\n} }) } };\n`);
+  await slowGuard();
+  const c = await chat();
+  await openTranscript(paths.transcript(c.conversation.id, "orchestrator")).append({ type: "message", inbox: [], message: { role: "assistant", content: "see [press](note:n1) now" } });
+  await c.app.refresh();
+  const lines = (await c.until("see ◆press now")).split("\n");
+  const y = lines.findIndex(line => line.includes("see ◆press"));
+  await c.mouse.click((lines[y] ?? "").indexOf("press"), y);
+  expect(await c.until("example-host: asked")).toContain("example-host: asked");
+  return c;
+}
+
+describe("a tool started from an inline link", () => {
+  const cases: [string, (c: Chat) => Promise<void> | void, string, string[]][] = [
+    ["survives a resize", c => { c.resize(60, 26); }, "example-host: TOOL OK noted n1", ["from link"]],
+    ["is cancelled by Esc", c => c.press({ name: "escape" }), "example-host: TOOL note was cancelled", []],
+    ["is cancelled by /clear-chat", async c => { for (const text of "/clear-chat") await c.press({ name: "char", text }); await c.press({ name: "enter" }); }, "example-host: TOOL note was cancelled", []],
+  ];
+  for (const [name, act, said, notes] of cases) {
+    test(name, async () => {
+      const c = await clickedLink();
+      await act(c);
+      expect(await c.until("TOOL", 6000)).toContain(said);
+      await Bun.sleep(1600);
+      expect((await tabRows(c.conversation.id, "example-host", "notes")).map(row => row.name)).toEqual(notes);
+      await c.close();
+      await saveConfig({ plugins: ["example-host"] });
     }, 60_000);
   }
+});
+
+describe("what a ui's boxes keep and how it is bundled", () => {
+  test("a box keeps one tool signal per block across a resize and an evict-and-remount, aborted only when the block leaves, the plugin faults or goes, or the chat closes", async () => {
+    registerBuiltins([]);
+    await install(`import { TextRenderable } from "orca/ui";\nexport const components = { boxes: { "example-host/noted": ({ ctx }) => new TextRenderable(ctx, { content: "box" }) }, tabs: {} };\n`);
+    const conversation = await createConversation(mkdtempSync(join(tmpdir(), "orca-ui-signals-")), "signals");
+    const plugin = await examplePlugin(conversation.id);
+    const signals: AbortSignal[] = [];
+    const components = new ChatComponents({ conversation: conversation.id, directory: () => conversation.directory, actions: (_plugin, signal) => { signals.push(signal); return fakeActions().actions; }, changed: () => undefined, problem: () => undefined });
+    components.use([plugin]);
+    const setup = await createTestRenderer({ width: 80, height: 20 });
+    const mounted = (block: BlockEntry, width: number): Promise<AbortSignal> => mountOnce(components, signals, setup.renderer, block, width);
+    const kept = entry("b1");
+    const first = await mounted(kept, 40);
+    expect([await mounted(kept, 60), await mounted(kept, 60)].map(signal => signal === first)).toEqual([true, true]);
+    components.keep([{ kind: "piece", key: "b1", piece: { kind: "block", block: kept } }]);
+    expect(first.aborted).toBe(false);
+    components.keep([]);
+    expect(first.aborted).toBe(true);
+    const ends: [string, () => void][] = [["plugin gone", () => { components.use([]); }], ["chat closed", () => { components.close(); }], ["fault", () => { components.fault("example-host"); }]];
+    const aborted: string[] = [];
+    for (const [what, end] of ends) {
+      components.use([plugin]);
+      const signal = await mounted(entry(what), 40);
+      end();
+      if (signal.aborted) aborted.push(what);
+    }
+    expect(aborted).toEqual(ends.map(([what]) => what));
+    await setup.dispose();
+    await stopHost(conversation.id);
+  }, 60_000);
+
+  test("a ui bundle is keyed by the plugin hash and the orca build, rebuilt when its bytes no longer match its digest, bundles unused for a week are swept, and imports from outside the plugin folder are refused", async () => {
+    registerBuiltins([]);
+    const dest = await install(null);
+    const conversation = await createConversation(mkdtempSync(join(tmpdir(), "orca-ui-bundle-")), "bundle");
+    const folder = join(paths.runtime, "ui");
+    const first = await bundleOf(conversation.id);
+    if (!first.ok) throw new Error(first.error);
+    const plugin = await examplePlugin(conversation.id);
+    expect(first.data).toBe(join(folder, `example-host-${plugin.hash}-${createHash("sha256").update(BUILD_ID).digest("hex").slice(0, 12)}.js`));
+    const built = readFileSync(first.data, "utf8");
+    expect(readFileSync(`${first.data}.sha256`, "utf8")).toBe(createHash("sha256").update(built).digest("hex"));
+    const week = Date.now() / 1000 - UI_KEEP_MS / 1000 - 3600;
+    writeFileSync(join(folder, "gone-0000-old.js"), "old");
+    utimesSync(join(folder, "gone-0000-old.js"), week, week);
+    writeFileSync(join(folder, "kept-1111-new.js"), "new");
+    writeFileSync(first.data, "export const components = { boxes: {}, tabs: {} };\n");
+    expect(await bundleOf(conversation.id)).toEqual(first);
+    expect(readFileSync(first.data, "utf8")).toBe(built);
+    expect([existsSync(join(folder, "gone-0000-old.js")), existsSync(join(folder, "kept-1111-new.js"))]).toEqual([false, true]);
+    await stopHost(conversation.id);
+    const outside = join(realpathSync(mkdtempSync(join(tmpdir(), "orca-ui-outside-"))), "shared.ts");
+    writeFileSync(outside, "export const shared = 1;\n");
+    writeFileSync(join(dest, "ui.ts"), `import { shared } from ${JSON.stringify(outside)};\n${readFileSync(join(FIXTURE, "ui.ts"), "utf8")}\nexport const used = shared;\n`);
+    await saveConfig({ approved: [`example-host@${await pluginHash(dest)}`] });
+    const refused = await bundleOf(conversation.id);
+    expect(refused.ok ? "" : refused.error).toContain(`ui.ts imports ${outside}, which the plugin hash leaves out; a ui may import only orca/*, node: modules and files of its own folder (no node_modules or dotfiles)`);
+    await stopHost(conversation.id);
+  }, 60_000);
+});
+
+describe("a throw that escapes ui.ts", () => {
+  const Shown = z.object({ board: z.boolean(), fallback: z.boolean(), log: z.string(), global: z.string(), flash: z.boolean() });
+  const faulty = async (mode: string): Promise<z.infer<typeof Shown>> => {
+    const home = mkdtempSync(join(tmpdir(), "orca-ui-faults-home-"));
+    const proc = Bun.spawn([process.execPath, resolve(import.meta.dir, "../../test/ui-faults.ts"), mode], { env: { ...process.env, ORCA_HOME: home }, stdout: "pipe", stderr: "pipe" });
+    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    rmSync(home, { recursive: true, force: true });
+    expect(code).toBe(0);
+    return Shown.parse(JSON.parse(out.trim().split("\n").at(-1) ?? "{}"));
+  };
+  const faults: [string, string][] = [["async", "async boom"], ["timer", "timer boom"], ["mouse", "mouse boom"], ["timer-string", "timer boom string"], ["reject-number", "7"], ["mouse-string", "mouse boom string"]];
+  for (const [mode, error] of faults) {
+    test(`a ${mode} throw from ui.ts is logged and the tab falls back to its rows; the TUI keeps running`, async () => {
+      const shown = await faulty(mode);
+      expect([shown.board, shown.fallback]).toEqual([true, true]);
+      expect(shown.log).toContain(`example-host: uncaught error: ${error}\n`);
+    }, 60_000);
+  }
+
+  const links: [string, string, boolean][] = [["link-sync", "inline click threw: link sync boom", false], ["link-async", "uncaught error: link async boom", true], ["link-timer", "uncaught error: link timer boom", true]];
+  for (const [mode, logged, label] of links) {
+    test(`a ${mode} throw from an inline link's onClick is blamed on its plugin and the TUI keeps running`, async () => {
+      const shown = await faulty(mode);
+      expect([shown.board, shown.fallback, shown.flash]).toEqual([true, label, true]);
+      expect(shown.log).toContain(`example-host: ${logged}`);
+      expect(shown.global).toBe("");
+    }, 60_000);
+  }
+
+  test("a rejection of orca's own code is labelled orca, its stack goes to the global tui.log and not the chat's ui.log, and the TUI keeps running", async () => {
+    const shown = await faulty("orca");
+    expect([shown.board, shown.flash]).toEqual([true, true]);
+    expect(shown.log).toBe("");
+    expect(shown.global).toMatch(/ orca: uncaught: Error: core boom\n\s+at /);
+  }, 60_000);
+});
+
+describe("blaming a stack", () => {
+  test("a frame in the bundle file is blamed on its plugin without a sourcemap, and a deep stack keeps the plugin's frame", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "orca-ui-blame-")));
+    const foreign = join(root, "foreign.js"), bundle = join(root, "ui", "blamed-abc.js");
+    mkdirSync(join(root, "ui"));
+    writeFileSync(foreign, "export const deep = n => { if (n === 0) throw new Error(\"deep boom\"); return deep(n - 1) + 1; };\n");
+    writeFileSync(bundle, `import { deep } from ${JSON.stringify(foreign)};\nexport const boom = () => { const depth = deep(40); return depth; };\n`);
+    watchUiFolder("blamed", join(root, "plugin"), bundle);
+    const module: unknown = await import(bundle);
+    const boom = typeof module === "object" && module !== null && "boom" in module && typeof module.boom === "function" ? module.boom : null;
+    if (boom === null) throw new Error("no boom");
+    let thrown: unknown = null;
+    try { Reflect.apply(boom, null, []); } catch (error) { thrown = error; }
+    expect(faultPlugin(thrown, null)).toBe("blamed");
+    expect(faultPlugin(new Error("elsewhere"), null)).toBeNull();
+    rmSync(root, { recursive: true, force: true });
+  });
 });
