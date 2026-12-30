@@ -16,7 +16,7 @@ const BSD = { ppid: 16, uid: 20, pgid: 100, terminal: 108, seconds: 120, micros:
 const FOOTPRINT_AT = 72, RUSAGE_BYTES = 512;
 const CTL_KERN = 1, KERN_PROCARGS2 = 49, ARGS_BYTES = 1024 * 1024, MAX_PIDS = 16_384;
 const HOST_VM_INFO64 = 4, VM_WORDS = 100;
-const VM = { free: 0, wired: 12, purgeable: 88, compressor: 128, external: 136, stored: 144 };
+const VM = { free: 0, wired: 12, purgeable: 88, speculative: 92, compressor: 128, external: 136, stored: 144 };
 
 type Bytes = Buffer<ArrayBuffer>;
 
@@ -54,7 +54,7 @@ function memoryReader(c: Lib): System["reading"] {
   return (): Reading | null => {
     const vm = Buffer.alloc(VM_WORDS * 4);
     if (total === null || page === null || c.host_statistics64(host, HOST_VM_INFO64, ptr(vm), ptr(new Uint32Array([VM_WORDS]))) !== 0) return null;
-    const available = (vm.readUInt32LE(VM.free) + vm.readUInt32LE(VM.external) + vm.readUInt32LE(VM.purgeable)) * page;
+    const available = (vm.readUInt32LE(VM.free) - vm.readUInt32LE(VM.speculative) + vm.readUInt32LE(VM.external) + vm.readUInt32LE(VM.purgeable)) * page;
     const saved = (Number(vm.readBigUInt64LE(VM.stored)) - vm.readUInt32LE(VM.compressor)) * page;
     return { total, available, headroom: available - saved, pressure: pressureOf(sysctlNumber(c, "kern.memorystatus_vm_pressure_level")) };
   };
@@ -107,5 +107,5 @@ class ProcessTable {
 export function darwinSystem(): System {
   const c = dlopen("/usr/lib/libSystem.B.dylib", symbols).symbols;
   const table = new ProcessTable(c);
-  return { reading: memoryReader(c), startOf: pid => table.startOf(pid), processes: () => table.all() };
+  return { reading: memoryReader(c), startOf: pid => table.startOf(pid), processes: () => table.all(), clockOf: started => started / 1000 };
 }

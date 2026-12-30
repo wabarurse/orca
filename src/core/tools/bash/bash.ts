@@ -2,12 +2,13 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { loadConfig, paths } from "../../../config";
 import { DATA_SENTENCE } from "../../bubbles";
-import { commandEnv, heldText, HOLD_MS, waitWhileHeld } from "../../guard/gate";
+import { commandEnv, currentCommand, heldText, HOLD_MS, waitWhileHeld } from "../../guard/gate";
 import { commandStarted, heldBack, stopReason } from "../../guard/registry";
 import { ToolRefusal, type Tool } from "../registry";
 import { refusal } from "./guard";
 import { artifactsPath } from "../path";
 import { hint } from "./hints";
+import { alwaysRuns } from "./cleanup";
 import { readOnly } from "./readonly";
 import { pathWithRipgrep } from "./ripgrep";
 
@@ -39,9 +40,6 @@ export function agentEnv(conversation: string, agent: string, data: string): Rec
   return { ...env, PATH: pathWithRipgrep(env.PATH ?? ""), ORCA_DATA: data, ORCA_CONVERSATION: conversation, ORCA_AGENT: agent, ORCA_ARTIFACTS: artifactsPath(conversation, agent) };
 }
 
-const KILL = /^\s*kill(?:\s+-\w+)?(?:\s+-?\d+)+\s*$/;
-const alwaysRuns = (command: string): boolean => readOnly(command) || KILL.test(command);
-
 async function untilReleased(command: string, signal: AbortSignal): Promise<void> {
   const held = alwaysRuns(command) ? null : await waitWhileHeld(signal, HOLD_MS);
   if (held !== null) throw new ToolRefusal("memory-guard", heldText(`this command (it waited ${String(HOLD_MS / 1000)} s)`, held));
@@ -49,13 +47,14 @@ async function untilReleased(command: string, signal: AbortSignal): Promise<void
 
 function stopNotes(id: string): string[] {
   const why = stopReason(id);
-  return why === null ? [] : [`[stopped by orca's memory guard: ${why}. Do not run it again as it was; use less memory]`];
+  return why === null ? [] : [`[stopped by orca's guard: ${why}. Do not run it again as it was; find out why and do less at once]`];
 }
 
 export function pluginAgentEnv(conversation: string, agent: string, data: string): Record<string, string> {
-  const held = heldBack();
+  const command = currentCommand();
+  const held = command !== null && alwaysRuns(command) ? null : heldBack();
   if (held !== null) throw new Error(heldText("this command", held));
-  return { ...agentEnv(conversation, agent, data), ...commandEnv({ conversation, agent, label: "started by a plugin tool", tool: "plugin" }).env };
+  return { ...agentEnv(conversation, agent, data), ...commandEnv({ conversation, agent, label: command ?? "started by a plugin tool", tool: "plugin" }).env };
 }
 
 export const bash: Tool = {

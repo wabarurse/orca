@@ -12,6 +12,7 @@ import { ensureHost } from "../host/client";
 import { defineBackground, definePlugin, noHooks, registerBuiltins } from "../plugins";
 import type { Launch } from "../plugins/types";
 import { CHAIN_ENV, CHAIN_WINDOW_MS, nextChain } from "./chain";
+import { refuse } from "./refusal";
 import { readRun } from "./runs";
 import { runtimeFor } from "./runtime";
 import { selfCommand, type Entry } from "./self";
@@ -66,6 +67,15 @@ test("a launch chain counts the last minutes only: agents that pull every few mi
   expect({ pulls: paced(500, 60_000), loop: paced(500, 1000), loaded: paced(500, 20_000) }).toEqual({ pulls: 500, loop: 8, loaded: 8 });
   expect(cases.map(([chain]) => { const next = nextChain(chain, 3, now); return next.ok ? next.data : null; })).toEqual(cases.map(([, next]) => next));
 });
+
+async function markOld(conversation: string, pid: number): Promise<void> {
+  const at = new Date().toISOString();
+  mkdirSync(lockPath(conversation), { recursive: true });
+  writeFileSync(join(lockPath(conversation), "owner.json"), JSON.stringify({ pid, since: at, project: conversation }));
+  await writeStatus(conversation, { pid, run: "old", build: "old", antigravity: false, antigravityRevision: 0, state: "idle", since: at, turns: 0, error: null, contextTokens: null, phase: null, plugins: {} });
+}
+
+const standIn = () => Bun.spawn(["sleep", "60"], { stdout: "ignore", stderr: "ignore" });
 
 describe("starting the daemon, the plugin host and agents", () => {
   const home = tempHome("launch-limits");
@@ -125,23 +135,32 @@ describe("starting the daemon, the plugin host and agents", () => {
     expect({ launches: launches.length, hosts }).toEqual({ launches: 0, hosts: "0 hosts" });
   });
 
-  async function oldDaemon(conversation: string) {
-    const daemon = Bun.spawn(["sleep", "60"], { stdout: "ignore", stderr: "ignore" });
-    const at = new Date().toISOString();
-    mkdirSync(lockPath(conversation), { recursive: true });
-    writeFileSync(join(lockPath(conversation), "owner.json"), JSON.stringify({ pid: daemon.pid, since: at, project: conversation }));
-    await writeStatus(conversation, { pid: daemon.pid, run: "old", build: "old", antigravity: false, antigravityRevision: 0, state: "idle", since: at, turns: 0, error: null, contextTokens: null, phase: null, plugins: {} });
-    return daemon;
-  }
-
   test("a pull run by a deep agent restarts daemons on a fresh chain, and a restart that fails says why", async () => {
     process.env.ORCA_SELF = JSON.stringify(ORCA);
     process.env[CHAIN_ENV] = chainOf(8);
     const c = await chat();
-    const daemon = await oldDaemon(c.id);
+    const daemon = standIn();
+    await markOld(c.id, daemon.pid);
     const said: string[] = [];
     await reloadRunningDaemons({ build: "new", conversations: async () => [c.id], sleep: async () => { daemon.kill(); await daemon.exited; }, write: text => { said.push(text); } });
     expect(launches.map(launch => launch.env[CHAIN_ENV]?.split(",").length)).toEqual([1]);
     expect(said.join("\n")).toContain("its daemon stopped and did not start again: recorded, not started");
+  });
+});
+
+describe("a pull over many chats", () => {
+  const home = tempHome("launch-pull");
+
+  test("it restarts ten at once and the rest one by one, and waits out a refusal instead of leaving a chat stopped", async () => {
+    const chats: string[] = [];
+    for (let n = 0; n < 12; n++) chats.push((await createConversation(home.path(), `pull ${String(n)}`)).id);
+    const daemon = standIn();
+    for (const id of chats) await markOld(id, daemon.pid);
+    const waits: number[] = [], asked = new Map<string, number>();
+    await reloadRunningDaemons({ build: "new", conversations: async () => chats, startWaitMs: 0, write: () => undefined,
+      sleep: async ms => { waits.push(ms); if (ms === 250) { daemon.kill(); await daemon.exited; } },
+      start: async id => { asked.set(id, (asked.get(id) ?? 0) + 1); return id === chats[3] && asked.get(id) === 1 ? refuse("too many starts") : { ok: true, data: 1 }; } });
+    expect(waits.filter(ms => ms > 250).sort((a, b) => a - b)).toEqual([3000, 5000, 6000]);
+    expect(chats.map(id => asked.get(id))).toEqual(chats.map((_, n) => n === 3 ? 2 : 1));
   });
 });

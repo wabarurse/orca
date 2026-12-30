@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { errorCode, errorMessage, fail, ok, paths, type Result } from "../../config";
@@ -13,7 +13,7 @@ export type Limits = { maxProcesses: number; maxStartsPerMinute: number };
 export type Started = { id: string; home: string; conversation: string; agent: string; label: string; tool: "bash" | "plugin" };
 export type Stop = Started & { reason: string };
 
-const MINUTE_MS = 60_000, PENDING_MS = 120_000, FORGET_MS = 7 * 24 * 60 * MINUTE_MS;
+const MINUTE_MS = 60_000, PENDING_MS = 120_000, CLOCK_SLACK_MS = 1000, FORGET_MS = 7 * 24 * 60 * MINUTE_MS;
 export const STATE_FRESH_MS = 10_000, LEASE_MS = 5000;
 
 const Count = z.object({ n: z.number() });
@@ -87,7 +87,7 @@ export function claimLaunch(kind: LaunchKind, limits: Limits, now: number): Resu
     for (const row of z.array(Row).parse(db.query("SELECT id, pid, started, at FROM launches").all())) if (!alive(row, now)) db.query("DELETE FROM launches WHERE id=?").run(row.id);
     db.query("DELETE FROM starts WHERE at<=? OR at>?").run(now - MINUTE_MS, now + MINUTE_MS);
     const running = Count.parse(db.query("SELECT count(*) AS n FROM launches").get()).n;
-    if (running >= limits.maxProcesses) return refuse(`orca already runs ${String(running)} daemons, plugin hosts and agents on this machine (maxProcesses ${String(limits.maxProcesses)} in config.toml); this ${kind} was not started. Close chats or stop agents you no longer need`);
+    if (running >= limits.maxProcesses) return refuse(`orca already runs ${String(running)} daemons, plugin hosts and agents on this machine (the most is ${String(limits.maxProcesses)}; maxProcesses in config.toml changes it); this ${kind} was not started. Close chats or stop agents you no longer need`);
     const recent = Count.parse(db.query("SELECT count(*) AS n FROM starts").get()).n;
     if (recent >= limits.maxStartsPerMinute) return refuse(`orca started ${String(recent)} processes on this machine in the last minute (maxStartsPerMinute ${String(limits.maxStartsPerMinute)} in config.toml); this ${kind} was not started. Try again in a minute`);
     db.query("INSERT INTO starts VALUES (?)").run(now);
@@ -128,8 +128,10 @@ function readRoots(db: Database): void {
   try { names = readdirSync(rootsFolder()); } catch { return; }
   for (const id of names) {
     const file = join(rootsFolder(), id);
-    const pid = Number(readFileSync(file, "utf8").trim());
-    if (Number.isInteger(pid) && pid > 1) db.query("UPDATE commands SET pid=?, started=? WHERE id=? AND pid IS NULL").run(pid, system().startOf(pid), id);
+    const pid = Number(readFileSync(file, "utf8").trim()), started = Number.isInteger(pid) && pid > 1 ? system().startOf(pid) : null;
+    const row = Row.nullable().parse(db.query("SELECT id, pid, started, at FROM commands WHERE id=? AND pid IS NULL").get(id));
+    const clock = started === null ? null : system().clockOf(started);
+    if (row !== null && clock !== null && clock >= row.at - CLOCK_SLACK_MS && clock <= statSync(file).mtimeMs + CLOCK_SLACK_MS) db.query("UPDATE commands SET pid=?, started=? WHERE id=?").run(pid, started, id);
     rmSync(file, { force: true });
   }
 }

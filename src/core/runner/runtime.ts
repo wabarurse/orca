@@ -120,6 +120,11 @@ async function workspaceStill(conversation: string, directory: string, branch: s
   return existsSync(cwd) ? cwd : settled(await workspaceFor(conversation, directory, branch));
 }
 
+function refuseWhileHeld(agent: string): void {
+  const held = heldBack();
+  if (held !== null) throw new Error(heldText(agent, held));
+}
+
 export function runtimeFor(conversation: string, self: string, confirm: (question: string) => Promise<boolean>): Runtime {
   return {
     async spawn(request: SpawnRequest): Promise<Spawned> {
@@ -139,8 +144,7 @@ export function runtimeFor(conversation: string, self: string, confirm: (questio
         await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
         return { ...toInfo(existing), state: "running", delivered: true };
       }
-      const holding = heldBack();
-      if (holding !== null) throw new Error(heldText(agent, holding));
+      refuseWhileHeld(agent);
       const available = await runnerNames(conversation);
       if (request.runner !== null && !available.includes(request.runner)) throw new Error(`unknown runner ${request.runner}; this bubble has ${available.join(", ")}`);
       if (wanted.model !== null || wanted.effort !== null) settled(await checkAgentModel(conversation, chosen));

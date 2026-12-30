@@ -3,21 +3,23 @@ import { put } from "../inbox";
 import { MemoryLevel, type Verdict } from "./level";
 import { forgetCommands, holdLease, leaseHeld, recordStop, roots, takeStops, writeHeld } from "./registry";
 import { system } from "./system";
-import { commandTrees, fastestGrowing, type Tree } from "./trees";
-import type { Proc, System } from "./types";
+import { Crowds } from "./crowd";
+import { commandTrees, contributor, type Tree } from "./trees";
+import type { Proc, Reading, System } from "./types";
 
 const TICK_MS = 500, FOLLOW_MS = 2000;
-const CALM_SCAN_MS = 5000, FORGET_EVERY_MS = 60_000, CONFIG_MS = 5000, GROWTH_MS = 10_000;
+const CALM_SCAN_MS = 5000, FORGET_EVERY_MS = 60_000, CONFIG_MS = 5000, GROWTH_MS = 30_000;
 const TERM_MS = 1500, SETTLE_MS = 5000, DOOMED_MS = 30_000;
 
 export type Signal = (pid: number, signal: "SIGTERM" | "SIGKILL") => void;
-type Settings = Pick<Config, "memoryGuard" | "memoryFloorPercent" | "maxCommandProcesses">;
-type Scan = { at: number; sizes: Map<string, number> };
+type Settings = Pick<Config, "memoryGuard" | "memoryFloorPercent" | "maxCommandProcesses" | "maxTreeProcesses">;
+type Scan = { at: number; headroom: number; sizes: Map<string, number> };
 
 const gigabytes = (bytes: number): string => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 
 export class MemoryGuard {
   private readonly level = new MemoryLevel();
+  private readonly crowds = new Crowds();
   private scans: Scan[] = [];
   private readonly doomed = new Map<string, number>();
   private lastStop = Number.NEGATIVE_INFINITY;
@@ -27,53 +29,68 @@ export class MemoryGuard {
   constructor(private readonly machine: System, private readonly signal: Signal) {}
 
   tick(now: number, settings: Settings): Verdict {
-    const verdict = settings.memoryGuard ? this.level.add(this.read(), now, settings.memoryFloorPercent / 100) : { level: "ok" as const, reason: "the memory guard is off" };
+    const reading = settings.memoryGuard ? this.read() : null;
+    const verdict = this.level.add(reading, now, settings.memoryFloorPercent / 100);
     const scanned = this.scans.at(-1)?.at ?? Number.NEGATIVE_INFINITY;
-    if (verdict.level !== "ok" || this.doomed.size > 0 || now - scanned >= CALM_SCAN_MS || now < scanned) this.scan(verdict, now);
-    writeHeld(this.held(verdict, settings), now);
+    if (verdict.level !== "ok" || this.doomed.size > 0 || now - scanned >= CALM_SCAN_MS || now < scanned) this.scan(verdict, reading, settings, now);
+    writeHeld(this.held(verdict, settings, now), now);
     return verdict;
   }
 
-  private held(verdict: Verdict, { maxCommandProcesses }: Settings): string | null {
-    if (verdict.level !== "ok") return `this machine is running out of memory (${verdict.reason})`;
+  private held(verdict: Verdict, { maxCommandProcesses }: Settings, now: number): string | null {
+    const blameless = verdict.level === "critical" && now - this.lastStop > DOOMED_MS ? "; no agent's command is what is taking it, so nothing was stopped" : "";
+    if (verdict.level !== "ok") return `this machine is running out of memory (${verdict.reason}${blameless})`;
     return this.processes < maxCommandProcesses ? null
       : `commands started by agents already run ${String(this.processes)} processes on this machine (maxCommandProcesses ${String(maxCommandProcesses)} in config.toml)`;
   }
 
-  private read(): ReturnType<System["reading"]> {
+  private read(): Reading | null {
     try { return this.machine.reading(); } catch { return null; }
   }
 
-  private scan(verdict: Verdict, now: number): void {
+  private scan(verdict: Verdict, reading: Reading | null, settings: Settings, now: number): void {
     let procs: Proc[];
     try { procs = this.machine.processes(); } catch { return; }
     const { commands, orca } = roots();
     const trees = commandTrees(procs, commands, orca);
     this.processes = trees.reduce((sum, tree) => sum + tree.members.length, 0);
     this.finish(trees, now);
-    if (verdict.level === "critical" && now - this.lastStop >= SETTLE_MS) this.stopOne(trees, verdict, now);
-    this.scans = [...this.scans.filter(scan => now - scan.at <= GROWTH_MS && scan.at <= now), { at: now, sizes: new Map(trees.map(tree => [tree.id, tree.bytes])) }];
+    this.crowds.add(trees, now);
+    this.stopCrowds(trees, settings.maxTreeProcesses, now);
+    this.scans = [...this.scans.filter(scan => now - scan.at <= GROWTH_MS && scan.at <= now), { at: now, headroom: reading?.headroom ?? 0, sizes: new Map(trees.map(tree => [tree.id, tree.bytes])) }];
+    if (reading !== null && verdict.level === "critical" && now - this.lastStop >= SETTLE_MS) this.stopGrowing(trees, reading, verdict, now);
     if (now - this.lastForget >= FORGET_EVERY_MS) { this.lastForget = now; forgetCommands(new Set(trees.map(tree => tree.id)), now); }
   }
 
-  private stopOne(trees: Tree[], verdict: Verdict, now: number): void {
-    const total = this.read()?.total ?? null;
-    if (total === null) return;
-    const picked = fastestGrowing(trees.filter(tree => !this.doomed.has(tree.id)), this.scans[0]?.sizes ?? new Map<string, number>(), total);
+  private stopCrowds(trees: Tree[], limit: number, now: number): void {
+    for (const tree of trees) {
+      const why = this.doomed.has(tree.id) ? null : this.crowds.runaway(tree.id, limit);
+      if (why !== null) this.stop(tree, `runaway processes: ${why}`, now);
+    }
+  }
+
+  private stopGrowing(trees: Tree[], reading: Reading, verdict: Verdict, now: number): void {
+    const before = this.scans[0];
+    if (before === undefined) return;
+    const picked = contributor(trees.filter(tree => !this.doomed.has(tree.id)), before.sizes, before.headroom - reading.headroom, reading.pressure === "critical" ? reading.total : null);
     if (picked === null) return;
     const { tree, grown } = picked;
-    const why = grown > 0 ? `it grew by ${gigabytes(grown)} and held ${gigabytes(tree.bytes)}` : `it held ${gigabytes(tree.bytes)}`;
-    if (recordStop(tree.id, `the machine was almost out of memory (${verdict.reason}); ${why} in ${String(tree.members.length)} processes, more than anything else agents had started`, now) === null) return;
-    this.lastStop = now;
+    const why = grown > 0 ? `it grew by ${gigabytes(grown)} to ${gigabytes(tree.bytes)}` : `it held ${gigabytes(tree.bytes)}`;
+    if (this.stop(tree, `the machine was almost out of memory (${verdict.reason}); ${why} in ${String(tree.members.length)} processes`, now)) this.lastStop = now;
+  }
+
+  private stop(tree: Tree, reason: string, now: number): boolean {
+    if (recordStop(tree.id, reason, now) === null) return false;
     this.doomed.set(tree.id, now);
     this.end(tree, "SIGTERM");
+    return true;
   }
 
   private finish(trees: Tree[], now: number): void {
     for (const [id, since] of this.doomed) {
       const tree = trees.find(entry => entry.id === id);
       if (tree !== undefined && now - since >= TERM_MS) this.end(tree, "SIGKILL");
-      if (now - since > DOOMED_MS || now < since) this.doomed.delete(id);
+      if (tree === undefined && Math.abs(now - since) > DOOMED_MS) this.doomed.delete(id);
     }
   }
 
@@ -87,8 +104,8 @@ export class MemoryGuard {
 
 async function tellStops(conversation: string): Promise<void> {
   for (const stop of takeStops(conversation)) {
-    const text = `[memory-guard] orca stopped a command of ${stop.agent} (${stop.label}): ${stop.reason}. Nothing else was touched.`;
-    await put(conversation, "orchestrator", "orca", `${text} Do not start it again as it was; use less memory (fewer workers, a smaller part) or ask the user.`, { images: [], delivery: "steer" });
+    const text = `[guard] orca stopped a command of ${stop.agent} (${stop.label}): ${stop.reason}. Nothing else was touched.`;
+    await put(conversation, "orchestrator", "orca", `${text} Do not start it again as it was; find out why, do less at once, or ask the user.`, { images: [], delivery: "steer" });
     await put(conversation, "user", "orca", text, { images: [], delivery: "steer" });
     if (stop.tool === "plugin" && stop.agent !== "orchestrator") await put(conversation, stop.agent, "orca", text, { images: [], delivery: "steer" });
   }

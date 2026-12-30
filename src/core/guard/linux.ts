@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { COMMAND_ENV, commandIds, type Pressure, type Proc, type Reading, type System } from "./types";
 
+const TICK_MS = 10;
 const STALL_WARNING = 10, STALL_CRITICAL = 40;
 
 const read = (path: string): string | null => { try { return readFileSync(path, "utf8"); } catch { return null; } };
@@ -45,7 +46,9 @@ function describe(pid: number): Proc | null {
 export function linuxSystem(): System {
   const uid = process.getuid?.() ?? -1;
   const mine = (pid: number): boolean => { try { return statSync(`/proc/${String(pid)}`).uid === uid; } catch { return false; } };
+  const booted = Number(/^btime (\d+)/m.exec(read("/proc/stat") ?? "")?.[1] ?? 0) * 1000;
   return {
+    clockOf: started => booted + started * TICK_MS,
     reading: () => { const meminfo = read("/proc/meminfo"); return meminfo === null ? null : readingFrom(meminfo, read("/proc/pressure/memory")); },
     startOf: pid => statOf(pid)?.started ?? null,
     processes: () => readdirSync("/proc").map(Number).filter(pid => Number.isInteger(pid) && pid > 1 && mine(pid)).map(describe).filter((proc): proc is Proc => proc !== null),

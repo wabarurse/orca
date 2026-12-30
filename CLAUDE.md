@@ -149,17 +149,23 @@ What the core is:
   begin a fresh chain: it replaces running daemons of another build one for one, so a loop cannot grow through it.
 - The guard (`src/core/guard/`) is shared by every chat through one SQLite file, `.runtime/guard/guard.sqlite`; its folder
   is handed down as `ORCA_GUARD_DIR`, so a child with another `ORCA_HOME` still counts, while tests get their own.
-  Starting a daemon, host or agent claims a slot in one transaction (`claimLaunch`): `maxProcesses` (120) live ones and
-  `maxStartsPerMinute` (60); a row counts only while its pid still has the start time it was recorded with, a start that
-  never came up for 120 s. A refusal (`runner/refusal.ts`) is not retried for 30 s by the TUI's wake or by host calls.
+  Starting a daemon, host or agent claims a slot in one transaction (`claimLaunch`): `maxProcesses` live ones (0 = 3 per GB
+  of memory, 24 to 120) and `maxStartsPerMinute` (60); a row counts only while its pid still has the start time it was
+  recorded with, a start that never came up for 120 s. A refusal (`runner/refusal.ts`) is not retried for 30 s by the
+  TUI's wake or by host calls; a pull handoff paces its restarts and waits a refusal out.
   Commands of agents (`bash`, and plugins through `agentEnv`) carry their id in `ORCA_COMMAND`; `trees.ts` finds a
-  command's processes by parent, process group and that mark. One daemon, agent or `-p` run holds the lease and samples
-  memory twice a second (`darwin.ts` through libSystem, `linux.ts` through /proc; no child processes); `level.ts` turns readings into
-  ok / warning / critical (floor `memoryFloorPercent`, 5; time left at the current rate; the system's pressure level).
-  Warning, or `maxCommandProcesses` (1000), holds new agents and commands (`heldBack`); critical stops the
-  fastest growing command tree, checking each pid's start time first. Never daemons, hosts, agents, apps or anything
-  with a terminal it was not started in. A failed reading or a state older than 10 s holds nothing. `memoryGuard = false`
-  turns the memory part off.
+  command's processes by parent, process group and that mark, never daemons, hosts, agents, apps or anything that holds a
+  terminal the command was not started in. One daemon, host, agent or `-p` run holds the lease and samples memory twice a
+  second (`darwin.ts` through libSystem, `linux.ts` through /proc; no child processes).
+  Two triggers stop a command's tree, each pid's start time checked first: processes (`crowd.ts`: over
+  `maxTreeProcesses`, 200, for 10 s, or 60 and more after climbing steadily by 30 in a minute, counted live so short
+  commands do not add up), and critical memory (`level.ts`), but only a tree that caused a real part of the fall or a
+  dominant one while the system itself is critical. The memory level comes from the time left at the current fall, the
+  system's pressure level and a last floor (`memoryFloorPercent`, 2); a low but steady amount is fine. Warning, or
+  `maxCommandProcesses` (1000), holds new agents and commands (`heldBack`); commands that read or stop things
+  (`tools/bash/cleanup.ts`) and the user's own daemon and host still start. `agentEnv` throws in a plugin tool while held,
+  unless the tool's `command` input is such a command. A failed reading or a state older than 10 s holds nothing.
+  `memoryGuard = false` turns the memory part off.
 - Accounts (`src/api/auth/`): a named account is `<provider>:<name>`. Only Claude and OpenAI are built in:
   subscriptions (Claude, Codex OAuth) and API keys (`orca login openai|anthropic <name> --key`; `src/api/auth/api-keys.ts`,
   stored 0600 under `.runtime/auth/api-keys/<provider>/`, checked once on save). Anthropic keys use the native Messages

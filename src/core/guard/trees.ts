@@ -4,7 +4,9 @@ export type CommandRoot = { id: string; pid: number | null; started: number | nu
 export type Known = { pid: number; started: number };
 export type Tree = { id: string; members: Proc[]; bytes: number };
 
-const GROWING_BYTES = 64 * 1024 ** 2, LARGE_SHARE = 0.1;
+const GROWING_BYTES = 64 * 1024 ** 2, CAUSE_SHARE = 0.3, DOMINANT_SHARE = 0.3;
+
+const isApp = (proc: Proc): boolean => proc.path.includes(".app/Contents/");
 
 type Table = { byPid: Map<number, Proc>; children: Map<number, Proc[]> };
 
@@ -34,13 +36,15 @@ function orcaPids(procs: Proc[], { byPid }: Table, orca: Known[], roots: Readonl
 function windows(procs: Proc[], all: Table, never: ReadonlySet<number>): Set<number> {
   const out = new Set<number>();
   for (const proc of procs) {
-    if (proc.path.includes(".app/Contents/")) out.add(proc.pid);
+    if (isApp(proc)) out.add(proc.pid);
     if (!proc.terminal) continue;
     const seen = new Set<number>();
     for (let at: Proc | undefined = proc; at !== undefined && !seen.has(at.pid) && !never.has(at.pid); at = all.byPid.get(at.ppid)) { seen.add(at.pid); out.add(at.pid); }
   }
   return below(procs.filter(proc => out.has(proc.pid)), all, proc => never.has(proc.pid));
 }
+
+const holdsWindow = (proc: Proc, { children }: Table): boolean => proc.terminal || isApp(proc) || (children.get(proc.pid) ?? []).some(child => child.terminal);
 
 function startedIn(command: CommandRoot, procs: Proc[], { byPid }: Table): Proc[] {
   if (command.pid === null || command.started === null) return [];
@@ -63,7 +67,10 @@ export function commandTrees(procs: Proc[], commands: CommandRoot[], orca: Known
     for (const pid of found) taken.add(pid);
     trees.set(id, [...trees.get(id) ?? [], ...procs.filter(proc => found.has(proc.pid))]);
   };
-  for (const command of commands) take(command.id, startedIn(command, procs, all), () => false);
+  for (const command of commands) {
+    const inWindow = command.pid !== null && all.byPid.get(command.pid)?.terminal === true;
+    take(command.id, startedIn(command, procs, all), proc => !inWindow && holdsWindow(proc, all));
+  }
   for (const proc of procs) {
     const id = proc.commands?.findLast(name => ids.has(name));
     if (id !== undefined) take(id, [proc], member => shown.has(member.pid));
@@ -71,8 +78,9 @@ export function commandTrees(procs: Proc[], commands: CommandRoot[], orca: Known
   return [...trees].map(([id, members]) => ({ id, members, bytes: members.reduce((sum, proc) => sum + proc.bytes, 0) })).filter(tree => tree.members.length > 0);
 }
 
-export function fastestGrowing(trees: Tree[], before: ReadonlyMap<string, number>, total: number): { tree: Tree; grown: number } | null {
-  const ranked = trees.map(tree => ({ tree, grown: tree.bytes - (before.get(tree.id) ?? 0) }));
-  const growing = ranked.filter(entry => entry.grown >= GROWING_BYTES).sort((a, b) => b.grown - a.grown)[0];
-  return growing ?? ranked.filter(entry => entry.tree.bytes >= total * LARGE_SHARE).sort((a, b) => b.tree.bytes - a.tree.bytes)[0] ?? null;
+export function contributor(trees: Tree[], before: ReadonlyMap<string, number>, fell: number, squeezed: number | null): { tree: Tree; grown: number } | null {
+  const ranked = trees.map(tree => ({ tree, grown: tree.bytes - (before.get(tree.id) ?? 0) })).sort((a, b) => b.grown - a.grown);
+  const growing = ranked.find(entry => entry.grown >= Math.max(GROWING_BYTES, fell * CAUSE_SHARE));
+  if (growing !== undefined || squeezed === null) return growing ?? null;
+  return ranked.filter(entry => entry.tree.bytes >= squeezed * DOMINANT_SHARE).sort((a, b) => b.tree.bytes - a.tree.bytes)[0] ?? null;
 }
