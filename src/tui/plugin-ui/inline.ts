@@ -66,7 +66,7 @@ export function drawInline(component: InlineComponent, props: InlineProps): Draw
 export class Strikes {
   private readonly at = new Map<string, number[]>();
 
-  constructor(private readonly now: () => number = () => performance.now()) {}
+  constructor(private readonly now: () => number = () => Date.now()) {}
 
   add(slot: string): void { this.at.set(slot, [...this.recent(slot), this.now()]); }
 

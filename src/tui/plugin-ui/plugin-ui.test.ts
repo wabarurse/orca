@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setSystemTime, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -21,6 +21,7 @@ import { parseManifest } from "../../core/host/manifest";
 import { z } from "zod";
 import { userTool } from "../../core/host/user-tool";
 import type { BoxComponent, TabComponent } from "./api";
+import { keep, MEMO_LINKS } from "./components";
 import { Strikes } from "./inline";
 import { drawBoxForTest, fakeActions, openTabForTest, type TabProbe } from "./testing";
 
@@ -300,6 +301,26 @@ const answers = (schemes: string[], problem: string | null): boolean => {
 const savedReplies = (id: string): unknown[] => openTranscript(paths.transcript(id, "orchestrator")).all()
   .flatMap(entry => entry.type === "message" && entry.message.role === "assistant" ? [entry.message.content] : []);
 
+async function strikesAgeOut(): Promise<void> {
+  registerBuiltins([]);
+  await install(`import { fg } from "orca/ui";\nexport const components = { boxes: {}, tabs: {}, inline: { note: ({ label, theme }) => { const end = performance.now() + 15; while (performance.now() < end) { Math.sqrt(end); } return { spans: [fg(theme.accent)("◆"), label], onClick: null, onHover: null }; } } };\n`);
+  const c = await chat(null, 70, 60);
+  const reply = Array.from({ length: 40 }, (_, i) => `- [l${String(i)}](note:${String(i)})`).join("\n");
+  await openTranscript(paths.transcript(c.conversation.id, "orchestrator")).append({ type: "message", inbox: [], message: { role: "assistant", content: reply } });
+  await c.app.refresh();
+  const drawn = (frame: string): number => Array.from({ length: 40 }, (_, i) => frame.includes(`◆l${String(i)}`)).filter(Boolean).length;
+  for (let waited = 0; waited < 1000 && !uiLog(c.conversation.id).includes("times within a minute"); waited += 25) { await c.frame(); await Bun.sleep(25); }
+  for (let poll = 0; poll < 3; poll++) { await c.app.refresh(); await c.frame(); }
+  expect(drawn(await c.frame())).toBeLessThan(40);
+  setSystemTime(new Date(Date.now() + 61_000));
+  try {
+    let frame = "";
+    for (let waited = 0; waited < 4000 && drawn(frame) < 40; waited += 50) { await c.app.refresh(); frame = await c.frame(); await Bun.sleep(50); }
+    expect(drawn(frame)).toBe(40);
+  } finally { setSystemTime(); }
+  await c.close();
+}
+
 describe("plugin inline links", () => {
   test("a reply's markdown link whose scheme a plugin claims is drawn by its ui.ts inline component, in a list too; a click runs its action; code and unclaimed schemes show text; the saved reply never changes", async () => {
     registerBuiltins([]);
@@ -396,6 +417,15 @@ describe("plugin inline links", () => {
     expect([calls("__inlineCalls"), calls("__boxCalls")]).toEqual([inline, boxes]);
     await c.close();
   }, 30_000);
+
+  test("links still labels after their scheme struck out are drawn once the strikes age out", strikesAgeOut, 30_000);
+
+  test("the drawn-link and click-handler maps keep the newest entries up to their cap", () => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < MEMO_LINKS + 5; i++) keep(map, `k${String(i)}`, i);
+    keep(map, "k10", -1);
+    expect([map.size, map.has("k4"), map.has("k5"), map.get("k10"), [...map.keys()].at(-1)]).toEqual([MEMO_LINKS, false, true, -1, "k10"]);
+  });
 
   test("a scheme goes to labels only after 3 overruns within a minute, and comes back as they age out", () => {
     const cases: [number[], number, boolean][] = [

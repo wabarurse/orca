@@ -9,7 +9,16 @@ import { loadUi, nothingLoaded, type Loaded } from "./load";
 import { drawBox, FRAME_BOXES_MS, late, MountedTab, timed, uiTheme } from "./mount";
 
 export const INLINE_ACTION_MS = 250;
-const MEMO_LINKS = 2000;
+export const MEMO_LINKS = 2000;
+
+export function keep<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key);
+  map.set(key, value);
+  for (const oldest of map.keys()) {
+    if (map.size <= MEMO_LINKS) break;
+    map.delete(oldest);
+  }
+}
 
 export type ComponentsEnv = {
   conversation: string;
@@ -141,8 +150,7 @@ export class ChatComponents {
     const missed = this.missed;
     const text = this.inline(url, label);
     if (this.missed !== missed) return text;
-    if (this.drawn.size >= MEMO_LINKS) this.drawn.clear();
-    this.drawn.set(key, text);
+    keep(this.drawn, key, text);
     return text;
   }
 
@@ -162,14 +170,15 @@ export class ChatComponents {
     if (loaded === undefined) { this.request(plugin); this.missed += 1; return null; }
     const component = loaded.inline.get(scheme);
     const slot = `${plugin.name}\0inline:${scheme}`;
-    if (component === undefined || this.strikes.out(slot)) return null;
+    if (component === undefined) return null;
+    if (this.strikes.out(slot)) { this.missed += 1; return null; }
     if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); this.miss(slot); this.warnOut(plugin.name, slot, `inline ${scheme} links went over the ${String(FRAME_BOXES_MS)} ms frame budget`); return null; }
     const { theme, plugin: about } = this.base(plugin);
     const drawn = drawInline(component, { theme, plugin: about, label, target: url.slice(scheme.length + 1), url });
     this.spent += drawn.ms;
     if (!drawn.ok) { this.inlineFailed(plugin.name, slot, drawn.slow, `inline ${scheme} ${drawn.error}`); return null; }
     if (drawn.handlers.onClick === null && drawn.handlers.onHover === null) return drawn.text;
-    this.handlers.set(url, { ...drawn.handlers, plugin, slot });
+    keep(this.handlers, url, { ...drawn.handlers, plugin, slot });
     return `${inlineLinkOpen(url)}${drawn.text}${LINK_CLOSE}`;
   }
 
