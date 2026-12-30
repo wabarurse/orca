@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -15,6 +15,7 @@ import { pending } from "../core/inbox";
 import { removeConversation, renameConversation } from "../core/lifecycle";
 import { pluginHash } from "../core/plugins/loader";
 import { say } from "../core/daemon/client";
+import { refuse } from "../core/runner/refusal";
 import { builtinPlugins, defineBackground, definePlugin, defineUi, noHooks, registerBuiltins, type BuiltinPlugin } from "../core/plugins";
 import type { Row } from "../core/plugins/types";
 import { newRun, updateRun, writeRun, type RunRecord } from "../core/runner/runs";
@@ -130,6 +131,8 @@ for await (const line of console) {
   const itemLines = (list: screens.ScreenItem[]): string[] => list.map(item => Bun.stripANSI(item.kind === "fold" ? item.title : item.rows.join(" ")).trim());
 
   describe("tui", () => {
+    afterEach(() => { delete process.env.ORCA_SELF; });
+
     test("Enter sends input to the orchestrator, shown at once in the chat while nothing runs; Tab queues it for after the work; Esc takes the newest back", async () => {
       await setTrust(home.path(), false);
       const t = await app(home.path());
@@ -1181,7 +1184,6 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(await t.shows("copied")).toContain(`no tabs here; copied \`orca open ${target.id}\``);
       expect(t.copied).toContain(`orca open ${target.id}`);
       t.app.stop();
-      delete process.env.ORCA_SELF;
     });
 
     test("the line above the composer names the other orcs waiting on you, and the footer counts the folder's orcs", async () => {
@@ -1538,6 +1540,31 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(starts.length - 1).toBe(2);
       expect(t.text()).not.toContain("the runner is broken");
       for (const start of starts) start.resolve({ ok: true, data: 0 });
+      a.stop();
+    });
+
+    test("a refused daemon start is shown once and tried again after 30 s, not every slow poll", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-refused-"));
+      const c = await createConversation(dir, null);
+      const clock = { now: 0 }, asked = { times: 0, refused: false };
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => clock.now, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }),
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB,
+        ensureDaemon: async () => { asked.times++; return asked.refused ? refuse("8 deep") : { ok: true, data: 0 }; } });
+      const slowPolls = async (periods: number): Promise<void> => { for (let n = 0; n < periods; n++) { clock.now += 2001; await a.poll(); await Bun.sleep(5); } };
+      await a.start();
+      for (let waited = 0; waited < 2000 && asked.times === 0; waited += 10) await Bun.sleep(10);
+      asked.times = 0;
+      asked.refused = true;
+      await say(c.id, "anyone there", [], "steer");
+      await slowPolls(10);
+      expect(asked.times).toBe(1);
+      expect(t.text()).toContain("8 deep");
+      await t.press({ name: "o", ctrl: true });
+      expect(await t.shows("no code block")).not.toContain("8 deep");
+      await slowPolls(10);
+      expect(asked.times).toBe(2);
+      expect(t.text()).not.toContain("8 deep");
       a.stop();
     });
 

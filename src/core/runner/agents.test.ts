@@ -45,7 +45,7 @@ describe("runners and agent launch", () => {
     })));
   }
 
-  afterEach(() => { registerBuiltins([]); });
+  afterEach(() => { registerBuiltins([]); delete process.env.ORCA_SELF; });
 
   test("the core lists plain and every enabled runner plugin, saves the choice and falls back to plain", async () => {
     register(["tmux", "rex"]);
@@ -118,7 +118,6 @@ describe("runners and agent launch", () => {
       .rejects.toThrow(`${info.agent} is running on the default model; stop it first to change its model or effort`);
     expect(opened).toEqual([info.agent]);
     await saveConfig({ plugins: [] });
-    delete process.env.ORCA_SELF;
   });
 
   test("stopAgents stops every live subagent of a chat the way subagent stop does, and leaves the orchestrator and finished runs alone", async () => {

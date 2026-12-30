@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { paths, saveConfig } from "../../config";
 import { tempHome } from "../../test/home";
 import { createConversation } from "../conversations";
 import { ensureDaemon } from "../daemon/client";
+import { lockPath, writeStatus } from "../daemon/channel";
+import { reloadRunningDaemons } from "../install";
 import { ensureHost } from "../host/client";
 import { defineBackground, definePlugin, noHooks, registerBuiltins } from "../plugins";
 import type { Launch } from "../plugins/types";
@@ -42,7 +44,7 @@ describe("only a command that is really orca is started again", () => {
   });
 });
 
-test("a launch chain counts the last hour only, so a chat restarted from inside agents for weeks never reaches the limit", () => {
+test("a launch chain counts the last minutes only: agents that pull every few minutes never reach the limit, a loop does", () => {
   const now = 10 * CHAIN_WINDOW_MS;
   const cases: [string | undefined, string | null][] = [
     [undefined, String(now)],
@@ -52,6 +54,16 @@ test("a launch chain counts the last hour only, so a chat restarted from inside 
     [chainOf(30, now - CHAIN_WINDOW_MS), String(now)],
     ["1,x", null],
   ];
+  const paced = (count: number, everyMs: number): number => {
+    let chain: string | undefined;
+    for (let n = 0; n < count; n++) {
+      const next = nextChain(chain, 8, now + n * everyMs);
+      if (!next.ok) return n;
+      chain = next.data;
+    }
+    return count;
+  };
+  expect({ pulls: paced(500, 60_000), loop: paced(500, 1000), loaded: paced(500, 20_000) }).toEqual({ pulls: 500, loop: 8, loaded: 8 });
   expect(cases.map(([chain]) => { const next = nextChain(chain, 3, now); return next.ok ? next.data : null; })).toEqual(cases.map(([, next]) => next));
 });
 
@@ -109,7 +121,27 @@ describe("starting the daemon, the plugin host and agents", () => {
     launches.length = 0;
     const other = await createConversation(home.path(), "other");
     const [daemon, agent, host, hosts] = await starts(other.id);
-    for (const said of [daemon, agent, host]) expect(said).toContain("8 deep within an hour");
+    for (const said of [daemon, agent, host]) expect(said).toContain("8 deep within 5 minutes");
     expect({ launches: launches.length, hosts }).toEqual({ launches: 0, hosts: "0 hosts" });
+  });
+
+  async function oldDaemon(conversation: string) {
+    const daemon = Bun.spawn(["sleep", "60"], { stdout: "ignore", stderr: "ignore" });
+    const at = new Date().toISOString();
+    mkdirSync(lockPath(conversation), { recursive: true });
+    writeFileSync(join(lockPath(conversation), "owner.json"), JSON.stringify({ pid: daemon.pid, since: at, project: conversation }));
+    await writeStatus(conversation, { pid: daemon.pid, run: "old", build: "old", antigravity: false, antigravityRevision: 0, state: "idle", since: at, turns: 0, error: null, contextTokens: null, phase: null, plugins: {} });
+    return daemon;
+  }
+
+  test("a pull run by a deep agent restarts daemons on a fresh chain, and a restart that fails says why", async () => {
+    process.env.ORCA_SELF = JSON.stringify(ORCA);
+    process.env[CHAIN_ENV] = chainOf(8);
+    const c = await chat();
+    const daemon = await oldDaemon(c.id);
+    const said: string[] = [];
+    await reloadRunningDaemons({ build: "new", conversations: async () => [c.id], sleep: async () => { daemon.kill(); await daemon.exited; }, write: text => { said.push(text); } });
+    expect(launches.map(launch => launch.env[CHAIN_ENV]?.split(",").length)).toEqual([1]);
+    expect(said.join("\n")).toContain("its daemon stopped and did not start again: recorded, not started");
   });
 });

@@ -145,7 +145,8 @@ What the core is:
 - Starting orca from orca (`src/core/runner/self.ts`, `chain.ts`): only the compiled binary, `src/cli/main.ts` or an
   explicit `ORCA_SELF` is ever started as a daemon, plugin host or agent; a script that imports orca gets an error
   instead of being run again. Each of those starts adds its time to `ORCA_LAUNCH_CHAIN`, which everything below inherits;
-  a chain ends at `maxLaunchDepth` (config.toml, 8) starts within one hour.
+  a chain ends at `maxLaunchDepth` (config.toml, 8) starts within 5 minutes. The daemons an `orca pull` handoff restarts
+  begin a fresh chain: it replaces running daemons of another build one for one, so a loop cannot grow through it.
 - Accounts (`src/api/auth/`): a named account is `<provider>:<name>`. Only Claude and OpenAI are built in:
   subscriptions (Claude, Codex OAuth) and API keys (`orca login openai|anthropic <name> --key`; `src/api/auth/api-keys.ts`,
   stored 0600 under `.runtime/auth/api-keys/<provider>/`, checked once on save). Anthropic keys use the native Messages

@@ -27,6 +27,7 @@ import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, pluginDat
 import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
 import { tabHolder, tabName, type Holder } from "./tab-holder";
 import { selfCommand } from "../core/runner/self";
+import { wasRefused } from "../core/runner/refusal";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
@@ -136,6 +137,7 @@ const NOTE_ROWS = 4;
 const SIGN_IN_ROWS = 8;
 const errorText = (line: string): string => noColour() ? line : `\x1b[${pastel.red}m${line}\x1b[0m`;
 const SLOW_MS = 2000;
+const WAKE_AGAIN_MS = 30_000;
 const PLUGIN_WAIT_MS = 1000;
 const HOST_SILENT = "plugins not answering";
 const AGAIN_MS = 2000;
@@ -192,6 +194,7 @@ export class App {
   private polling: Promise<void> | null = null;
   private repoll: Promise<void> | null = null;
   private readonly waking = new Set<string>();
+  private readonly unwoken = new Map<string, { at: number; error: string }>();
   private lastCtrlC = Number.NEGATIVE_INFINITY;
   private quitting = false;
   private noBubble = false;
@@ -406,10 +409,15 @@ export class App {
   }
 
   private wake(id: string): void {
-    if (this.waking.has(id)) return;
+    const refused = this.unwoken.get(id);
+    if (this.waking.has(id) || (refused !== undefined && this.deps.now() - refused.at < WAKE_AGAIN_MS)) return;
     this.waking.add(id);
-    const done = (): void => { this.waking.delete(id); };
-    this.ensureDaemon(id).then(done, done);
+    void this.ensureDaemon(id).then(started => {
+      if (started.ok) { this.unwoken.delete(id); return; }
+      if (!wasRefused(started.error)) return;
+      this.unwoken.set(id, { at: this.deps.now(), error: started.error });
+      if (started.error !== refused?.error && this.conversation.id === id) this.flash(`daemon: ${started.error}`, true);
+    }).catch((error: unknown) => { this.failed(error); }).finally(() => { this.waking.delete(id); });
   }
 
   private closed(conversation: Conversation): string | null {
