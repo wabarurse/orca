@@ -518,7 +518,7 @@ export class App {
     }
     const start = chat.start === null || chat.start > chat.blocks.length ? Math.max(0, chat.blocks.length - this.tailBlocks()) : chat.start;
     chat.start = start;
-    const shown = chat.cache.render(chat.blocks.slice(start), { cols, open: this.open, folds: chat.folds }, chat.blockView, chat.components.custom);
+    const shown = chat.cache.render(chat.blocks.slice(start), { cols, open: this.open, folds: chat.folds }, chat.blockView, chat.components.custom, chat.components.links);
     chat.items = start > 0 ? [earlierItem(start, cols), ...shown] : shown;
   }
 
@@ -1283,11 +1283,19 @@ export class App {
       const text = action.text;
       this.copyText(text).then(done => { this.flash(done.ok ? `copied ${text.length} character${text.length === 1 ? "" : "s"}` : `copy failed: ${done.error}`, !done.ok); },
         (error: unknown) => { this.failed(error); });
+    } else if (action.kind === "hover") {
+      this.current?.chat.components.hover(action.url);
     } else {
-      const url = action.url;
-      if (!OPENABLE.test(url)) { this.flash(`not opened: ${url}`); return; }
-      this.deps.openUrl(url).then(done => { this.flash(done.ok ? `opened ${url}` : `${done.error}: ${url}`, !done.ok); }, (error: unknown) => { this.failed(error); });
+      this.openLink(action.url);
     }
+  }
+
+  private openLink(url: string): void {
+    if (!OPENABLE.test(url)) {
+      if (this.current?.chat.components.click(url) !== true) this.flash(`not opened: ${url}`);
+      return;
+    }
+    this.deps.openUrl(url).then(done => { this.flash(done.ok ? `opened ${url}` : `${done.error}: ${url}`, !done.ok); }, (error: unknown) => { this.failed(error); });
   }
 
   private tabs(): (WorkTab & { chord: string | null; plugin: BoundUi | null })[] {
@@ -1558,7 +1566,7 @@ export class App {
     const header: screens.ScreenHeader = { name: this.conversation.name, directory: shortFolder(this.conversation.directory), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
       account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null };
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
-    t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy),
+    t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy, chat.components.links),
       welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length), footer, cursor, overlay: this.overlay() });
   }
 

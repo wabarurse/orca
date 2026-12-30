@@ -14,9 +14,10 @@ import { openTranscript } from "../../core/transcript";
 import { setBubblePlugin, ensureBubble } from "../../core/bubbles";
 import { tempHome } from "../../test/home";
 import { App } from "../app";
-import type { Key, Terminal } from "../components";
+import type { Key, screens, Terminal } from "../components";
 import { Display } from "../otui/display";
-import { BoxRenderable, TextRenderable } from "@opentui/core";
+import { BoxRenderable, TextAttributes, TextRenderable } from "@opentui/core";
+import { parseManifest } from "../../core/host/manifest";
 import { z } from "zod";
 import { userTool } from "../../core/host/user-tool";
 import type { BoxComponent, TabComponent } from "./api";
@@ -39,9 +40,10 @@ async function screen(cols: number, rows: number) {
   const setup = await createTestRenderer({ width: cols, height: rows });
   const keys: ((key: Key) => void)[] = [];
   const resized: (() => void)[] = [];
-  const display = new Display(setup.renderer, () => {}, key => { for (const cb of keys) cb(key); }, () => 0);
+  const acted: ((action: screens.ScreenAction) => void)[] = [];
+  const display = new Display(setup.renderer, action => { for (const cb of acted) cb(action); }, key => { for (const cb of keys) cb(key); }, () => 0);
   const terminal: Terminal = { cols, rows, write() {}, onKey: cb => { keys.push(cb); }, onResize: cb => { resized.push(cb); }, open() {}, close() {}, eraseOnExit() {},
-    show: shown => { display.show(shown); }, scroll: by => { display.scroll(by); }, onAction() {}, selection: () => "", signal: () => true, answersStatus: () => false, handOver: async () => 0 };
+    show: shown => { display.show(shown); }, scroll: by => { display.scroll(by); }, onAction: cb => { acted.push(cb); }, selection: () => "", signal: () => true, answersStatus: () => false, handOver: async () => 0 };
   const frame = async (): Promise<string> => { await setup.renderOnce(); return setup.captureCharFrame().split("\n").map(line => line.trimEnd()).join("\n"); };
   const until = async (wanted: string, ms = 4000): Promise<string> => {
     let shown = await frame();
@@ -241,6 +243,117 @@ describe("plugin ui tabs", () => {
     await c.close();
   }, 30_000);
 
+});
+
+const REPLY = "see [n1](note:n1) now\n\n- also [the first note](note:n1)\n\n`[n9](note:n9)` stays code, [elsewhere](zz:far) is no plugin's";
+
+type Chat = Awaited<ReturnType<typeof chat>>;
+
+async function replied(c: Chat, noted = true): Promise<(wanted: string) => Promise<string>> {
+  if (noted) await c.note("buy milk");
+  await openTranscript(paths.transcript(c.conversation.id, "orchestrator")).append({ type: "message", inbox: [], message: { role: "assistant", content: REPLY } });
+  await c.app.refresh();
+  return async wanted => {
+    let shown = "";
+    for (let waited = 0; waited < 4000 && !shown.includes(wanted); waited += 25) { shown = (await c.frame()).replaceAll("\u00a0", " "); await Bun.sleep(25); }
+    return shown;
+  };
+}
+
+const underlined = (c: Chat): string[] => c.setup.captureSpans().lines.flatMap(line => line.spans)
+  .filter(span => (span.attributes & TextAttributes.UNDERLINE) !== 0).map(span => span.text.replaceAll("\u00a0", " ").trim()).filter(text => text !== "");
+
+const notUnderlined = (c: Chat, texts: string[]): string[] => { const shown = underlined(c); return texts.filter(text => !shown.includes(text)); };
+
+async function fallsBack(source: string, logged: string): Promise<void> {
+  registerBuiltins([]);
+  await install(source);
+  const c = await chat();
+  const until = await replied(c);
+  for (let waited = 0; waited < 2000 && !uiLog(c.conversation.id).includes(logged); waited += 25) await Bun.sleep(25);
+  expect(uiLog(c.conversation.id)).toContain(logged);
+  const frame = await until("see n1 now");
+  expect(frame).toContain("- also the first note");
+  expect(frame).not.toMatch(/◆ (n1 now|the first)/);
+  expect(notUnderlined(c, ["n1", "the first note"])).toEqual([]);
+  const lines = frame.split("\n");
+  const y = lines.findIndex(line => line.includes("see n1"));
+  await c.mouse.click((lines[y] ?? "").indexOf("n1 now"), y);
+  expect(await c.frame()).not.toContain("n1: buy milk");
+  await c.close();
+}
+
+const answers = (schemes: string[], problem: string | null): boolean => {
+  const parsed = parseManifest({ name: "p", description: "d", ui: "ui.ts", contributes: { schemes } }, "p");
+  return parsed.ok ? problem === null : problem !== null && parsed.error.includes(problem);
+};
+
+const savedReplies = (id: string): unknown[] => openTranscript(paths.transcript(id, "orchestrator")).all()
+  .flatMap(entry => entry.type === "message" && entry.message.role === "assistant" ? [entry.message.content] : []);
+
+describe("plugin inline links", () => {
+  test("a reply's markdown link whose scheme a plugin claims is drawn by its ui.ts inline component, in a list too; a click runs its action; code and unclaimed schemes show text; the saved reply never changes", async () => {
+    registerBuiltins([]);
+    await install(null);
+    const c = await chat();
+    const until = await replied(c);
+    const frame = await until("see ◆ n1 now");
+    expect(frame).toContain("- also ◆ the first note");
+    expect(frame).toContain("[n9](note:n9) stays code, elsewhere is no plugin's");
+    expect(notUnderlined(c, ["n1", "the first note", "elsewhere"])).toEqual([]);
+    const lines = frame.split("\n");
+    const y = lines.findIndex(line => line.includes("see ◆ n1"));
+    await c.mouse.click((lines[y] ?? "").indexOf("n1 now"), y);
+    expect(await until("example-host: n1: buy milk")).toContain("example-host: n1: buy milk");
+    const far = lines.findIndex(line => line.includes("elsewhere"));
+    await c.mouse.click((lines[far] ?? "").indexOf("elsewhere"), far);
+    expect(await c.frame()).not.toContain("not opened");
+    expect(c.opened).toEqual([]);
+    expect(savedReplies(c.conversation.id)).toContain(REPLY);
+    await c.close();
+  }, 30_000);
+
+  const broken: [string, string, string][] = [
+    ["it throws", `export const components = { boxes: {}, tabs: {}, inline: { note: () => { throw new Error("boom"); } } };\n`, "inline note threw: boom"],
+    ["it is slow", `export const components = { boxes: {}, tabs: {}, inline: { note: ({ label }) => { const end = performance.now() + 60; while (performance.now() < end) { Math.sqrt(end); } return { spans: [label], onClick: null, onHover: null }; } } };\n`, "inline note took"],
+    ["it returns no view", `export const components = { boxes: {}, tabs: {}, inline: { note: () => "text" } };\n`, "did not return an inline view"],
+    ["ui.ts has no inline component for the scheme", `export const components = { boxes: {}, tabs: {}, inline: { other: () => ({ spans: ["x"], onClick: null, onHover: null }) } };\n`, "scheme note has no components.inline.note"],
+  ];
+  for (const [name, source, logged] of broken) {
+    test(`the link shows its label, dim and underlined with no action, when ${name}, and the reason is logged`, () => fallsBack(source, logged), 30_000);
+  }
+
+  test("a link of a plugin that is off or changed since approval shows its label; ui.ts is not imported", async () => {
+    registerBuiltins([]);
+    const marker = join(mkdtempSync(join(tmpdir(), "orca-inline-marker-")), "imported");
+    const dest = await install(null);
+    const c = await chat();
+    await hostRegistry(c.conversation.id);
+    writeFileSync(join(dest, "ui.ts"), `await Bun.write(${JSON.stringify(marker)}, "x");\n${readFileSync(join(dest, "ui.ts"), "utf8")}`);
+    expect(await (await replied(c))("see n1 now")).not.toContain("see ◆");
+    await c.close();
+    await saveConfig({ approved: [`example-host@${await pluginHash(dest)}`] });
+    const bubble = await ensureBubble(c.conversation.id);
+    if (!bubble.ok) throw new Error(bubble.error);
+    expect((await setBubblePlugin(bubble.data.id, "example-host", "off")).ok).toBe(true);
+    const off = await chat(c.conversation);
+    expect(await (await replied(off, false))("see n1 now")).not.toContain("see ◆");
+    await off.close();
+    expect(existsSync(marker)).toBe(false);
+    expect((await setBubblePlugin(bubble.data.id, "example-host", "on")).ok).toBe(true);
+  }, 30_000);
+
+  test("plugin.json schemes: a built-in or repeated scheme is refused, a valid one is kept", () => {
+    const cases: [string[], string | null][] = [
+      [["note", "crsr"], null],
+      [["https"], "scheme https is built in and cannot be claimed"],
+      [["mailto"], "scheme mailto is built in and cannot be claimed"],
+      [["note", "note"], "scheme note is declared twice"],
+      [["n"], "schemes.0"],
+      [["Note"], "schemes.0"],
+    ];
+    expect(cases.filter(([schemes, problem]) => !answers(schemes, problem))).toEqual([]);
+  });
 });
 
 describe("what plugin ui never breaks", () => {

@@ -4,6 +4,8 @@ export const bold = (s: string) => `\x1b[1m${s}\x1b[0m`;
 export const RESET = "\x1b[0m";
 export const linkOpen = (url: string) => `\x1b]8;;${url}\x1b\\`;
 export const LINK_CLOSE = "\x1b]8;;\x1b\\";
+export const INLINE_LINK = "orca=inline";
+export const inlineLinkOpen = (url: string) => `\x1b]8;${INLINE_LINK};${url}\x1b\\`;
 
 export type Cell = { at: number; end: number; text: string; width: number };
 
@@ -127,14 +129,14 @@ function* words(text: string): Generator<{ space: number } | { word: string; wid
 
 class Pen {
   sgr: string[] = [];
-  url = "";
+  link = "";
   apply(esc: string): void {
-    if (esc.startsWith("\x1b]")) this.url = /^\x1b\]8;[^;]*;([^\x07\x1b]*)/.exec(esc)?.[1] ?? "";
+    if (esc.startsWith("\x1b]")) this.link = /^\x1b\]8;[^;]*;[^\x07\x1b]/.test(esc) ? esc : "";
     else if (esc === RESET || esc === "\x1b[m") this.sgr = [];
     else this.sgr.push(esc);
   }
-  close(): string { return `${this.url !== "" ? LINK_CLOSE : ""}${this.sgr.length > 0 ? RESET : ""}`; }
-  open(): string { return `${this.sgr.join("")}${this.url !== "" ? linkOpen(this.url) : ""}`; }
+  close(): string { return `${this.link !== "" ? LINK_CLOSE : ""}${this.sgr.length > 0 ? RESET : ""}`; }
+  open(): string { return `${this.sgr.join("")}${this.link}`; }
 }
 
 class Filler {

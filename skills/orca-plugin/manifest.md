@@ -28,7 +28,8 @@ Every section is optional; missing ones are empty. A worked example of every sec
     "retention":[{ "tab": "notes", "archiveAfterDays": null, "purgeAfterDays": 30 }],
     "runner":   null,
     "bundles":  [],
-    "providers":[] },
+    "providers":[],
+    "schemes":  ["note"] },
   "activation": null,
   "repos": [{ "url": "https://github.com/3b1b/manim.git", "commit": "<40-hex commit>", "path": "vendor/manim" }] }
 ```
@@ -47,8 +48,11 @@ Every section is optional; missing ones are empty. A worked example of every sec
   `venv`, `__pycache__`, `dist`, `build`, dotfiles and what `.gitignore` lists); a device installing the plugin clones
   each repo at that commit and shows the URLs in the approval prompt. Keep the folder at `path` out of version control
   of the plugin itself.
+- `schemes`: link schemes your ui.ts draws inline in the chat (below): `"note"` claims `[label](note:<target>)`. A
+  scheme is lowercase (`[a-z][a-z0-9+.-]`, 2-32 long); `http`, `https`, `file` and `mailto` are built in and cannot be
+  claimed.
 - `orca plugin check` rejects duplicates (a tool or command twice, the same prompt line twice for one role; `reviewer`
-  is a worker) and actions naming undeclared commands.
+  is a worker; a scheme twice, or one another installed plugin claims) and actions naming undeclared commands.
 
 ## main.ts: activate(host)
 
@@ -113,7 +117,7 @@ renderables and types from `orca/ui` only (it re-exports `BoxRenderable`, `TextR
 OpenTUI), never `@opentui/core`.
 
 ```ts
-import { bold, BoxRenderable, fg, StyledText, TextRenderable, type Components, type TabComponent } from "orca/ui";
+import { bold, BoxRenderable, fg, StyledText, TextRenderable, underline, type Components, type TabComponent } from "orca/ui";
 import type { NotesContract } from "./contract";
 
 const notes: TabComponent = ({ ctx, width, height, theme, actions }) => {
@@ -128,6 +132,7 @@ const notes: TabComponent = ({ ctx, width, height, theme, actions }) => {
 export const components: Components<NotesContract> = {
   boxes: { "notes/added": ({ ctx, data, theme }) => new TextRenderable(ctx, { content: new StyledText([bold(fg(theme.accent)(data.text))]) }) },
   tabs: { notes },
+  inline: { note: ({ label, target, theme, actions }) => ({ spans: [fg(theme.accent)("◆ "), underline(label)], onClick: () => { actions.note(`note ${target}`); }, onHover: null }) },
 };
 ```
 
@@ -138,8 +143,7 @@ export const components: Components<NotesContract> = {
   parts are shown instead when the plugin is off, gone or not approved, ui.ts does not load, the data does not match,
   the component throws or returns no renderable, or one render takes over 50 ms (that box kind then stays on its
   parts until the TUI restarts). All boxes drawn in one frame share 100 ms: past it the rest show their parts until
-  the next resize. Reasons go to the chat's `logs/ui.log` and once to the TUI's status line. Links from other
-  plugins' `links` patterns apply to parts, not inside a component.
+  the next resize. Reasons go to the chat's `logs/ui.log` and once to the TUI's status line.
 - A tab component is a whole page below the tab line: it gets `{ ctx, width, height, theme, actions, plugin }` once
   when the tab opens and returns `{ node, key, resize, refresh, dispose, hint }`. `key(key)` sees every key but Esc
   first and returns `true` when it used it (otherwise `q`, Tab, h/l and 1-9 move between pages); mouse handlers on
@@ -148,6 +152,17 @@ export const components: Components<NotesContract> = {
   and shown in the status line. Building the view and each `key`, `refresh` and `resize` get 250 ms; one that throws
   or takes longer ends the component and the page shows the host's `host.tab` rows, so keep that provider as the
   fallback.
+- An inline link is a markdown link the model writes in a reply, `[app.ts](note:n1)`, whose scheme is in your
+  `schemes`. Tell the model the syntax with a fixed `prompt` line (no dates or counts in it, so the prompt cache
+  holds). The TUI calls `inline[scheme]` with `{ label, target, url, theme, actions, plugin }` (`target` is the URL
+  after `scheme:`, `plugin.directory` the chat's folder) and draws the returned `{ spans, onClick, onHover }` in
+  place of the link, inside the paragraph or list item: `spans` are strings or `fg(...)`/`bold(...)` chunks, one line
+  of at most 60 columns (newlines are dropped, spaces do not wrap). `onClick` runs on a click and `onHover` when the
+  pointer comes onto it (both get 250 ms; start async work and return); with both `null` the text is not clickable.
+  Links in code spans and code blocks stay text. The label alone shows, dim and underlined with no action, when no
+  enabled plugin claims the scheme, ui.ts is not approved or does not load, the component is missing, throws, returns
+  no view or takes over 20 ms (that scheme then stays on labels until the TUI restarts). Rendering never changes the
+  saved reply, so old chats draw the same way. When two enabled plugins claim one scheme, the first by name keeps it.
 - Limits are measured, not enforced: orca runs your code on the TUI's thread and checks the time after it returns,
   so a synchronous endless loop hangs orca and cannot be stopped. A throw that escapes (a rejected promise nobody
   catches, a throwing timer or mouse handler) is traced to your folder by its stack: it is logged, your boxes go back
@@ -164,6 +179,7 @@ export const components: Components<NotesContract> = {
 - `theme`: `text`, `muted`, `faint`, `accent`, `border`, `surface`, `tones` (normal, good, warn, bad, dim) as hex, and
   `colour` (false under `NO_COLOR`).
 - Test components with `orca/ui/testing`: `drawBoxForTest(component, data, width, actions)` gives the drawn text,
+  `drawInlineForTest(component, label, url, actions)` the drawn text with `click()` and `hover()`,
   `openTabForTest(component, width, height, actions)` a probe with `frame()`, `press(name, text)`, `resize`,
   `refresh`, `hint`, `failed`, `close`; `fakeActions()` records the calls. `orca plugin check` type-checks ui.ts
   against `orca/ui` and runs these tests.

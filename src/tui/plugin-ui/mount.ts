@@ -23,15 +23,15 @@ export const uiKey = (key: Key): UiKey => ({ name: key.name, text: key.text ?? n
 const destroy = (node: Renderable): void => { try { node.destroyRecursively(); } catch { node.visible = false; } };
 const calm = (run: (() => void) | null): void => { try { run?.(); } catch { return; } };
 
-type Timed<T> = { ok: true; value: T; ms: number } | { ok: false; error: string; ms: number };
+export type Timed<T> = { ok: true; value: T; ms: number } | { ok: false; error: string; ms: number };
 
-function timed<T>(run: () => T): Timed<T> {
+export function timed<T>(run: () => T): Timed<T> {
   const started = performance.now();
   try { const value = run(); return { ok: true, value, ms: performance.now() - started }; }
   catch (error) { return { ok: false, error: `threw: ${errorMessage(error)}`, ms: performance.now() - started }; }
 }
 
-const late = (ms: number, budget: number): string => `took ${String(Math.round(ms))} ms (the limit is ${String(budget)} ms)`;
+export const late = (ms: number, budget: number): string => `took ${String(Math.round(ms))} ms (the limit is ${String(budget)} ms)`;
 
 const boxParts = (made: unknown): { node: Renderable; dispose: (() => void) | null } | null => {
   if (made instanceof Renderable) return { node: made, dispose: null };

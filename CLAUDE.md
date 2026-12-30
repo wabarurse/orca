@@ -25,8 +25,9 @@ Rules:
   only importer": only the TUI imports it (`src/tui/plugin-ui/`: lazily, after checking the folder still has the
   approved hash the host loaded, bundled with `Bun.build` into `.runtime/ui/<name>-<hash>.js`), through `orca/ui` (`src/tui/plugin-ui/api.ts`, OpenTUI renderables re-exported from
   the TUI's own copy, registered by `src/tui/plugin-ui/modules.ts`; `orca/ui/testing` for plugin tests). It exports
-  `components: { boxes, tabs }`; a box whose component is missing, failing or slow falls back to its saved parts, a tab
-  to its `host.tab` rows; a throw that escapes it (traced by stack, `src/tui/plugin-ui/faults.ts`) is logged instead of
+  `components: { boxes, tabs, inline }`; a box whose component is missing, failing or slow falls back to its saved parts, a tab
+  to its `host.tab` rows, an inline link (a markdown link in a reply whose scheme the plugin claims in plugin.json
+  `schemes`, drawn by `src/tui/plugin-ui/inline.ts` while the markdown renders) to its label; a throw that escapes it (traced by stack, `src/tui/plugin-ui/faults.ts`) is logged instead of
   ending the TUI. `actions.tool` runs through the same dispatch as an agent's call (`src/core/host/user-tool.ts`:
   tool.before/after hooks, a span). Agents, the daemon, the host, `-p` and the CLI never import it.
 - Keep tool descriptions and role prompts stable (the prompt cache depends on them); plugin prompt lines too.

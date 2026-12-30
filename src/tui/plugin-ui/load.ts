@@ -5,16 +5,18 @@ import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../../co
 import { writeAtomic } from "../../core/conversations";
 import type { RegistryPlugin } from "../../core/host/plugin";
 import { approvalOf, pluginHash } from "../../core/plugins/loader";
-import type { BoxComponent, TabComponent } from "./api";
+import type { BoxComponent, InlineComponent, TabComponent } from "./api";
 import { watchUiFolder } from "./faults";
 import { registerUiModules } from "./modules";
 
-export type Loaded = { boxes: Map<string, BoxComponent<unknown>>; tabs: Map<string, TabComponent> };
+export type Loaded = { boxes: Map<string, BoxComponent<unknown>>; tabs: Map<string, TabComponent>; inline: Map<string, InlineComponent> };
+export const nothingLoaded = (): Loaded => ({ boxes: new Map(), tabs: new Map(), inline: new Map() });
 
 const isFunction = (value: unknown): boolean => typeof value === "function";
 const Boxes = z.record(z.string(), z.custom<BoxComponent<unknown>>(isFunction)).default({});
 const Tabs = z.record(z.string(), z.custom<TabComponent>(isFunction)).default({});
-const UiModule = z.object({ components: z.object({ boxes: Boxes, tabs: Tabs }) });
+const Inline = z.record(z.string(), z.custom<InlineComponent>(isFunction)).default({});
+const UiModule = z.object({ components: z.object({ boxes: Boxes, tabs: Tabs, inline: Inline }) });
 
 const imported = new Map<string, Promise<Result<Loaded>>>();
 
@@ -62,10 +64,11 @@ async function importUi(plugin: RegistryPlugin, path: string): Promise<Result<Lo
   try { module = await import(file.data); }
   catch (error) { return fail(`${plugin.manifest.ui ?? "ui"} does not load: ${errorMessage(error)}`); }
   const parsed = UiModule.safeParse(module);
-  if (!parsed.success) return fail(`${plugin.manifest.ui ?? "ui"} must export components: { boxes: { <event>: props => renderable }, tabs: { <tab>: props => view } }`);
+  if (!parsed.success) return fail(`${plugin.manifest.ui ?? "ui"} must export components: { boxes: { <event>: props => renderable }, tabs: { <tab>: props => view }, inline: { <scheme>: props => { spans, onClick, onHover } } }`);
   return ok({
     boxes: new Map(Object.entries(parsed.data.components.boxes)),
     tabs: new Map(Object.entries(parsed.data.components.tabs)),
+    inline: new Map(Object.entries(parsed.data.components.inline)),
   });
 }
 

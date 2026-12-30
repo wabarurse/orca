@@ -1,11 +1,14 @@
 import { z } from "zod";
 import type { RegistryPlugin } from "../../core/host/plugin";
 import type { BlockEntry } from "../../core/types";
-import type { screens } from "../components";
+import { inlineLinkOpen, LINK_CLOSE, type InlineLinks, type screens } from "../components";
 import { noCustomBoxes, type CustomBoxes } from "../view";
 import type { BoxComponent, TabComponent, UiActions } from "./api";
-import { loadUi, type Loaded } from "./load";
-import { drawBox, FRAME_BOXES_MS, MountedTab, uiTheme } from "./mount";
+import { drawInline, type InlineHandlers } from "./inline";
+import { loadUi, nothingLoaded, type Loaded } from "./load";
+import { drawBox, FRAME_BOXES_MS, late, MountedTab, timed, uiTheme } from "./mount";
+
+export const INLINE_ACTION_MS = 250;
 
 export type ComponentsEnv = {
   conversation: string;
@@ -21,6 +24,8 @@ const schemaOf = (raw: Record<string, unknown>): z.ZodType => {
 
 export class ChatComponents {
   private plugins = new Map<string, RegistryPlugin>();
+  private schemes = new Map<string, RegistryPlugin>();
+  private readonly handlers = new Map<string, InlineHandlers & { plugin: string; slot: string }>();
   private readonly ready = new Map<string, Loaded>();
   private readonly loading = new Set<string>();
   private readonly slow = new Set<string>();
@@ -29,6 +34,7 @@ export class ChatComponents {
   private spent = 0;
   private skipped = false;
   custom: CustomBoxes = noCustomBoxes;
+  links: InlineLinks | null = null;
 
   constructor(private readonly env: ComponentsEnv) {}
 
@@ -38,6 +44,7 @@ export class ChatComponents {
     if (key === this.key) return;
     this.key = key;
     this.plugins = new Map(withUi.map(plugin => [plugin.name, plugin]));
+    this.schemes = this.claims(withUi);
     this.ready.clear();
     this.schemas.clear();
     this.rebuild();
@@ -47,7 +54,7 @@ export class ChatComponents {
 
   fault(plugin: string): void {
     if (!this.plugins.has(plugin)) return;
-    this.ready.set(plugin, { boxes: new Map(), tabs: new Map() });
+    this.ready.set(plugin, nothingLoaded());
     this.rebuild();
     this.env.changed();
   }
@@ -70,8 +77,9 @@ export class ChatComponents {
     if (known !== undefined) return known;
     const loaded = await loadUi(plugin);
     if (this.plugins.get(plugin.name) !== plugin) return null;
-    if (!loaded.ok) { this.env.problem(plugin.name, loaded.error); this.ready.set(plugin.name, { boxes: new Map(), tabs: new Map() }); return null; }
+    if (!loaded.ok) { this.env.problem(plugin.name, loaded.error); this.ready.set(plugin.name, nothingLoaded()); return null; }
     this.ready.set(plugin.name, loaded.data);
+    for (const problem of inlineProblems(plugin, loaded.data)) this.env.problem(plugin.name, problem);
     return loaded.data;
   }
 
@@ -80,18 +88,76 @@ export class ChatComponents {
     this.loading.add(plugin.name);
     this.load(plugin).then(loaded => {
       this.loading.delete(plugin.name);
-      if (loaded !== null && loaded.boxes.size > 0) { this.rebuild(); this.env.changed(); }
+      if (loaded !== null && (loaded.boxes.size > 0 || loaded.inline.size > 0)) { this.rebuild(); this.env.changed(); }
     }, (error: unknown) => { this.loading.delete(plugin.name); this.env.problem(plugin.name, String(error)); });
   }
 
   private overBudget(plugin: string): void {
     if (this.skipped) return;
     this.skipped = true;
-    this.env.problem(plugin, `boxes took over ${String(FRAME_BOXES_MS)} ms in one frame; the rest show their saved parts until the next resize`);
+    this.env.problem(plugin, `boxes took over ${String(FRAME_BOXES_MS)} ms in one frame; the rest show their saved parts (inline links their labels) until the next resize`);
   }
 
   private rebuild(): void {
     this.custom = this.plugins.size === 0 ? noCustomBoxes : (block, width) => this.box(block, width);
+    this.links = this.schemes.size === 0 ? null : (url, label) => this.inline(url, label);
+    this.handlers.clear();
+  }
+
+  private claims(plugins: RegistryPlugin[]): Map<string, RegistryPlugin> {
+    const owners = new Map<string, RegistryPlugin>();
+    for (const plugin of [...plugins].sort((a, b) => a.name.localeCompare(b.name))) {
+      for (const scheme of plugin.manifest.contributes.schemes) {
+        const owner = owners.get(scheme);
+        if (owner === undefined) owners.set(scheme, plugin);
+        else this.env.problem(plugin.name, `scheme ${scheme} is also claimed by ${owner.name}, which keeps it`);
+      }
+    }
+    return owners;
+  }
+
+  private inline(url: string, label: string): string | null {
+    const scheme = url.slice(0, url.indexOf(":")).toLowerCase();
+    const plugin = this.schemes.get(scheme);
+    if (plugin === undefined) return null;
+    const loaded = this.ready.get(plugin.name);
+    if (loaded === undefined) { this.request(plugin); return null; }
+    const component = loaded.inline.get(scheme);
+    const slot = `${plugin.name}\0inline:${scheme}`;
+    if (component === undefined || this.slow.has(slot)) return null;
+    if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); return null; }
+    const drawn = drawInline(component, { ...this.base(plugin), label, target: url.slice(scheme.length + 1), url });
+    this.spent += drawn.ms;
+    if (!drawn.ok) {
+      if (drawn.slow) this.slow.add(slot);
+      this.env.problem(plugin.name, `inline ${scheme} ${drawn.error}; showing the label`);
+      return null;
+    }
+    if (drawn.handlers.onClick === null && drawn.handlers.onHover === null) return drawn.text;
+    this.handlers.set(url, { ...drawn.handlers, plugin: plugin.name, slot });
+    return `${inlineLinkOpen(url)}${drawn.text}${LINK_CLOSE}`;
+  }
+
+  click(url: string): boolean {
+    const handler = this.handlers.get(url);
+    if (handler?.onClick === null || handler === undefined) return false;
+    this.handle(handler, "click", handler.onClick);
+    return true;
+  }
+
+  hover(url: string): void {
+    const handler = this.handlers.get(url);
+    if (handler !== undefined && handler.onHover !== null) this.handle(handler, "hover", handler.onHover);
+  }
+
+  private handle(handler: { plugin: string; slot: string }, what: string, run: () => void): void {
+    const done = timed(run);
+    const problem = !done.ok ? done.error : done.ms > INLINE_ACTION_MS ? late(done.ms, INLINE_ACTION_MS) : null;
+    if (problem === null) return;
+    this.slow.add(handler.slot);
+    this.env.problem(handler.plugin, `inline ${what} ${problem}; showing the label`);
+    this.rebuild();
+    this.env.changed();
   }
 
   private valid(plugin: RegistryPlugin, kind: string, data: unknown): boolean {
@@ -125,4 +191,12 @@ export class ChatComponents {
       },
     };
   }
+}
+
+function inlineProblems(plugin: RegistryPlugin, loaded: Loaded): string[] {
+  const declared = plugin.manifest.contributes.schemes;
+  return [
+    ...declared.filter(scheme => !loaded.inline.has(scheme)).map(scheme => `scheme ${scheme} has no components.inline.${scheme} in ${plugin.manifest.ui ?? "ui.ts"}; its links show their label`),
+    ...[...loaded.inline.keys()].filter(scheme => !declared.includes(scheme)).map(scheme => `components.inline.${scheme} is not in plugin.json schemes, so it is never used`),
+  ];
 }

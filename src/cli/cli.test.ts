@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAntigravityProfiles, selectAntigravityProfile } from "../api/auth/antigravity-profiles";
@@ -163,6 +163,21 @@ describe("orca plugin", () => {
     expect(output).toContain("ok   types");
     expect(output).toContain("older-ui: all checks passed");
     expect(code).toBe(0);
+  }, 60_000);
+
+  test("plugin check refuses a link scheme another installed plugin already claims", async () => {
+    const write = async (dir: string, name: string): Promise<string> => {
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "plugin.json"), JSON.stringify({ name, description: "d", ui: "ui.ts", contributes: { schemes: ["crsr"] } }));
+      await writeFile(join(dir, "ui.ts"), `export const components = { boxes: {}, tabs: {}, inline: { crsr: ({ label }: { label: string }) => ({ spans: [label], onClick: null, onHover: null }) } };\n`);
+      return dir;
+    };
+    await write(join(paths.plugins, "crsr"), "crsr");
+    const { code, output } = await cli("check", await write(join(home.path(), "drafts", "crsr-too"), "crsr-too"));
+    expect(output).toContain("inline links crsr:");
+    expect(output).toContain("FAIL scheme crsr is already claimed by the installed plugin crsr");
+    expect(code).toBe(1);
+    await rm(join(paths.plugins, "crsr"), { recursive: true, force: true });
   }, 60_000);
 
   test("event contracts are types for every sender and receiver: plugin check passes a correct receiver and fails an unknown event or a wrong payload", async () => {
