@@ -1,3 +1,4 @@
+import { nowServing } from "../guard/gate";
 import { createServer, type Server, type Socket } from "node:net";
 import { appendFile, mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -592,6 +593,7 @@ export async function bindHost(conversation: string, log: (text: string) => void
 
 export async function runHost(conversation: string, log: (text: string) => void): Promise<number> {
   if (await readConversation(conversation) === null) { log(`no conversation ${conversation}\n`); return 1; }
+  nowServing("host");
   let stopping: (() => void) | null = null;
   const done = new Promise<void>(resolve => { stopping = resolve; });
   const stop = (): void => { stopping?.(); };

@@ -1,7 +1,7 @@
 import { loadConfig, type Config } from "../../config";
 import { put } from "../inbox";
 import { MemoryLevel, type Verdict } from "./level";
-import { forgetCommands, holdLease, leaseHeld, recordStop, roots, takeStops, writeState } from "./registry";
+import { forgetCommands, holdLease, leaseHeld, recordStop, roots, takeStops, writeHeld } from "./registry";
 import { system } from "./system";
 import { commandTrees, fastestGrowing, type Tree } from "./trees";
 import type { Proc, System } from "./types";
@@ -11,7 +11,7 @@ const CALM_SCAN_MS = 5000, FORGET_EVERY_MS = 60_000, CONFIG_MS = 5000, GROWTH_MS
 const TERM_MS = 1500, SETTLE_MS = 5000, DOOMED_MS = 30_000;
 
 export type Signal = (pid: number, signal: "SIGTERM" | "SIGKILL") => void;
-type Settings = Pick<Config, "memoryGuard" | "memoryFloorPercent">;
+type Settings = Pick<Config, "memoryGuard" | "memoryFloorPercent" | "maxCommandProcesses">;
 type Scan = { at: number; sizes: Map<string, number> };
 
 const gigabytes = (bytes: number): string => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
@@ -30,8 +30,14 @@ export class MemoryGuard {
     const verdict = settings.memoryGuard ? this.level.add(this.read(), now, settings.memoryFloorPercent / 100) : { level: "ok" as const, reason: "the memory guard is off" };
     const scanned = this.scans.at(-1)?.at ?? Number.NEGATIVE_INFINITY;
     if (verdict.level !== "ok" || this.doomed.size > 0 || now - scanned >= CALM_SCAN_MS || now < scanned) this.scan(verdict, now);
-    writeState(verdict, this.processes, now);
+    writeHeld(this.held(verdict, settings), now);
     return verdict;
+  }
+
+  private held(verdict: Verdict, { maxCommandProcesses }: Settings): string | null {
+    if (verdict.level !== "ok") return `this machine is running out of memory (${verdict.reason})`;
+    return this.processes < maxCommandProcesses ? null
+      : `commands started by agents already run ${String(this.processes)} processes on this machine (maxCommandProcesses ${String(maxCommandProcesses)} in config.toml)`;
   }
 
   private read(): ReturnType<System["reading"]> {

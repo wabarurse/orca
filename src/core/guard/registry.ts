@@ -3,10 +3,10 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:f
 import { join } from "node:path";
 import { z } from "zod";
 import { errorCode, errorMessage, fail, ok, paths, type Result } from "../../config";
+import { refuse } from "../runner/refusal";
 import { system } from "./system";
 import type { CommandRoot, Known } from "./trees";
 import { GUARD_ENV } from "./types";
-import type { Level, Verdict } from "./level";
 
 export type LaunchKind = "daemon" | "host" | "agent";
 export type Limits = { maxProcesses: number; maxStartsPerMinute: number };
@@ -20,7 +20,7 @@ const Count = z.object({ n: z.number() });
 const Row = z.object({ id: z.string(), pid: z.number().nullable(), started: z.number().nullable(), at: z.number() });
 const StartedRow = z.object({ id: z.string(), home: z.string(), conversation: z.string(), agent: z.string(), label: z.string(), tool: z.enum(["bash", "plugin"]) });
 const StopRow = StartedRow.extend({ reason: z.string() });
-const StateRow = z.object({ level: z.enum(["ok", "warning", "critical"]), reason: z.string(), processes: z.number(), at: z.number() }).nullable();
+const StateRow = z.object({ held: z.string().nullable(), at: z.number() }).nullable();
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS launches (id TEXT PRIMARY KEY, kind TEXT NOT NULL, pid INTEGER, started INTEGER, at INTEGER NOT NULL, serving INTEGER NOT NULL);
@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS starts (at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, home TEXT NOT NULL, conversation TEXT NOT NULL, agent TEXT NOT NULL, label TEXT NOT NULL, tool TEXT NOT NULL, pid INTEGER, started INTEGER, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS stops (id TEXT PRIMARY KEY, home TEXT NOT NULL, conversation TEXT NOT NULL, agent TEXT NOT NULL, label TEXT NOT NULL, tool TEXT NOT NULL, reason TEXT NOT NULL, at INTEGER NOT NULL, told INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS lease (one INTEGER PRIMARY KEY CHECK (one = 1), owner TEXT NOT NULL, at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS state (one INTEGER PRIMARY KEY CHECK (one = 1), level TEXT NOT NULL, reason TEXT NOT NULL, processes INTEGER NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS state (one INTEGER PRIMARY KEY CHECK (one = 1), held TEXT, at INTEGER NOT NULL);
 `;
 
 export const guardFolder = (): string => {
@@ -87,15 +87,15 @@ export function claimLaunch(kind: LaunchKind, limits: Limits, now: number): Resu
     for (const row of z.array(Row).parse(db.query("SELECT id, pid, started, at FROM launches").all())) if (!alive(row, now)) db.query("DELETE FROM launches WHERE id=?").run(row.id);
     db.query("DELETE FROM starts WHERE at<=? OR at>?").run(now - MINUTE_MS, now + MINUTE_MS);
     const running = Count.parse(db.query("SELECT count(*) AS n FROM launches").get()).n;
-    if (running >= limits.maxProcesses) return fail(`orca already runs ${String(running)} daemons, plugin hosts and agents on this machine (maxProcesses ${String(limits.maxProcesses)} in config.toml); this ${kind} was not started. Close chats or stop agents you no longer need`);
+    if (running >= limits.maxProcesses) return refuse(`orca already runs ${String(running)} daemons, plugin hosts and agents on this machine (maxProcesses ${String(limits.maxProcesses)} in config.toml); this ${kind} was not started. Close chats or stop agents you no longer need`);
     const recent = Count.parse(db.query("SELECT count(*) AS n FROM starts").get()).n;
-    if (recent >= limits.maxStartsPerMinute) return fail(`orca started ${String(recent)} processes on this machine in the last minute (maxStartsPerMinute ${String(limits.maxStartsPerMinute)} in config.toml); this ${kind} was not started. Try again in a minute`);
+    if (recent >= limits.maxStartsPerMinute) return refuse(`orca started ${String(recent)} processes on this machine in the last minute (maxStartsPerMinute ${String(limits.maxStartsPerMinute)} in config.toml); this ${kind} was not started. Try again in a minute`);
     db.query("INSERT INTO starts VALUES (?)").run(now);
     db.query("INSERT INTO launches VALUES (?,?,NULL,NULL,?,0)").run(id, kind, now);
     return ok(id);
   }).immediate());
   if (claimed.ok) return claimed.data;
-  return claimed.error.busy ? fail(`too many orca processes are starting at once; this ${kind} was not started. Try again in a minute`) : ok(id);
+  return claimed.error.busy ? refuse(`too many orca processes are starting at once; this ${kind} was not started. Try again in a minute`) : ok(id);
 }
 
 export function launchedAs(id: string, pid: number | null): void {
@@ -163,14 +163,13 @@ export function leaseHeld(now: number): boolean {
   return quietly(false, db => db.query("SELECT 1 FROM lease WHERE at>=? AND at<=?").get(now - LEASE_MS, now + LEASE_MS) !== null);
 }
 
-export function writeState(verdict: Verdict, processes: number, now: number): void {
-  quietly(null, db => db.query("INSERT INTO state VALUES (1,?,?,?,?) ON CONFLICT(one) DO UPDATE SET level=excluded.level, reason=excluded.reason, processes=excluded.processes, at=excluded.at").run(verdict.level, verdict.reason, processes, now));
+export function writeHeld(held: string | null, now: number): void {
+  quietly(null, db => db.query("INSERT INTO state VALUES (1,?,?) ON CONFLICT(one) DO UPDATE SET held=excluded.held, at=excluded.at").run(held, now));
 }
 
-export function readGuardState(now: number): { level: Level; reason: string; processes: number } {
-  const unknown = { level: "ok" as const, reason: "", processes: 0 };
-  const row = quietly(null, db => StateRow.parse(db.query("SELECT level, reason, processes, at FROM state").get()));
-  return row === null || Math.abs(now - row.at) > STATE_FRESH_MS ? unknown : row;
+export function heldBack(now = Date.now()): string | null {
+  const row = quietly(null, db => StateRow.parse(db.query("SELECT held, at FROM state").get()));
+  return row === null || Math.abs(now - row.at) > STATE_FRESH_MS ? null : row.held;
 }
 
 export function recordStop(id: string, reason: string, now: number): Started | null {

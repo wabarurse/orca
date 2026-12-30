@@ -4,10 +4,10 @@ export type Level = "ok" | "warning" | "critical";
 export type Verdict = { level: Level; reason: string };
 type Sample = { at: number; reading: Reading };
 
-const WINDOW_MS = 5000, RECENT_MS = 1500, GAP_MS = 5000;
+const WINDOW_MS = 5000, RECENT_MS = 1000, GAP_MS = 5000;
 const RAISE_AFTER_MS = 2000, CLEAR_AFTER_MS = 5000;
 const EASE = 1.25;
-const WARN = { seconds: 30, below: 0.4, pressedSeconds: 120 };
+const WARN = { seconds: 30, below: 0.25, pressedSeconds: 120 };
 const CRITICAL = { seconds: 10, below: 0.15 };
 const RANK: Record<Level, number> = { ok: 0, warning: 1, critical: 2 };
 

@@ -1,3 +1,5 @@
+import { nowServing } from "../guard/gate";
+import { startGuard } from "../guard/guard";
 import { watch, type FSWatcher } from "node:fs";
 import { archiveDue } from "../retention";
 import { mkdir } from "node:fs/promises";
@@ -78,6 +80,8 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
   if (release === null) { options.log("another daemon holds this conversation\n"); return 70; }
   const settled = await settleBubble(conversation);
   if (!settled.ok) options.log(`bubble: ${settled.error}\n`);
+  nowServing("daemon");
+  const unguard = startGuard(conversation, options.log);
   const transcript = openTranscript(paths.transcript(conversation, "orchestrator"));
   const userSeen = new Set<string>();
   let rolling: RollingCompactor | null = null;
@@ -205,6 +209,7 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
       wake = null;
     }
   } finally {
+    unguard();
     for (const w of watchers_) w.close();
     idle.close();
     await flushSpans();

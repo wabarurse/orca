@@ -1,3 +1,5 @@
+import { nowServing } from "../guard/gate";
+import { startGuard } from "../guard/guard";
 import { announce, emitCore } from "../events";
 import { put } from "../inbox";
 import { callText, resultText } from "../toolview";
@@ -47,6 +49,8 @@ export async function agentProcess(args: AgentArgs, out: (text: string) => void 
   const release = await hold(args.conversation, args.agent);
   if (release === null) { out(`${args.agent} already runs in another process (${describeOwner(await holder(args.conversation, args.agent))}); this start is refused\n`); return 70; }
   if (await updateOwnRun(args, { state: "running", ...pidPatch(process.pid) }) === null) { await release(); out(`run ${args.run} of ${args.agent} was replaced before it started\n`); return 70; }
+  nowServing("agent");
+  const unguard = startGuard(null, out);
   const launched = Date.parse(record.startedAt);
   spanRecorder(args.conversation, args.agent, emit).begin("spawn", args.agent, Number.isFinite(launched) ? launched : null, null).end({ runner: record.runner, bundle: record.bundle });
   who = { agent: args.agent, role: record.role, branch: record.branch };
@@ -72,6 +76,7 @@ export async function agentProcess(args: AgentArgs, out: (text: string) => void 
   if (status !== "cancelled") await emitCore(args.conversation, "core/agent.stopped", { ...who, state });
   if (status === "failed") out(`\n${args.agent} failed: ${error ?? "unknown error"}\n`);
   await flushSpans();
+  unguard();
   if (!progress.reported && status !== "cancelled") {
     const why = status === "failed" ? `failed: ${error ?? "unknown error"}` : "finished without reporting";
     await put(args.conversation, "orchestrator", args.agent, `[agent-exit] ${args.agent} ${why} (last tool: ${progress.lastTool ?? "none"}; log: ${record.log})`, { images: [], delivery: "steer" });

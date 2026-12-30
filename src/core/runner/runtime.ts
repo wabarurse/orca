@@ -16,6 +16,8 @@ import { ensureDataDirs } from "../bubbles";
 import { trustState } from "../trust";
 import { plainRunner } from "./plain";
 import { beginRun, held, listRuns, live, liveNow, newRun, pidPatch, readRun, running, updateOwnRun, type RunRecord } from "./runs";
+import { claimStart, heldText } from "../guard/gate";
+import { heldBack, launchedAs, launchFailed } from "../guard/registry";
 import { CHAIN_ENV, nextChain } from "./chain";
 import { selfCommand } from "./self";
 import { slug, workspaceFor } from "./worktree";
@@ -67,7 +69,11 @@ export async function launch(record: RunRecord, cwd: string, extra: string[], co
   const argv = [...self.data, command, "--conversation", record.conversation, "--agent", record.agent, "--run", record.run, ...extra];
   await mkdir(paths.logs(record.conversation), { recursive: true, mode: 0o700 });
   const env = { ...agentEnv(record.conversation, record.agent, data.ok ? data.data : paths.data(record.conversation)), [CHAIN_ENV]: chain.data };
-  const { handle, pid } = await runner.start({ conversation: record.conversation, agent: record.agent, argv, cwd, env, log: record.log });
+  const claimed = await claimStart(command);
+  if (!claimed.ok) return notStarted(record, claimed.error);
+  const { handle, pid } = await runner.start({ conversation: record.conversation, agent: record.agent, argv, cwd, env: { ...env, ...claimed.data.env }, log: record.log })
+    .catch((error: unknown) => { launchFailed(claimed.data.id); throw error; });
+  launchedAs(claimed.data.id, pid);
   return ok((await updateOwnRun(record, current => current.pid !== null ? { handle } : { handle, ...pidPatch(pid) })) ?? record);
 }
 
@@ -133,6 +139,8 @@ export function runtimeFor(conversation: string, self: string, confirm: (questio
         await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
         return { ...toInfo(existing), state: "running", delivered: true };
       }
+      const holding = heldBack();
+      if (holding !== null) throw new Error(heldText(agent, holding));
       const available = await runnerNames(conversation);
       if (request.runner !== null && !available.includes(request.runner)) throw new Error(`unknown runner ${request.runner}; this bubble has ${available.join(", ")}`);
       if (wanted.model !== null || wanted.effort !== null) settled(await checkAgentModel(conversation, chosen));

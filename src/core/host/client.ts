@@ -6,7 +6,10 @@ import { z } from "zod";
 import { BUILD_ID, errorMessage, fail, loadConfig, ok, parseJson, paths, type Result } from "../../config";
 import { lockHeld, lockOwner, ownerAlive, pidAlive, tryStorageLock } from "../lock";
 import { builtinPlugins, forgetPluginModules } from "../plugins/loader";
+import { claimStart } from "../guard/gate";
+import { launchedAs, launchFailed } from "../guard/registry";
 import { CHAIN_ENV, nextChain } from "../runner/chain";
+import { wasRefused } from "../runner/refusal";
 import { selfCommand } from "../runner/self";
 import { HostMessage, type UiAsk } from "./protocol";
 import { bindHost, HelloRecord, STARTED, type PluginHost, type Serving } from "./server";
@@ -16,7 +19,7 @@ export type Frontend = (ask: UiAsk) => Promise<unknown>;
 export type CallOptions = { frontend: Frontend | null; signal: AbortSignal | null; repeat: boolean; stream: ((data: unknown) => void) | null };
 const NO_OPTIONS: CallOptions = { frontend: null, signal: null, repeat: false, stream: null };
 
-export const HOST_LIMITS = { pollMs: 10, startMs: 120_000, retryMs: 3000, quickMs: 45_000, slowMs: 120_000, stopMs: 2000, cancelMs: 3000, pulseMs: 5000, misses: 6 };
+export const HOST_LIMITS = { pollMs: 10, startMs: 120_000, retryMs: 3000, refusedMs: 30_000, quickMs: 45_000, slowMs: 120_000, stopMs: 2000, cancelMs: 3000, pulseMs: 5000, misses: 6 };
 
 const QUICK = ["hello", "registry", "hook", "status", "tab.rows", "tab.details", "memory", "runners", "reload", "stop"];
 const SLOW = ["drain", "lifecycle", "emit"];
@@ -251,17 +254,20 @@ async function spawnHost(conversation: string): Promise<Result<{ exited: () => b
   if (!self.ok) return self;
   const chain = nextChain(process.env[CHAIN_ENV], (await loadConfig()).maxLaunchDepth, Date.now());
   if (!chain.ok) return chain;
+  const claimed = await claimStart("host");
+  if (!claimed.ok) return claimed;
   try {
     mkdirSync(paths.logs(conversation), { recursive: true, mode: 0o700 });
     const fd = openSync(join(paths.logs(conversation), "host.log"), "a");
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !["ORCA_AGENT", "ORCA_DATA", "ORCA_ARTIFACTS"].includes(key)) env[key] = value;
-    env[CHAIN_ENV] = chain.data;
+    Object.assign(env, claimed.data.env, { [CHAIN_ENV]: chain.data });
     const proc = Bun.spawn([...self.data, "host", "--conversation", conversation], { cwd: paths.root, env, stdin: "ignore", stdout: fd, stderr: fd, detached: true });
+    launchedAs(claimed.data.id, proc.pid);
     proc.unref();
     closeSync(fd);
     return ok({ exited: () => proc.exitCode !== null || proc.signalCode !== null, refused: () => proc.exitCode === HOST_TAKEN });
-  } catch (error) { return fail(errorMessage(error)); }
+  } catch (error) { launchFailed(claimed.data.id); return fail(errorMessage(error)); }
 }
 
 export async function ensureHost(conversation: string): Promise<Result<string>> {
@@ -273,7 +279,7 @@ export async function ensureHost(conversation: string): Promise<Result<string>> 
   if (ready !== null) return ok(ready);
   const key = keyOf(conversation);
   const recent = failures.get(key);
-  if (recent !== undefined && Date.now() - recent.at < HOST_LIMITS.retryMs) return fail(recent.error);
+  if (recent !== undefined && Date.now() - recent.at < (wasRefused(recent.error) ? HOST_LIMITS.refusedMs : HOST_LIMITS.retryMs)) return fail(recent.error);
   if (!await Bun.file(paths.meta(conversation)).exists()) return fail(`plugin host unavailable: no conversation ${conversation}`);
   await mkdir(paths.host(conversation), { recursive: true, mode: 0o700 });
   const release = await tryStorageLock(startingLock(conversation), conversation);
