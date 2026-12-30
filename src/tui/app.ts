@@ -24,8 +24,9 @@ import { userTool } from "../core/host/user-tool";
 import { setFaultReport, type Fault } from "./plugin-ui/faults";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
 import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, pluginData, readBubble, setBubblePlugin, settleBubble } from "../core/bubbles";
-import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
+import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
 import { tabHolder, tabName, type Holder } from "./tab-holder";
+import { selfCommand } from "../core/runner/self";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
@@ -1006,9 +1007,9 @@ export class App {
 
   private async openTab(orc: Orc): Promise<void> {
     const command = `orca open ${orc.id}`;
-    let argv: string[];
-    try { argv = [...selfCommand(), "open", orc.id]; } catch (error) { this.flash(errorMessage(error), true); return; }
-    const opened = await this.deps.newTab(argv, orc.directory);
+    const self = selfCommand();
+    if (!self.ok) { this.flash(self.error, true); return; }
+    const opened = await this.deps.newTab([...self.data, "open", orc.id], orc.directory);
     if (opened.ok) { this.palette = null; this.flash(`${orc.name}: ${opened.data}`); return; }
     const copied = await this.copyText(command);
     this.flash(copied.ok ? `${opened.error}; copied \`${command}\`: paste it in a new terminal tab` : `${opened.error}; run \`${command}\` in a new terminal tab`);

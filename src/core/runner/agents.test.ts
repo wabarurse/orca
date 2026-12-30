@@ -102,6 +102,7 @@ describe("runners and agent launch", () => {
       index: async () => ({ default: definePlugin({ name: "box", description: "box", tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), bundles: [], guard: [], retention: [],
         provides: [], uses: [], emits: [], on: [], ui: null, background: "./background.ts" }) }),
       background: async () => ({ default: defineBackground({ watchers: [], memory: null, runner: box, stop: null, remove: null }) }) }]);
+    process.env.ORCA_SELF = JSON.stringify([process.execPath, resolve(import.meta.dir, "../../cli/main.ts")]);
     await saveConfig({ plugins: ["box"], runner: "plain" });
     const c = await createConversation(home.path(), "split");
     const runtime = runtimeFor(c.id, "orchestrator", async () => false);
@@ -117,6 +118,7 @@ describe("runners and agent launch", () => {
       .rejects.toThrow(`${info.agent} is running on the default model; stop it first to change its model or effort`);
     expect(opened).toEqual([info.agent]);
     await saveConfig({ plugins: [] });
+    delete process.env.ORCA_SELF;
   });
 
   test("stopAgents stops every live subagent of a chat the way subagent stop does, and leaves the orchestrator and finished runs alone", async () => {
