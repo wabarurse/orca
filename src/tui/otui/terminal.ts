@@ -4,7 +4,7 @@ import { hostname } from "node:os";
 import { BG_REPLY_MS, directoryReport, imageProtocol, keyLog, keyLogRedacted, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
 import { silenceStderr } from "../tab-native";
 import { Display, type ScrollBy } from "./display";
-import { reportRejection, reportUiFault } from "../plugin-ui/faults";
+import { orcaClock, reportRejection, reportUiFault } from "../plugin-ui/faults";
 import { keyFrom, pasteFrom } from "./keys";
 
 export type PaintingTerminal = Terminal & { released: Promise<void>; launched: Promise<Result<null>> };
@@ -61,6 +61,8 @@ export function openTuiTerminal(launch: Launch = launchNative, stdin: Input = pr
   return ok(new OpenTuiTerminal(launch, stdout, proc));
 }
 
+const field = (value: unknown, name: string): unknown => typeof value === "object" && value !== null && name in value ? Reflect.get(value, name) : null;
+
 class OpenTuiTerminal implements PaintingTerminal {
   cols: number;
   rows: number;
@@ -84,7 +86,7 @@ class OpenTuiTerminal implements PaintingTerminal {
   private readonly handlers: [Event, Listener][] = [
     ["SIGTERM", () => { this.die(143); }],
     ["SIGHUP", () => { this.die(129); }],
-    ["uncaughtException", (reason: unknown) => { if (!reportUiFault(reason)) this.crash(reason); }],
+    ["uncaughtException", (reason: unknown) => { if (!reportUiFault(reason, null)) this.crash(reason); }],
     ["unhandledRejection", (reason: unknown) => { if (!reportRejection(reason)) this.crash(reason); }],
   ];
 
@@ -181,7 +183,7 @@ class OpenTuiTerminal implements PaintingTerminal {
   }
 
   private async start(): Promise<void> {
-    const { renderer, raw } = await this.launch({ exitOnCtrlC: false, exitSignals: [], useMouse: true, autoFocus: false, screenMode: "alternate-screen", useKittyKeyboard: { disambiguate: true, alternateKeys: true } });
+    const { renderer, raw } = await this.launch({ exitOnCtrlC: false, exitSignals: [], useMouse: true, autoFocus: false, clock: orcaClock, screenMode: "alternate-screen", useKittyKeyboard: { disambiguate: true, alternateKeys: true } });
     if (this.shut) { renderer.destroy(); return; }
     const display = new Display(renderer, action => { this.act(action); }, key => { this.emit(key); });
     renderer.keyInput.on("keypress", (event: KeyEvent) => { this.key(event); });
@@ -214,8 +216,8 @@ class OpenTuiTerminal implements PaintingTerminal {
   }
 
   private handlerError(info: unknown): void {
-    const error = typeof info === "object" && info !== null && "error" in info ? info.error : info;
-    if (!reportUiFault(error)) this.proc.stderr.write(`Error in mouse handler: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+    const error = field(info, "error") ?? info;
+    if (!reportUiFault(error, field(field(info, "event"), "target"))) this.proc.stderr.write(`Error in mouse handler: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
   }
 
   private die(code: number): void {

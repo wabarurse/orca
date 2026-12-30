@@ -4,13 +4,14 @@ import type { BlockEntry } from "../../core/types";
 import type { screens } from "../components";
 import { noCustomBoxes, type CustomBoxes } from "../view";
 import type { BoxComponent, TabComponent, UiActions } from "./api";
+import { orcaActions } from "./faults";
 import { loadUi, type Loaded } from "./load";
 import { drawBox, FRAME_BOXES_MS, MountedTab, uiTheme } from "./mount";
 
 export type ComponentsEnv = {
   conversation: string;
   directory: () => string;
-  actions: (plugin: RegistryPlugin) => UiActions;
+  actions: (plugin: RegistryPlugin, signal: AbortSignal) => UiActions;
   changed: () => void;
   problem: (plugin: string, text: string) => void;
 };
@@ -58,11 +59,12 @@ export class ChatComponents {
     const loaded = await this.load(plugin);
     const component: TabComponent | undefined = loaded?.tabs.get(id);
     if (component === undefined) return null;
-    return new MountedTab(`${name}\0${id}\0${plugin.hash}\0${crypto.randomUUID()}`, name, component, this.base(plugin), error => { this.env.problem(name, `tab ${id} ${error}`); });
+    const stop = new AbortController();
+    return new MountedTab(`${name}\0${id}\0${plugin.hash}\0${crypto.randomUUID()}`, name, component, this.base(plugin, stop.signal), error => { this.env.problem(name, `tab ${id} ${error}`); }, stop);
   }
 
-  private base(plugin: RegistryPlugin): { theme: ReturnType<typeof uiTheme>; actions: UiActions; plugin: { name: string; conversation: string; directory: string } } {
-    return { theme: uiTheme(), actions: this.env.actions(plugin), plugin: { name: plugin.name, conversation: this.env.conversation, directory: this.env.directory() } };
+  private base(plugin: RegistryPlugin, signal: AbortSignal): { theme: ReturnType<typeof uiTheme>; actions: UiActions; plugin: { name: string; conversation: string; directory: string } } {
+    return { theme: uiTheme(), actions: orcaActions(this.env.actions(plugin, signal)), plugin: { name: plugin.name, conversation: this.env.conversation, directory: this.env.directory() } };
   }
 
   private async load(plugin: RegistryPlugin): Promise<Loaded | null> {
@@ -116,7 +118,8 @@ export class ChatComponents {
       mount: ctx => {
         if (this.slow.has(slot)) return null;
         if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); return null; }
-        const drawn = drawBox(component, { ...this.base(plugin), ctx, data: block.data, title: block.title, width });
+        const stop = new AbortController();
+        const drawn = drawBox(component, { ...this.base(plugin, stop.signal), ctx, data: block.data, title: block.title, width }, stop);
         this.spent += drawn.ms;
         if (drawn.ok) return drawn.node;
         if (drawn.slow) this.slow.add(slot);
@@ -124,5 +127,22 @@ export class ChatComponents {
         return null;
       },
     };
+  }
+}
+
+export class UserTools {
+  private controller = new AbortController();
+  private running = 0;
+
+  async run<T>(work: (stop: AbortSignal) => Promise<T>): Promise<T> {
+    this.running += 1;
+    try { return await work(this.controller.signal); } finally { this.running -= 1; }
+  }
+
+  stop(): boolean {
+    if (this.running === 0) return false;
+    this.controller.abort();
+    this.controller = new AbortController();
+    return true;
   }
 }

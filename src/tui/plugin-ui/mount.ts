@@ -4,6 +4,7 @@ import { BLOCK_ROWS } from "../../core/blocks";
 import { noColour, type Key } from "../components";
 import { COLOURS } from "../otui/chat";
 import type { BoxComponent, BoxProps, TabComponent, TabProps, TabView, Theme, UiKey } from "./api";
+import { asPlugin, ownNode } from "./faults";
 
 export const BOX_RENDER_MS = 50;
 export const FRAME_BOXES_MS = 100;
@@ -21,7 +22,7 @@ export function uiTheme(): Theme {
 export const uiKey = (key: Key): UiKey => ({ name: key.name, text: key.text ?? null, ctrl: key.ctrl === true, alt: key.alt === true, shift: key.shift === true });
 
 const destroy = (node: Renderable): void => { try { node.destroyRecursively(); } catch { node.visible = false; } };
-const calm = (run: (() => void) | null): void => { try { run?.(); } catch { return; } };
+const calm = (run: () => void): void => { try { run(); } catch { return; } };
 
 type Timed<T> = { ok: true; value: T; ms: number } | { ok: false; error: string; ms: number };
 
@@ -43,20 +44,23 @@ const boxParts = (made: unknown): { node: Renderable; dispose: (() => void) | nu
 
 export type Drawn = { ok: true; node: Renderable; ms: number } | { ok: false; error: string; slow: boolean; ms: number };
 
-export function drawBox(component: BoxComponent<unknown>, props: BoxProps<unknown>): Drawn {
-  const drawn = timed(() => component(props));
-  if (!drawn.ok) return { ok: false, error: drawn.error, slow: false, ms: drawn.ms };
+export function drawBox(component: BoxComponent<unknown>, props: BoxProps<unknown>, stop: AbortController): Drawn {
+  const name = props.plugin.name;
+  const drawn = timed(() => asPlugin(name, () => component(props)));
+  if (!drawn.ok) { stop.abort(); return { ok: false, error: drawn.error, slow: false, ms: drawn.ms }; }
   const parts = boxParts(drawn.value);
-  if (parts === null) return { ok: false, error: "did not return an OpenTUI renderable (build it from orca/ui)", slow: false, ms: drawn.ms };
+  if (parts === null) { stop.abort(); return { ok: false, error: "did not return an OpenTUI renderable (build it from orca/ui)", slow: false, ms: drawn.ms }; }
+  const own = parts.dispose;
+  const dispose = (): void => { stop.abort(); if (own !== null) calm(() => { asPlugin(name, own); }); };
   if (drawn.ms > BOX_RENDER_MS) {
-    calm(parts.dispose);
+    dispose();
     destroy(parts.node);
     return { ok: false, error: late(drawn.ms, BOX_RENDER_MS), slow: true, ms: drawn.ms };
   }
   const frame = new BoxRenderable(props.ctx, { flexDirection: "column", width: props.width, maxHeight: BLOCK_ROWS, overflow: "hidden", flexShrink: 0 });
+  ownNode(frame, name);
   frame.add(parts.node);
-  const dispose = parts.dispose;
-  if (dispose !== null) frame.once("destroyed", () => { calm(dispose); });
+  frame.once("destroyed", dispose);
   return { ok: true, node: frame, ms: drawn.ms };
 }
 
@@ -71,7 +75,7 @@ export class MountedTab {
   private size = { width: 0, height: 0 };
   private shownHint = "";
 
-  constructor(readonly key: string, readonly plugin: string, private readonly component: TabComponent, private readonly base: TabBase, private readonly report: (error: string) => void) {}
+  constructor(readonly key: string, readonly plugin: string, private readonly component: TabComponent, private readonly base: TabBase, private readonly report: (error: string) => void, private readonly stop: AbortController) {}
 
   mount(ctx: RenderContext, width: number, height: number): Renderable | null {
     if (this.problem !== null) return null;
@@ -86,11 +90,12 @@ export class MountedTab {
   private node(): Renderable | null { return this.view === null ? null : this.view.node; }
 
   private create(ctx: RenderContext, width: number, height: number): Renderable | null {
-    const made = timed(() => this.component({ ...this.base, ctx, width, height }));
+    const made = timed(() => asPlugin(this.plugin, () => this.component({ ...this.base, ctx, width, height })));
     if (!made.ok) { this.fail(made.error); return null; }
     const view = made.value;
     if (!ViewShape(view)) { this.fail("did not return a tab view ({ node, key, resize, refresh, dispose, hint })"); return null; }
     this.view = view;
+    ownNode(view.node, this.plugin);
     this.shownHint = view.hint;
     this.size = { width, height };
     if (made.ms > TAB_RENDER_MS) { this.fail(late(made.ms, TAB_RENDER_MS)); return null; }
@@ -112,7 +117,12 @@ export class MountedTab {
     const view = this.view;
     this.view = null;
     if (view === null) return;
-    calm(view.dispose);
+    this.stop.abort();
+    const dispose = view.dispose;
+    if (dispose !== null) {
+      const done = timed(() => asPlugin(this.plugin, (): void => { Reflect.apply(dispose, view, []); }));
+      if (!done.ok) this.report(`dispose ${done.error}`);
+    }
     destroy(view.node);
   }
 
@@ -126,7 +136,7 @@ export class MountedTab {
   private guard<T>(what: string, run: (view: TabView) => T): T | null {
     const view = this.view;
     if (view === null) return null;
-    const done = timed(() => run(view));
+    const done = timed(() => asPlugin(this.plugin, () => run(view)));
     if (!done.ok) { this.fail(`${what} ${done.error}`); return null; }
     if (done.ms > TAB_RENDER_MS) { this.fail(`${what} ${late(done.ms, TAB_RENDER_MS)}`); return null; }
     return done.value;

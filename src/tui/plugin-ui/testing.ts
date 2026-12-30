@@ -29,7 +29,7 @@ const trimmed = (frame: string): string => frame.split("\n").map(line => line.tr
 export async function drawBoxForTest<D>(component: BoxComponent<D>, data: D, width: number, actions: UiActions): Promise<string> {
   const setup = await createTestRenderer({ width: width + 2, height: 24 });
   try {
-    const drawn = drawBox(props => component({ ...props, data }), { ctx: setup.renderer, data, title: null, width, theme: uiTheme(), actions, plugin: PLUGIN });
+    const drawn = drawBox(props => component({ ...props, data }), { ctx: setup.renderer, data, title: null, width, theme: uiTheme(), actions, plugin: PLUGIN }, new AbortController());
     if (!drawn.ok) throw new Error(drawn.error);
     setup.renderer.root.add(drawn.node);
     await setup.renderOnce();
@@ -49,7 +49,7 @@ export type TabProbe = {
 
 export async function openTabForTest(component: TabComponent, width: number, height: number, actions: UiActions): Promise<TabProbe> {
   const setup = await createTestRenderer({ width, height });
-  const tab = new MountedTab("test", "test", component, { theme: uiTheme(), actions, plugin: PLUGIN }, () => undefined);
+  const tab = new MountedTab("test", "test", component, { theme: uiTheme(), actions, plugin: PLUGIN }, () => undefined, new AbortController());
   const size = { width, height };
   const frame = async (): Promise<string> => {
     const node = tab.mount(setup.renderer, size.width, size.height);
