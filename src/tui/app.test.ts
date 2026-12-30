@@ -1156,6 +1156,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const target = await createConversation(dir, "target");
       await Bun.sleep(5);
       await createConversation(dir, "here");
+      process.env.ORCA_SELF = JSON.stringify(["orca"]);
       const tabs: { argv: string[]; directory: string }[] = [];
       let opens = true;
       const t = await app(dir, 0, async (argv, directory) => { tabs.push({ argv, directory }); return opens ? { ok: true, data: "opened in a new tmux window" } : { ok: false, error: "no tabs here" }; });
@@ -1180,6 +1181,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(await t.shows("copied")).toContain(`no tabs here; copied \`orca open ${target.id}\``);
       expect(t.copied).toContain(`orca open ${target.id}`);
       t.app.stop();
+      delete process.env.ORCA_SELF;
     });
 
     test("the line above the composer names the other orcs waiting on you, and the footer counts the folder's orcs", async () => {
