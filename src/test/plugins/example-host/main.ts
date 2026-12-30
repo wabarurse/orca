@@ -117,10 +117,12 @@ export const activate: Activate<ExampleHostContract> = async host => {
     await ui.attach({ kind: "shown", note: `agents run in ${runner.name}; tmux is ${tmux === null ? "off" : "on"}` });
     return { ok: true, data: "shown" };
   });
-  host.tab("notes", {
-    rows: async () => (await read()).map(n => ({ id: n.id, name: n.text, status: n.by, info: n.at.slice(0, 16), tone: "normal" })),
-    details: async id => { const note = (await read()).find(n => n.id === id); return note === undefined ? [] : [{ title: "Note", lines: [note.text, `by ${note.by} at ${note.at}`] }]; },
-  });
+  const notesTab = {
+    rows: async () => (await read()).map(n => ({ id: n.id, name: n.text, status: n.by, info: n.at.slice(0, 16), tone: "normal" as const })),
+    details: async (id: string) => { const note = (await read()).find(n => n.id === id); return note === undefined ? [] : [{ title: "Note", lines: [note.text, `by ${note.by} at ${note.at}`] }]; },
+  };
+  host.tab("notes", notesTab);
+  host.tab("board", notesTab);
   host.status("notes", async () => (await read()).length);
   host.on("core/memory.collect", async () => ({ title: "Notes", text: (await read()).map(n => `- ${n.id}: ${n.text}`).join("\n") }));
   host.on("core/retention.settled", async () => ({ items: [] }));

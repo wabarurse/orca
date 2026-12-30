@@ -9,7 +9,7 @@ export type NoteInput = {
 export type ExampleHostContract = {
   tools: { note: NoteInput };
   commands: { drop: null; add: null; show: null; where: null };
-  tabs: { notes: null };
+  tabs: { notes: null; board: null };
   status: { notes: null };
   sends: {
     "example-host/noted": { payload: {

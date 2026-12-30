@@ -9,7 +9,7 @@ Every section is optional; missing ones are empty. A worked example of every sec
 `src/test/plugins/example-host/` in the orca repository; ported real plugins are `src/test/plugins/ported/`.
 
 ```json
-{ "name": "notes", "version": "1.0.0", "description": "One line the user reads when approving it.", "main": "main.ts",
+{ "name": "notes", "version": "1.0.0", "description": "One line the user reads when approving it.", "main": "main.ts", "ui": "ui.ts",
   "contributes": {
     "tools": [{ "name": "note", "roles": ["orchestrator", "worker"], "description": "What it does and when to use it.",
       "input": { "type": "object", "properties": { "action": { "type": "string", "enum": ["add", "list"] }, "text": { "type": "string" } }, "required": ["action"] },
@@ -47,7 +47,8 @@ Every section is optional; missing ones are empty. A worked example of every sec
   matched with the `u` flag on each drawn row) is underlined, and a click runs `command` with the values of the TUI's
   environment variables `env` first and the matched text last (declare the command's last arg as `rest`). A link is
   shown only while every variable in `env` is set to one word, so `["REX_BLOCK"]` limits it to a TUI inside Rex.
-  Web links win where both match.
+  Web links win where both match. Links apply to rows the TUI draws (and a box's saved parts), not inside a box or
+  tab a `ui.ts` component draws.
 - `repos`: external git repositories the plugin needs, pinned to an exact commit (`url` https/ssh, `commit` 40 hex,
   `path` inside the plugin folder). `orca sync` uploads the plugin without them (and without `node_modules`, `.venv`,
   `venv`, `__pycache__`, `dist`, `build`, dotfiles and what `.gitignore` lists); a device installing the plugin clones
@@ -85,8 +86,9 @@ export const activate: Activate<NotesContract> = async host => {
   `core/compaction`, `core/plugin.*`, other plugins' events listed in `hears`) answer `null`.
 - `host.send(event, payload)` sends one of your declared events: it is validated, delivered to every enabled
   listener in the host, and returns their answers. With `"box": true` your `host.box` turns the payload into **parts**
-  (`text`, `fields`, `table`, `status`, `progress`, `buttons`) that are stored in the transcript; the TUI only draws
-  parts, so the box still shows after your plugin is gone, and `model` is what the orchestrator reads.
+  (`text`, `fields`, `table`, `status`, `progress`, `buttons`) that are stored in the transcript with the payload;
+  the TUI draws them unless your `ui.ts` has a component for that event (below), so the box still shows after your
+  plugin is gone, and `model` is what the orchestrator reads.
 - A tool's `ToolReply` is `{ ok, text, view }`; `view.summary`/`failed` are its line under the call and `view.fold`
   one item for the manifest's fold. Views are stored next to the transcript by the host.
 - Commands: `/notes drop n1` (or `/drop n1`) in the TUI and `orca notes drop n1 [--conversation id] [--yes]` from the
@@ -106,6 +108,72 @@ export const activate: Activate<NotesContract> = async host => {
   await or catch your promises all the same. A status count gets 5 s and is not asked again while it runs.
 - When the host restarts during a call (`orca reload`, a crash), `tool.before` is asked again on the new host, so
   it must give the same answer when asked twice; a tool call and `tool.after` are not repeated.
+
+## ui.ts: components the TUI draws
+
+`"ui": "ui.ts"` names a file that only the TUI imports (never the plugin host, agents, the daemon, `orca -p` or the
+CLI). It draws your boxes and tabs with OpenTUI renderables; tools, hooks, timers, commands and providers stay in
+`main.ts`. The TUI imports it lazily (the first box of yours on screen, or when your tab opens), and only when the
+folder still has the approved hash the host loaded (`orca plugin update` + `orca reload` after a change). Import
+renderables and types from `orca/ui` only (it re-exports `BoxRenderable`, `TextRenderable`, `ScrollBoxRenderable`,
+`StyledText`, `RGBA`, `TextAttributes`, `t`, `fg`, `bg`, `bold`, `dim`, `italic`, `underline` from the TUI's own
+OpenTUI), never `@opentui/core`.
+
+```ts
+import { bold, BoxRenderable, fg, StyledText, TextRenderable, type Components, type TabComponent } from "orca/ui";
+import type { NotesContract } from "./contract";
+
+const notes: TabComponent = ({ ctx, width, height, theme, actions }) => {
+  const root = new BoxRenderable(ctx, { flexDirection: "column", width, height });
+  const list = new TextRenderable(ctx, { content: "" });
+  root.add(list);
+  const load = (): void => { actions.rows("notes").then(rows => { list.content = rows.ok ? rows.data.map(r => r.name).join("\n") : rows.error; ctx.requestRender(); }, () => undefined); };
+  load();
+  return { node: root, hint: "d drop", key: key => key.text === "d", resize: (w, h) => { root.width = w; root.height = h; }, refresh: load, dispose: null };
+};
+
+export const components: Components<NotesContract> = {
+  boxes: { "notes/added": ({ ctx, data, theme }) => new TextRenderable(ctx, { content: new StyledText([bold(fg(theme.accent)(data.text))]) }) },
+  tabs: { notes },
+};
+```
+
+- A box component gets `{ ctx, data, title, width, theme, actions, plugin }` and returns a renderable, or
+  `{ node, dispose }` when it holds a timer or subscription (`dispose` runs when the chat drops the box). `data` is
+  the saved payload, checked against the event's `payload` schema first. It is drawn inside the `from plugin …`
+  frame, at most 20 rows (the rest is cut), and drawn again when the width or the plugin's hash changes. The saved
+  parts are shown instead when the plugin is off, gone or not approved, ui.ts does not load, the data does not match,
+  the component throws or returns no renderable, or one render takes over 50 ms (that box kind then stays on its
+  parts until the TUI restarts). All boxes drawn in one frame share 100 ms: past it the rest show their parts until
+  the next resize. Reasons go to the chat's `logs/ui.log` and once to the TUI's status line. Links from other
+  plugins' `links` patterns apply to parts, not inside a component.
+- A tab component is a whole page below the tab line: it gets `{ ctx, width, height, theme, actions, plugin }` once
+  when the tab opens and returns `{ node, key, resize, refresh, dispose, hint }`. `key(key)` sees every key but Esc
+  first and returns `true` when it used it (otherwise `q`, Tab, h/l and 1-9 move between pages); mouse handlers on
+  your renderables (`onMouseDown`, `onMouseScroll`, …) get clicks and the wheel directly. `refresh` runs every 2 s
+  while the page is open, `resize` on a terminal resize, `dispose` when the page closes or turns; `hint` is read once
+  and shown in the status line. Building the view and each `key`, `refresh` and `resize` get 250 ms; one that throws
+  or takes longer ends the component and the page shows the host's `host.tab` rows, so keep that provider as the
+  fallback.
+- Limits are measured, not enforced: orca runs your code on the TUI's thread and checks the time after it returns,
+  so a synchronous endless loop hangs orca and cannot be stopped. A throw that escapes (a rejected promise nobody
+  catches, a throwing timer or mouse handler) is traced to your folder by its stack: it is logged, your boxes go back
+  to their parts and your tab to its rows, and orca keeps running. Catch in your handlers all the same.
+- The TUI bundles ui.ts with its relative imports (`Bun.build`, `orca/*` kept external) into
+  `.runtime/ui/<name>-<hash>.js` and imports that file, so an updated plugin never mixes old and new modules and a
+  lazy `import("./x.ts")` inside ui.ts is part of the approved hash.
+- `actions`: `command(name, args)` runs your declared command through the host (its `confirm` and `ui.*` dialogs
+  show in the TUI); `tool(name, input)` runs one of your tools as the user the way an agent's call runs: every
+  enabled plugin's `core/tool.before` first (a block refuses it, an ask shows a yes/no dialog, a host that does not
+  answer refuses it), then `core/tool.after`, with a `tool` span in `spans.jsonl`; `rows(tab)` / `details(tab, row)`
+  ask your `host.tab` provider, `data(scope)` is your data folder, `open(url)` opens an http(s)/mailto link,
+  `note(text)` flashes a line.
+- `theme`: `text`, `muted`, `faint`, `accent`, `border`, `surface`, `tones` (normal, good, warn, bad, dim) as hex, and
+  `colour` (false under `NO_COLOR`).
+- Test components with `orca/ui/testing`: `drawBoxForTest(component, data, width, actions)` gives the drawn text,
+  `openTabForTest(component, width, height, actions)` a probe with `frame()`, `press(name, text)`, `resize`,
+  `refresh`, `hint`, `failed`, `close`; `fakeActions()` records the calls. `orca plugin check` type-checks ui.ts
+  against `orca/ui` and runs these tests.
 
 ## Model providers
 

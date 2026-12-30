@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Notes: short notes agents keep for the conversation (a worked example of every plugin.json section).",
   "main": "main.ts",
+  "ui": "ui.ts",
   "contributes": {
     "tools": [{
       "name": "note",
@@ -39,7 +40,10 @@
       { "name": "where", "description": "show which runner starts agents here" }
     ],
     "links": [{ "pattern": "(?<=\\bnoted )n\\d+", "command": "show", "env": [] }],
-    "tabs": [{ "id": "notes", "title": "Notes", "chord": null, "actions": [{ "key": "d", "label": "drop", "command": "drop", "args": ["{row}"] }] }],
+    "tabs": [
+      { "id": "notes", "title": "Notes", "chord": null, "actions": [{ "key": "d", "label": "drop", "command": "drop", "args": ["{row}"] }] },
+      { "id": "board", "title": "Board", "chord": null, "actions": [] }
+    ],
     "status": [{ "id": "notes", "one": "{n} note", "many": "{n} notes" }],
     "memory": { "title": "Notes" },
     "retention": [{ "tab": "notes", "archiveAfterDays": null, "purgeAfterDays": 30 }],
