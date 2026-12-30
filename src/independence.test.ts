@@ -37,9 +37,9 @@ test("the example plugin imports only orca/plugin, node: modules and its own fil
   expect(out).toEqual([]);
 });
 
-const HOST_API = new Set(["orca/plugin", "orca/plugin/testing", "orca/host", "bun:test"]);
+const HOST_API = new Set(["orca/plugin", "orca/plugin/testing", "orca/host", "orca/ui", "orca/ui/testing", "bun:test"]);
 
-test("the plugin.json example and the ported fixtures import only orca/plugin, orca/host, node: modules and their own files", () => {
+test("the plugin.json example and the ported fixtures import only orca/plugin, orca/host, orca/ui, node: modules and their own files", () => {
   const out: string[] = [];
   for (const folder of ["example-host", "ported/tasks", "ported/coding-rules"].map(name => join(ROOT, "src/test/plugins", name))) {
     for (const file of files(folder)) {

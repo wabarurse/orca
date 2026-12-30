@@ -21,7 +21,14 @@ Rules:
   in `~/.orca/plugins/` (or a trusted folder's `.orca/plugins/`), and import orca only through `orca/plugin`
   (`src/core/plugins/api.ts`, provided at load by `src/core/plugins/modules.ts`; `orca2/plugin` and
   `orca2/plugin/testing` stay registered there as deprecated aliases for plugins written for orca2). What a plugin
-  needs from the core is exported there.
+  needs from the core is exported there. A plugin.json `ui` file (`ui.ts`) is the one exception to "the host is the
+  only importer": only the TUI imports it (`src/tui/plugin-ui/`: lazily, after checking the folder still has the
+  approved hash the host loaded, bundled with `Bun.build` into `.runtime/ui/<name>-<hash>.js`), through `orca/ui` (`src/tui/plugin-ui/api.ts`, OpenTUI renderables re-exported from
+  the TUI's own copy, registered by `src/tui/plugin-ui/modules.ts`; `orca/ui/testing` for plugin tests). It exports
+  `components: { boxes, tabs }`; a box whose component is missing, failing or slow falls back to its saved parts, a tab
+  to its `host.tab` rows; a throw that escapes it (traced by stack, `src/tui/plugin-ui/faults.ts`) is logged instead of
+  ending the TUI. `actions.tool` runs through the same dispatch as an agent's call (`src/core/host/user-tool.ts`:
+  tool.before/after hooks, a span). Agents, the daemon, the host, `-p` and the CLI never import it.
 - Keep tool descriptions and role prompts stable (the prompt cache depends on them); plugin prompt lines too.
 - The system prompt is rebuilt on every request (`src/core/system-prompt.ts`): the built-in role prompt
   (`src/core/prompt.ts`: environment only, no preferences, except the reply tone in `<tone>`, which is for every agent

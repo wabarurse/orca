@@ -372,7 +372,7 @@ describe("a page", () => {
     display.show(chat);
     await setup.renderOnce();
     expect(setup.captureCharFrame()).toContain("line 39");
-    display.show({ kind: "page", rows: ["[Agents]", "", "NAME", "Active", "› worker-a"], cursor: 0, col: 0 });
+    display.show({ kind: "page", rows: ["[Agents]", "", "NAME", "Active", "› worker-a"], cursor: 0, col: 0, component: null });
     await setup.renderOnce();
     await setup.mockMouse.scroll(5, 3, "down");
     for (let i = 0; i < 6; i++) await setup.mockMouse.scroll(5, 9, "up");

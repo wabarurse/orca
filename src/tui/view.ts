@@ -82,7 +82,9 @@ export function userItem(text: string, key: string, state: { cols: number; open:
   return { kind: "user", key, gap: true, rows: more > 0 && !open ? rows.slice(0, USER_ROWS) : rows, fill: userFill(), open, more };
 }
 
+export type CustomBoxes = (block: BlockEntry, width: number) => screens.CustomBox | null;
 export type BlockView = { displays: Map<string, EventDisplay<unknown>>; cache: Map<string, string[]> };
+export const noCustomBoxes: CustomBoxes = () => null;
 
 const TONES: Record<Tone, string> = { normal: "", good: pastel.green, warn: pastel.yellow, bad: pastel.red, dim: "2" };
 
@@ -96,13 +98,13 @@ export function blockRow(line: BlockLine): string {
 
 export const BLOCK_INSET = 4;
 
-export function blockItem(block: BlockEntry, key: string, cols: number, view: BlockView): Item {
+export function blockItem(block: BlockEntry, key: string, cols: number, view: BlockView, custom: CustomBoxes = noCustomBoxes): Item {
   const width = Math.max(6, Math.max(10, cols - 2) - BLOCK_INSET);
   const slot = view.displays.get(block.kind) ?? null;
   const cacheKey = `${block.uuid}:${width}:${slot === null ? "-" : "+"}`;
   const rows = view.cache.get(cacheKey) ?? (block.parts !== null && block.parts.length > 0 ? renderParts(block, width) : renderBlock(block, slot, width)).lines.map(blockRow);
   view.cache.set(cacheKey, rows);
-  return { kind: "block", key, gap: true, title: blockHeader(block), rows };
+  return { kind: "block", key, gap: true, title: blockHeader(block), rows, custom: custom(block, width) };
 }
 
 export const noBlockView = (): BlockView => ({ displays: new Map(), cache: new Map() });
@@ -150,11 +152,11 @@ function callItems(key: string, run: Call[], state: ViewState, width: number): I
   return out;
 }
 
-export function blockItems(block: Block, state: ViewState, view: BlockView = noBlockView()): Item[] {
+export function blockItems(block: Block, state: ViewState, view: BlockView = noBlockView(), custom: CustomBoxes = noCustomBoxes): Item[] {
   const width = Math.max(10, state.cols - 2);
   if (block.kind === "calls") return callItems(block.key, block.calls, state, width);
   const { key, piece } = block;
-  if (piece.kind === "block") return [blockItem(piece.block, `b-${piece.block.id}`, state.cols, view)];
+  if (piece.kind === "block") return [blockItem(piece.block, `b-${piece.block.id}`, state.cols, view, custom)];
   if (piece.kind === "user") return [userItem(piece.text, key, state)];
   if (piece.kind === "text") return [{ kind: "rows", key, gap: true, rows: renderMarkdown(piece.text, width) }];
   if (piece.kind === "from") return [{ kind: "fold", key, gap: true, title: `${FROM_MARK} from agent ${piece.from}`, failed: "", open: state.open.has(key), rows: renderMarkdown(piece.text, width - 2), opens: null }];
@@ -181,21 +183,23 @@ function sameBlock(a: Block, b: Block): boolean {
 export class ItemCache {
   private cols = 0;
   private folds: Map<string, Fold> | null = null;
+  private custom: CustomBoxes = noCustomBoxes;
   private readonly kept = new Map<string, { block: Block; items: Item[]; open: boolean[] }>();
 
   reset(): void { this.kept.clear(); }
 
-  render(list: Block[], state: ViewState, view: BlockView = noBlockView()): Item[] {
-    if (state.cols !== this.cols || state.folds !== this.folds) {
+  render(list: Block[], state: ViewState, view: BlockView = noBlockView(), custom: CustomBoxes = noCustomBoxes): Item[] {
+    if (state.cols !== this.cols || state.folds !== this.folds || custom !== this.custom) {
       this.kept.clear();
       this.cols = state.cols;
       this.folds = state.folds;
+      this.custom = custom;
     }
     const out: Item[] = [];
     for (const block of list) {
       const old = this.kept.get(block.key);
       if (old !== undefined && sameBlock(old.block, block) && old.items.every((item, i) => state.open.has(item.key) === old.open[i])) { out.push(...old.items); continue; }
-      const made = blockItems(block, state, view);
+      const made = blockItems(block, state, view, custom);
       this.kept.set(block.key, { block, items: made, open: made.map(item => state.open.has(item.key)) });
       out.push(...made);
     }

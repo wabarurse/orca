@@ -19,7 +19,8 @@ type Ask = (question: string) => Promise<boolean>;
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 const APP_ROOT = resolve(import.meta.dir, "../..");
 const pluginApi = [join(APP_ROOT, "src/core/plugins/api.ts")], pluginTesting = [join(APP_ROOT, "src/core/plugins/api-testing.ts")];
-const pluginPaths = { "orca/plugin": pluginApi, "orca/plugin/testing": pluginTesting, "orca2/plugin": pluginApi, "orca2/plugin/testing": pluginTesting, "orca/host": [join(APP_ROOT, "src/core/host/api.ts")] };
+const pluginPaths = { "orca/plugin": pluginApi, "orca/plugin/testing": pluginTesting, "orca2/plugin": pluginApi, "orca2/plugin/testing": pluginTesting, "orca/host": [join(APP_ROOT, "src/core/host/api.ts")],
+  "orca/ui": [join(APP_ROOT, "src/tui/plugin-ui/api.ts")], "orca/ui/testing": [join(APP_ROOT, "src/tui/plugin-ui/testing.ts")] };
 
 function option(args: string[], flag: string): string | null {
   const at = args.indexOf(flag);
@@ -50,6 +51,8 @@ export function eventMapSource(contracts: string[]): string {
 
 const isPluginFolder = (dir: string): boolean => existsSync(join(dir, "index.ts")) || existsSync(join(dir, MANIFEST_FILE));
 
+const uiLine = (file: string | null): string => file === null ? "no components" : `components in ${file} (drawn by the TUI)`;
+
 export function describeManifest(manifest: Manifest, dir: string): string[] {
   const c = manifest.contributes;
   const listed = (names: string[]): string => names.length > 0 ? names.join(", ") : "none";
@@ -59,7 +62,7 @@ export function describeManifest(manifest: Manifest, dir: string): string[] {
     `  hooks: ${listed(c.hooks.map(h => `${h.event}${h.tools === null ? "" : ` [${h.tools.join(", ")}]`}${h.roles === null ? "" : ` for ${h.roles.join(", ")}`}`))}`,
     `  events: sends ${listed(Object.keys(c.events))}; hears ${listed(c.hears)}`,
     `  storage: ${c.storage.length > 0 ? c.storage.map(s => `${s.scope}: ${s.about}`).join("; ") : "none"}`,
-    `  ui: tabs ${listed(c.tabs.map(t => t.title))}; commands ${listed(c.commands.map(x => `/${manifest.name} ${x.name}`))}; status ${String(c.status.length)}`,
+    `  ui: ${uiLine(manifest.ui)}; tabs ${listed(c.tabs.map(t => t.title))}; commands ${listed(c.commands.map(x => `/${manifest.name} ${x.name}`))}; status ${String(c.status.length)}`,
     `  background: ${c.memory === null ? "" : `memory section "${c.memory.title}"; `}${c.runner === null ? "no runner" : `runner ${c.runner.name}`}; activation ${activationEvents(manifest).join(", ")}`,
     `  providers: ${listed(c.providers.map(p => `${p.name} (${p.prefix === null ? "vendor/model ids" : `${p.prefix}<model>`}; login ${p.login.join(", ")})`))}`,
     `  folder: ${dir}`,
@@ -70,6 +73,7 @@ async function checkManifest(dir: string, name: string): Promise<Result<Manifest
   const manifest = await readManifest(dir, name);
   if (!manifest.ok) return manifest;
   if (manifest.data.main !== null && !existsSync(join(dir, manifest.data.main))) return fail(`main ${manifest.data.main} does not exist`);
+  if (manifest.data.ui !== null && !existsSync(join(dir, manifest.data.ui))) return fail(`ui ${manifest.data.ui} does not exist`);
   return manifest;
 }
 
@@ -124,6 +128,11 @@ async function newPlugin(args: string[], out: Out): Promise<number> {
   }
   out(`created ${dir}\nnext: edit ${legacy ? "index.ts" : "plugin.json and main.ts"}, then orca plugin check ${dir}\n`);
   return 0;
+}
+
+function preloads(core: string): string[] {
+  const ui = join(APP_ROOT, "src/tui/plugin-ui/preload.ts");
+  return ["--preload", core, ...(existsSync(ui) ? ["--preload", ui] : [])];
 }
 
 async function run(argv: string[], cwd: string, env: Record<string, string | undefined>): Promise<{ code: number; out: string }> {
@@ -184,7 +193,7 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
     if (tests.length > 0 && bun === null) out("skip tests (bun is not on PATH)\n");
     else if (tests.length > 0 && !existsSync(preload)) out("skip tests (no orca source next to this orca)\n");
     else if (tests.length > 0 && bun !== null) {
-      const result = await run([bun, "test", "--preload", preload, ...tests.map(file => `./${String(file)}`)], dir, { ...process.env, ORCA_HOME: home });
+      const result = await run([bun, "test", ...preloads(preload), ...tests.map(file => `./${String(file)}`)], dir, { ...process.env, ORCA_HOME: home });
       if (result.code === 0) out(`ok   tests (${tests.length} file${tests.length === 1 ? "" : "s"})\n`); else fail(`tests:\n${result.out}`);
     } else out("note no tests (add <name>.test.ts beside index.ts)\n");
   } finally {
