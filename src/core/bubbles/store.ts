@@ -2,7 +2,7 @@ import { mkdir, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { z } from "zod";
 import { fail, ok, parseJson, paths, type Result } from "../../config";
-import { conversationRemains, listConversations, listDeleting, readConversation, saveConversation, writeAtomic } from "../conversations";
+import { conversationRemains, deleting, listConversations, listDeleting, markDeleting, readConversation, saveConversation, writeAtomic, type Conversation } from "../conversations";
 import { MISC_ID, MISC_NAME } from "../sync/items";
 import { withStorageLock } from "../lock";
 import { ensureDataDirs } from "./data";
@@ -47,6 +47,37 @@ async function writeBubble(bubble: Bubble): Promise<void> {
   await writeFileAtomic(join(bubbleDir(bubble.id), "bubble.json"), JSON.stringify(bubble, null, 2));
 }
 
+async function changeBubble(id: string, change: (bubble: Bubble) => Promise<Bubble> | Bubble): Promise<Result<Bubble>> {
+  if (await readBubble(id) === null) return fail(`no bubble ${id}`);
+  return withStorageLock(join(bubbleDir(id), ".plugins-lock"), async (): Promise<Result<Bubble>> => {
+    const bubble = await readBubble(id);
+    if (bubble === null) return fail(`no bubble ${id}`);
+    const next = await change(bubble);
+    if (next !== bubble) await writeBubble(next);
+    return ok(next);
+  });
+}
+
+export const membershipLock = (conversation: string): string => join(paths.runtime, "bubble-locks", `chat-${conversation}`);
+
+export async function moveChat(conversation: string, bubble: string): Promise<Result<null>> {
+  return withStorageLock(membershipLock(conversation), async (): Promise<Result<null>> => {
+    const current = await readConversation(conversation);
+    if (current === null) return fail(`no conversation ${conversation}`);
+    if (await deleting(conversation)) return fail(`${current.name} is being deleted`);
+    await saveConversation({ ...current, bubble, noBubble: false });
+    return ok(null);
+  });
+}
+
+export async function markDeletingIn(conversation: string, bubble: string): Promise<Result<"marked" | "left">> {
+  return withStorageLock(membershipLock(conversation), async (): Promise<Result<"marked" | "left">> => {
+    if ((await readConversation(conversation))?.bubble !== bubble) return ok("left");
+    const marked = await markDeleting(conversation);
+    return marked.ok ? ok("marked") : marked;
+  });
+}
+
 export async function peekBubble(conversation: string): Promise<string | null> {
   return (await readConversation(conversation))?.bubble ?? null;
 }
@@ -71,8 +102,7 @@ async function savePointer(pointer: MiscPointer): Promise<void> {
 
 async function repoint(from: string, into: string): Promise<void> {
   for (const chat of (await listConversations()).filter(c => c.bubble === from)) {
-    await saveConversation({ ...chat, bubble: into, noBubble: false });
-    await ensureDataDirs(chat.id);
+    if ((await moveChat(chat.id, into)).ok) await ensureDataDirs(chat.id);
   }
 }
 
@@ -126,7 +156,8 @@ export async function joinMisc(conversation: string): Promise<Result<Bubble>> {
   const current = await readConversation(conversation);
   if (current === null) return fail(`no conversation ${conversation}`);
   const bubble = await miscBubble();
-  await saveConversation({ ...current, bubble: bubble.id, noBubble: false });
+  const moved = await moveChat(conversation, bubble.id);
+  if (!moved.ok) return moved;
   await ensureDataDirs(conversation);
   return ok(bubble);
 }
@@ -159,7 +190,8 @@ export async function createBubble(conversation: string, name: string): Promise<
   if (current === null) return fail(`no conversation ${conversation}`);
   const bubble: Bubble = { id: `bubble-${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`, name: trimmed, directory: current.directory, createdAt: new Date().toISOString(), plugins: { on: [], off: [] }, mergedInto: null };
   await writeBubble(bubble);
-  await saveConversation({ ...current, bubble: bubble.id, noBubble: false });
+  const moved = await moveChat(conversation, bubble.id);
+  if (!moved.ok) { await removeBubble(bubble.id); return moved; }
   await ensureDataDirs(conversation);
   return ok(bubble);
 }
@@ -168,10 +200,9 @@ export async function joinBubble(conversation: string, id: string): Promise<Resu
   const bubble = await readBubble(id);
   if (bubble === null) return fail(`no bubble ${id}`);
   if (await readDeletion(id) !== null) return fail(`${bubble.name} is being deleted`);
-  const current = await readConversation(conversation);
-  if (current === null) return fail(`no conversation ${conversation}`);
-  if (bubble.mergedInto !== null) await writeBubble({ ...bubble, mergedInto: null });
-  await saveConversation({ ...current, bubble: id, noBubble: false });
+  const moved = await moveChat(conversation, id);
+  if (!moved.ok) return moved;
+  if ((await readBubble(id))?.mergedInto !== null) await changeBubble(id, current => ({ ...current, mergedInto: null }));
   await ensureDataDirs(conversation);
   return ok(bubble);
 }
@@ -188,49 +219,38 @@ export function bubbleServes(bubble: Bubble, directory: string): boolean {
   return folder === root || folder.startsWith(`${root}${sep}`);
 }
 
+export function mergedAway(bubble: Bubble, bubbles: readonly Bubble[], chats: readonly Conversation[]): boolean {
+  return bubbles.some(b => b.id === bubble.mergedInto) && !chats.some(c => c.bubble === bubble.id);
+}
+
 export async function bubblesFor(directory: string): Promise<Bubble[]> {
-  return (await listBubbles()).filter(bubble => bubble.mergedInto === null && bubbleServes(bubble, directory));
+  const [bubbles, chats] = await Promise.all([listBubbles(), listConversations()]);
+  const served = bubbles.filter(bubble => bubbleServes(bubble, directory) && !mergedAway(bubble, bubbles, chats));
+  const leaving = await Promise.all(served.map(bubble => readDeletion(bubble.id)));
+  return served.filter((_, i) => leaving[i] === null);
 }
 
 export async function setBubbleDirectory(id: string, directory: string): Promise<Result<Bubble>> {
-  const bubble = await readBubble(id);
-  if (bubble === null) return fail(`no bubble ${id}`);
-  const next = { ...bubble, directory: resolve(directory) };
-  await writeBubble(next);
-  return ok(next);
+  return changeBubble(id, bubble => ({ ...bubble, directory: resolve(directory) }));
 }
 
 export async function setBubblePlugin(id: string, plugin: string | readonly string[], state: "on" | "off" | null): Promise<Result<Bubble>> {
   if (!ID.test(id)) return fail(`invalid bubble id ${JSON.stringify(id)}`);
-  return withStorageLock(join(bubbleDir(id), ".plugins-lock"), async (): Promise<Result<Bubble>> => {
-    const bubble = await readBubble(id);
-    if (bubble === null) return fail(`no bubble ${id}`);
+  return changeBubble(id, bubble => {
     const names = typeof plugin === "string" ? [plugin] : plugin;
     const on = bubble.plugins.on.filter(name => !names.includes(name)), off = bubble.plugins.off.filter(name => !names.includes(name));
     if (state === "on") on.push(...names);
     if (state === "off") off.push(...names);
-    const next = { ...bubble, plugins: { on, off } };
-    await writeBubble(next);
-    return ok(next);
+    return { ...bubble, plugins: { on, off } };
   });
 }
 
 export async function renameBubble(id: string, name: string): Promise<Result<Bubble>> {
-  const bubble = await readBubble(id);
-  if (bubble === null) return fail(`no bubble ${id}`);
-  const next = { ...bubble, name };
-  await writeBubble(next);
-  return ok(next);
+  return changeBubble(id, bubble => ({ ...bubble, name }));
 }
 
 export async function markMerged(id: string, into: string): Promise<Result<Bubble>> {
-  return withStorageLock(join(bubbleDir(id), ".plugins-lock"), async (): Promise<Result<Bubble>> => {
-    const bubble = await readBubble(id);
-    if (bubble === null) return fail(`no bubble ${id}`);
-    const next = { ...bubble, mergedInto: into };
-    await writeBubble(next);
-    return ok(next);
-  });
+  return changeBubble(id, async bubble => (await listConversations()).some(c => c.bubble === id) ? bubble : { ...bubble, mergedInto: into });
 }
 
 const deletionFile = (id: string): string => join(bubbleDir(id), "deleting");

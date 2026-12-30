@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { bubbleLeaving, type DeletePreview } from "../core/bubble-delete";
-import { bubbleDir, bubbleServes, isMisc, leavingChats, listBubbles, memoryNodes, OVERVIEW, readDeletion, recogniseMerged, type Bubble } from "../core/bubbles";
+import { bubbleDir, bubbleServes, isMisc, leavingChats, listBubbles, memoryNodes, mergedAway, OVERVIEW, readDeletion, recogniseMerged, type Bubble } from "../core/bubbles";
 import { listConversations, type Conversation } from "../core/conversations";
 import type { Row, Section } from "../core/plugins/types";
 
@@ -21,9 +21,9 @@ export function bubbleFolder(bubble: Bubble): string {
 
 export async function bubbleEntries(directory: string): Promise<{ entries: BubbleEntry[]; loose: Conversation[] }> {
   const [found, conversations] = await Promise.all([listBubbles(), listConversations()]);
-  const bubbles = await recogniseMerged(found);
+  const bubbles = await recogniseMerged(found, conversations);
   const leaving = await Promise.all(bubbles.map(b => bubbleLeaving(b.id)));
-  const shown = bubbles.filter((b, i) => leaving[i] !== true && (b.mergedInto === null || conversations.some(c => c.bubble === b.id)));
+  const shown = bubbles.filter((b, i) => leaving[i] !== true && !mergedAway(b, bubbles, conversations));
   const entries = await Promise.all(shown.map(async (bubble): Promise<BubbleEntry> => {
     const nodes = await memoryNodes(bubble.id);
     return { bubble, nodes: nodes.filter(n => n.id !== OVERVIEW).length, overview: nodes.find(n => n.id === OVERVIEW)?.summary ?? null,
@@ -45,8 +45,14 @@ const named = (names: readonly string[]): string => names.length <= NAMES_SHOWN 
 
 function treeLines(found: DeletePreview): string[] {
   if (found.worktrees === 0) return [];
-  const dirty = found.dirty === null ? "could not check them for uncommitted changes" : found.dirty.length === 0 ? "none has uncommitted changes" : `uncommitted changes are lost in ${named(found.dirty)}`;
-  return [`${plural(found.worktrees, "worktree")}: ${dirty} (git branches stay)`];
+  const { dirty, unchecked, ignored } = found.trees;
+  const facts = [
+    ...(dirty.length === 0 ? [] : [`uncommitted changes are lost in ${named(dirty)}`]),
+    ...(unchecked === 0 ? [] : [`could not check ${unchecked} for uncommitted changes`]),
+    ...(dirty.length + unchecked === 0 ? ["none has uncommitted changes"] : []),
+    ...(ignored === 0 ? [] : [`git-ignored files are lost in ${ignored}`]),
+  ];
+  return [`${plural(found.worktrees, "worktree")}: ${facts.join("; ")} (git branches stay)`];
 }
 
 function syncLines(found: DeletePreview): string[] {
@@ -66,7 +72,7 @@ export function deletePanel(found: DeletePreview, changed: boolean): Section[] {
     `shared: ${plural(found.nodes, "memory node")}, ${plural(found.pages, "notebook page")}, ${plural(found.behavior, "behavior line")}, plugin data`,
     ...treeLines(found),
     ...syncLines(found),
-    ...(found.backups.length === 0 ? [] : [`kept: ${named(found.backups)} (orca bubbles --all)`]),
+    ...(found.backups.length === 0 ? [] : [`kept, and shown here again: ${named(found.backups)}`]),
   ] }];
 }
 

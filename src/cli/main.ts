@@ -18,7 +18,7 @@ import { runSpans } from "./spans";
 import { runTraces } from "./traces";
 import { HEADLESS_FLAGS, MSG_FLAGS, textArgument } from "./text-argument";
 import { runPrompt } from "./prompt";
-import { listBubbles, mergeBubbles, recogniseMerged, renderMerge, setBubbleDirectory } from "../core/bubbles";
+import { listBubbles, mergeBubbles, mergedAway, recogniseMerged, renderMerge, setBubbleDirectory } from "../core/bubbles";
 import { runBubbleSync, runSync, syncsBubble } from "./sync";
 import { terminalScreen } from "./sync-progress";
 import { runClean } from "./scripts/clean";
@@ -55,7 +55,8 @@ function refuse(error: string): number {
 }
 
 async function printBubbles(all: boolean, out: (text: string) => void, err: (text: string) => void): Promise<number> {
-  const bubbles = await recogniseMerged(await listBubbles()), hidden = all ? [] : bubbles.filter(b => b.mergedInto !== null);
+  const chats = await listConversations(), bubbles = await recogniseMerged(await listBubbles(), chats);
+  const hidden = all ? [] : bubbles.filter(b => mergedAway(b, bubbles, chats));
   for (const b of bubbles.filter(entry => !hidden.includes(entry))) out(`${b.id}  ${b.name.padEnd(20)} ${b.directory ?? "(no home folder)"}${b.mergedInto === null ? "" : `  merged into ${b.mergedInto}`}\n`);
   if (hidden.length > 0) err(`${hidden.length} merged bubble${hidden.length === 1 ? "" : "s"} hidden; orca bubbles --all lists them too\n`);
   return 0;

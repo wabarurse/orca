@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { paths, type Result } from "../config";
 import { tempHome } from "../test/home";
 import { bubbleEntries, deletePanel } from "../tui/bubbles";
-import { beginBubbleDelete, previewBubbleDelete, type Removal } from "./bubble-delete";
-import { createBubble, isMisc, joinBubble, miscBubble, readBubble, removeUnusedBubble } from "./bubbles";
+import { beginBubbleDelete, previewBubbleDelete, type Removal, type TreeCheck } from "./bubble-delete";
+import { bubblesFor, createBubble, isMisc, joinBubble, membershipLock, miscBubble, readBubble, readDeletion, removeUnusedBubble } from "./bubbles";
 import { createConversation, listConversations, markDeleting, readConversation, type Conversation } from "./conversations";
+import { tryStorageLock } from "./lock";
 import { newRun, writeRun } from "./runner/runs";
 import { readSettings, saveSettings } from "./sync/client";
 
@@ -43,12 +44,13 @@ describe("deleting a bubble with its chats", () => {
     const begun = await beginBubbleDelete(doomed.id, ids(doomed));
     if (!begun.ok || begun.data.kind !== "started") throw new Error("not started");
     expect(await onPage(doomed.id)).toBeNull();
+    expect((await bubblesFor(home.path())).map(b => b.name)).toEqual(["kept"]);
     expect((await listConversations()).map(c => c.name)).toEqual(["three"]);
     expect(await readBubble(doomed.id)).not.toBeNull();
     expect((await beginBubbleDelete(doomed.id, [])).ok).toBe(false);
     expect((await joinBubble(kept.chats[0]?.id ?? "", doomed.id)).ok).toBe(false);
 
-    expect(await begun.data.finish()).toEqual({ ok: true, data: { chats: 2, notes: [], warning: null } });
+    expect(await begun.data.finish()).toEqual({ ok: true, data: { chats: 2, left: [], notes: [], warning: null } });
     expect([doomed.id].map(id => existsSync(paths.bubble(id)))).toEqual([false]);
     expect(ids(doomed).map(id => existsSync(paths.conversation(id)))).toEqual([false, false]);
     expect((await readConversation(kept.chats[0]?.id ?? ""))?.bubble).toBe(kept.id);
@@ -73,6 +75,30 @@ describe("deleting a bubble with its chats", () => {
     expect((await onPage(made.id))?.unfinished).toBeNull();
     const late = await createConversation(home.path(), "late");
     expect((await joinBubble(late.id, made.id)).ok).toBe(true);
+  });
+
+  test("a chat that moves to another bubble after the recount is kept and named; one already marked can no longer move", async () => {
+    const made = await bubble("racing", ["marked", "leaver"]), other = await bubble("refuge", ["resident"]);
+    const [first = "", second = ""] = (await listConversations()).filter(c => c.bubble === made.id).map(c => c.id);
+    const release = await tryStorageLock(membershipLock(first), null);
+    if (release === null) throw new Error("the lock is held");
+    const beginning = beginBubbleDelete(made.id, ids(made));
+    const recorded = async (): Promise<boolean> => (await readDeletion(made.id) ?? []).length === 2;
+    for (let waited = 0; waited < 2000 && !await recorded(); waited += 5) await Bun.sleep(5);
+    expect(await recorded()).toBe(true);
+    expect((await joinBubble(second, other.id)).ok).toBe(true);
+    await release();
+    const begun = await beginning;
+    if (!begun.ok || begun.data.kind !== "started") throw new Error("not started");
+    expect(begun.data.chats).toEqual([first]);
+    const refused = await joinBubble(first, other.id);
+    expect(refused.ok ? "" : refused.error).toContain("is being deleted");
+
+    const left = made.chats.find(c => c.id === second)?.name ?? "";
+    expect(await begun.data.finish()).toMatchObject({ ok: true, data: { chats: 1, left: [left] } });
+    expect([existsSync(paths.bubble(made.id)), existsSync(paths.conversation(first))]).toEqual([false, false]);
+    expect((await readConversation(second))?.bubble).toBe(other.id);
+    expect((await listConversations()).some(c => c.id === second)).toBe(true);
   });
 
   test("one chat that cannot be removed keeps the bubble, shown as half deleted; a second delete finishes it", async () => {
@@ -107,6 +133,10 @@ describe("deleting a bubble with its chats", () => {
     const git = (tree: string): void => { mkdirSync(tree, { recursive: true }); expect(Bun.spawnSync(["git", "init", "-q", tree]).exitCode).toBe(0); };
     git(join(paths.worktrees(busy), "clean"));
     git(join(paths.worktrees(busy), "dirty"));
+    mkdirSync(join(paths.worktrees(busy), "broken"));
+    writeFileSync(join(paths.worktrees(busy), "broken", ".git"), "gitdir: /nowhere/at/all\n");
+    writeFileSync(join(paths.worktrees(busy), "dirty", ".gitignore"), ".env\nnode_modules\n");
+    writeFileSync(join(paths.worktrees(busy), "dirty", ".env"), "SECRET=1");
     writeFileSync(join(paths.worktrees(busy), "dirty", "new.txt"), "unsaved");
     const found = await previewBubbleDelete(made.id);
     if (!found.ok) throw new Error(found.error);
@@ -116,8 +146,11 @@ describe("deleting a bubble with its chats", () => {
     expect(text).toContain("its chats changed since you were asked");
     expect(text).toMatch(/7 chats with transcripts and data: (a\d, ){4}a\d and 2 more/);
     expect(text).toContain("1 of them has running agents or a running turn");
-    expect(text).toContain("2 worktrees: uncommitted changes are lost in a1/dirty (git branches stay)");
+    expect(text).toContain("3 worktrees: uncommitted changes are lost in a1/dirty; could not check 1 for uncommitted changes; git-ignored files are lost in 1 (git branches stay)");
     expect(text).not.toContain("sync");
+    const trees = (check: TreeCheck): string => deletePanel({ ...found.data, trees: check }, false)[0]?.lines.find(l => l.includes("worktrees")) ?? "";
+    expect(trees({ dirty: [], unchecked: 0, ignored: 0 })).toBe("3 worktrees: none has uncommitted changes (git branches stay)");
+    expect(trees({ dirty: [], unchecked: 3, ignored: 0 })).toBe("3 worktrees: could not check 3 for uncommitted changes (git branches stay)");
   });
 
   test("with sync on, the server gets the delete; a bubble with sync off stays there; an unreachable server is reported with the retry", async () => {

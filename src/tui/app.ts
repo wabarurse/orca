@@ -24,7 +24,7 @@ import { hostRegistry, pluginCounts, tabDetails, tabRows } from "../core/host/re
 import { userTool } from "../core/host/user-tool";
 import { setFaultReport, type Fault } from "./plugin-ui/faults";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
-import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, pluginData, readBubble, setBubblePlugin, settleBubble } from "../core/bubbles";
+import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, pluginData, readBubble, setBubblePlugin, settleBubble, type Bubble } from "../core/bubbles";
 import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
 import { tabHolder, tabName, type Holder } from "./tab-holder";
 import { agentNames, listRuns, live } from "../core/runner/runs";
@@ -1102,7 +1102,8 @@ export class App {
     const begun = await beginBubbleDelete(id, found.chats.map(c => c.id));
     if (!begun.ok) { this.flash(`delete: ${begun.error}`, true); return; }
     if (begun.data.kind === "changed") { await this.deleteBubble(id, true); return; }
-    await this.bubbleGoing(found, begun.data.finish);
+    const { chats, finish } = begun.data;
+    await this.bubbleGoing(found.bubble, found.chats.filter(c => chats.includes(c.id)), finish);
   }
 
   private async bubblePreview(id: string): Promise<DeletePreview | null> {
@@ -1116,10 +1117,10 @@ export class App {
     return this.page !== null && this.page === page && this.shownTab() === tab && this.modal === null ? found.data : null;
   }
 
-  private async bubbleGoing(found: DeletePreview, finish: () => Promise<Result<Removal>>): Promise<void> {
-    const name = found.bubble.name, progress = { text: `deleting bubble ${name}…`, error: false };
-    for (const chat of found.chats) this.forget(chat.id);
-    if (this.page !== null) this.page.rows = this.page.rows.filter(shown => shown.id !== `bubble:${found.bubble.id}`);
+  private async bubbleGoing(bubble: Bubble, chats: Conversation[], finish: () => Promise<Result<Removal>>): Promise<void> {
+    const name = bubble.name, progress = { text: `deleting bubble ${name}…`, error: false };
+    for (const chat of chats) this.forget(chat.id);
+    if (this.page !== null) this.page.rows = this.page.rows.filter(shown => shown.id !== `bubble:${bubble.id}`);
     this.flash(progress.text);
     finish().catch((error: unknown) => fail(errorMessage(error))).then(done => {
       progress.error = !done.ok || done.data.warning !== null;
@@ -1127,14 +1128,14 @@ export class App {
       this.lastSlow = Number.NEGATIVE_INFINITY;
       this.flash(progress.text, progress.error);
     }, (error: unknown) => { this.failed(error); });
-    const open = found.chats.find(chat => chat.id === this.conversation.id);
+    const open = chats.find(chat => chat.id === this.conversation.id);
     if (open !== undefined) await this.leave(open, progress);
-    for (const chat of found.chats) this.drafts.delete(chat.id);
+    for (const chat of chats) this.drafts.delete(chat.id);
   }
 
   private bubbleGone(name: string, done: Removal): string {
     const chats = done.chats === 0 ? "" : ` and ${done.chats} chat${done.chats === 1 ? "" : "s"}`;
-    const extra = [...(done.warning === null ? [] : [done.warning]), ...done.notes];
+    const extra = [...(done.left.length === 0 ? [] : [`moved to another bubble meanwhile, so kept: ${done.left.join(", ")}`]), ...(done.warning === null ? [] : [done.warning]), ...done.notes];
     return `deleted bubble ${name}${chats}${extra.length > 0 ? ` (${extra.join("; ")})` : ""}`;
   }
 

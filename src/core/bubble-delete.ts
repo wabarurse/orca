@@ -1,22 +1,24 @@
 import { join } from "node:path";
 import { errorMessage, fail, ok, paths, type Result } from "../config";
 import {
-  behavior, clearDeletion, isMisc, leavingChats, listBubbles, listPages, memoryNodes, readBubble, readDeletion, removeUnusedBubble, writeDeletion, type Bubble,
+  behavior, clearDeletion, isMisc, leavingChats, markDeletingIn, listBubbles, listPages, memoryNodes, readBubble, readDeletion, removeUnusedBubble, writeDeletion, type Bubble,
 } from "./bubbles";
+import { regenerable } from "./clean-agents";
 import { gitState, mapLimit, LIMIT, readNames } from "./clean-util";
-import { conversationRemains, listConversations, markDeleting, readConversation, type Conversation } from "./conversations";
+import { conversationRemains, listConversations, readConversation, type Conversation } from "./conversations";
 import { daemonPid, readStatus } from "./daemon/channel";
 import { removeConversation } from "./lifecycle";
 import { lockHeld, tryStorageLock } from "./lock";
 import { listRuns, live } from "./runner/runs";
 import { deleteEverywhere, LOCK_WAIT_MS, readSettings, silent, underSyncLock } from "./sync/client";
 
+export type TreeCheck = { dirty: string[]; unchecked: number; ignored: number };
 export type SyncReach = "none" | "off" | "everywhere";
 export type DeletePreview = {
   bubble: Bubble; chats: Conversation[]; unfinished: string[]; working: number; nodes: number; pages: number; behavior: number;
-  worktrees: number; dirty: string[] | null; backups: string[]; sync: SyncReach;
+  worktrees: number; trees: TreeCheck; backups: string[]; sync: SyncReach;
 };
-export type Removal = { chats: number; notes: string[]; warning: string | null };
+export type Removal = { chats: number; left: string[]; notes: string[]; warning: string | null };
 export type Begun = { kind: "changed" } | { kind: "started"; chats: string[]; finish: () => Promise<Result<Removal>> };
 
 const DIRTY_WAIT_MS = 3000;
@@ -41,12 +43,17 @@ async function syncReach(id: string): Promise<SyncReach> {
   return settings.off.includes(id) ? "off" : "everywhere";
 }
 
-async function dirtyTrees(trees: readonly { path: string; label: string }[]): Promise<string[] | null> {
-  const checked = mapLimit(trees, LIMIT.git, async tree => {
+async function checkTrees(trees: readonly { path: string; label: string }[]): Promise<TreeCheck> {
+  const found: TreeCheck = { dirty: [], unchecked: trees.length, ignored: 0 };
+  const checks = mapLimit(trees, LIMIT.git, async tree => {
     const state = await gitState(tree.path);
-    return state.readable && !state.clean ? [tree.label] : [];
+    if (!state.readable) return;
+    found.unchecked--;
+    if (!state.clean) found.dirty.push(tree.label);
+    if (state.ignored.some(path => !regenerable(path))) found.ignored++;
   });
-  return Promise.race([checked.then(found => found.flat(), () => null), Bun.sleep(DIRTY_WAIT_MS).then(() => null)]);
+  await Promise.race([checks.catch(() => []), Bun.sleep(DIRTY_WAIT_MS)]);
+  return { ...found, dirty: [...found.dirty] };
 }
 
 const chatsOf = async (id: string): Promise<Conversation[]> => (await listConversations()).filter(c => c.bubble === id);
@@ -56,11 +63,11 @@ export async function previewBubbleDelete(id: string): Promise<Result<DeletePrev
   if (!found.ok) return found;
   const chats = await chatsOf(id);
   const trees = chats.flatMap(chat => readNames(paths.worktrees(chat.id)).map(name => ({ path: join(paths.worktrees(chat.id), name), label: `${chat.name}/${name}` })));
-  const [unfinished, busy, nodes, pages, lines, bubbles, sync, dirty] = await Promise.all([
-    leavingChats(id), Promise.all(chats.map(chat => working(chat.id))), memoryNodes(id), listPages(id), behavior({ kind: "bubble", bubble: id }), listBubbles(), syncReach(id), dirtyTrees(trees),
+  const [unfinished, busy, nodes, pages, lines, bubbles, sync, checked] = await Promise.all([
+    leavingChats(id), Promise.all(chats.map(chat => working(chat.id))), memoryNodes(id), listPages(id), behavior({ kind: "bubble", bubble: id }), listBubbles(), syncReach(id), checkTrees(trees),
   ]);
   return ok({ bubble: found.data, chats, unfinished, working: busy.filter(Boolean).length, nodes: nodes.length, pages: pages.length, behavior: lines.length,
-    worktrees: trees.length, dirty, backups: bubbles.filter(b => b.mergedInto === id).map(b => b.name), sync });
+    worktrees: trees.length, trees: checked, backups: bubbles.filter(b => b.mergedInto === id).map(b => b.name), sync });
 }
 
 export async function beginBubbleDelete(id: string, confirmed: readonly string[]): Promise<Result<Begun>> {
@@ -71,12 +78,12 @@ export async function beginBubbleDelete(id: string, confirmed: readonly string[]
   try {
     const begun = await markAll(found.data, confirmed);
     if (!begun.ok || begun.data === null) { await release(); return begun.ok ? ok({ kind: "changed" }) : begun; }
-    const chats = begun.data;
-    return ok({ kind: "started", chats, finish: () => finish(found.data, chats).finally(release) });
+    const { chats, left } = begun.data;
+    return ok({ kind: "started", chats, finish: () => finish(found.data, chats, left).finally(release) });
   } catch (error) { await release(); return fail(`${found.data.name} was not deleted: ${errorMessage(error)}`); }
 }
 
-async function markAll(bubble: Bubble, confirmed: readonly string[]): Promise<Result<string[] | null>> {
+async function markAll(bubble: Bubble, confirmed: readonly string[]): Promise<Result<{ chats: string[]; left: string[] } | null>> {
   const before = await readDeletion(bubble.id);
   await writeDeletion(bubble.id, before ?? []);
   const listed = (await chatsOf(bubble.id)).map(c => c.id);
@@ -84,13 +91,16 @@ async function markAll(bubble: Bubble, confirmed: readonly string[]): Promise<Re
     if (before === null) await clearDeletion(bubble.id);
     return ok(null);
   }
-  const chats = [...new Set([...listed, ...await leavingChats(bubble.id)])];
-  await writeDeletion(bubble.id, chats);
+  const all = [...new Set([...listed, ...await leavingChats(bubble.id)])], left: string[] = [];
+  await writeDeletion(bubble.id, all);
   for (const chat of listed) {
-    const marked = await markDeleting(chat);
+    const marked = await markDeletingIn(chat, bubble.id);
     if (!marked.ok) return fail(`${bubble.name} was not deleted: ${marked.error}`);
+    if (marked.data === "left") left.push(chat);
   }
-  return ok(chats);
+  const chats = all.filter(chat => !left.includes(chat));
+  await writeDeletion(bubble.id, chats);
+  return ok({ chats, left: await Promise.all(left.map(async chat => (await readConversation(chat))?.name ?? chat)) });
 }
 
 async function removeChat(id: string, notes: string[]): Promise<string | null> {
@@ -100,13 +110,13 @@ async function removeChat(id: string, notes: string[]): Promise<string | null> {
   return `${name}: ${removed.error}`;
 }
 
-async function finish(bubble: Bubble, chats: readonly string[]): Promise<Result<Removal>> {
+async function finish(bubble: Bubble, chats: readonly string[], left: string[]): Promise<Result<Removal>> {
   const notes: string[] = [];
   const problems = (await mapLimit(chats, LIMIT.removals, chat => removeChat(chat, notes))).filter(problem => problem !== null);
   if (problems.length > 0) return fail(`${problems.length} of ${chats.length} chats failed, so the bubble stays (d on it tries again): ${problems.join("; ")}`);
   const reach = await syncReach(bubble.id);
   const removed = reach === "everywhere" ? await removeSynced(bubble) : await removeHere(bubble);
-  return removed.ok ? ok({ chats: chats.length, notes, warning: removed.data }) : removed;
+  return removed.ok ? ok({ chats: chats.length, left, notes, warning: removed.data }) : removed;
 }
 
 async function removeHere(bubble: Bubble): Promise<Result<string | null>> {

@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { copyFile, mkdir, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fail, ok, paths, type Result } from "../../config";
-import { listConversations, saveConversation, type Conversation } from "../conversations";
+import { listConversations, type Conversation } from "../conversations";
 import { withStorageLock } from "../lock";
 import { daemonPid } from "../daemon/channel";
 import { listRuns, live } from "../runner/runs";
@@ -10,7 +10,7 @@ import { BEHAVIOR, behavior, replaceBehavior, type BehaviorLine } from "./behavi
 import { ensureDataDirs } from "./data";
 import { LIMITS, memoryNodes, replaceNodes, type Entry, type MemoryNode } from "./nodes";
 import { copyPages, pageIndex } from "./notebook";
-import { leavingChats, listBubbles, markMerged, readBubble, readDeletion, removeBubble, renameBubble, setBubblePlugin, type Bubble } from "./store";
+import { leavingChats, listBubbles, markMerged, moveChat, readBubble, readDeletion, removeBubble, renameBubble, setBubblePlugin, type Bubble } from "./store";
 
 export type MergeOptions = { dryRun: boolean; force: boolean; now: string };
 export type MergePlan = {
@@ -169,6 +169,15 @@ async function stage(from: Bubble, into: Bubble, options: MergeOptions, busy: re
   return ok({ plan, nodes, renames, lines, moving });
 }
 
+async function moveAll(moving: readonly Conversation[], into: string): Promise<Result<null>> {
+  for (const chat of moving) {
+    if (!(await moveChat(chat.id, into)).ok) continue;
+    const linked = await ensureDataDirs(chat.id);
+    if (!linked.ok) return linked;
+  }
+  return ok(null);
+}
+
 async function apply(staged: Staged): Promise<Result<null>> {
   const { plan, nodes, renames, lines, moving } = staged, from = plan.from.id, into = plan.into.id;
   const pages = await copyPages(from, into, renames);
@@ -186,12 +195,8 @@ async function apply(staged: Staged): Promise<Result<null>> {
     await mkdir(dirname(target), { recursive: true, mode: 0o700 });
     await copyFile(join(paths.bubbleData(from), file), target, constants.COPYFILE_EXCL);
   }
-  for (const chat of moving) {
-    await saveConversation({ ...chat, bubble: into, noBubble: false });
-    const linked = await ensureDataDirs(chat.id);
-    if (!linked.ok) return linked;
-  }
-  return retire(plan);
+  const moved = await moveAll(moving, into);
+  return moved.ok ? retire(plan) : moved;
 }
 
 async function retire(plan: MergePlan): Promise<Result<null>> {

@@ -66,7 +66,7 @@ export function parseNode(text: string): MemoryNode | null {
 }
 
 const loaded = new Map<string, { version: string; nodes: MemoryNode[] }>();
-async function version(bubble: string): Promise<string> {
+export async function version(bubble: string): Promise<string> {
   const file = Bun.file(versionFile(bubble));
   return await file.exists() ? await file.text() : "";
 }
