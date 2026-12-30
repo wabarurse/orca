@@ -45,7 +45,7 @@ describe("runners and agent launch", () => {
     })));
   }
 
-  afterEach(() => { registerBuiltins([]); });
+  afterEach(() => { registerBuiltins([]); delete process.env.ORCA_SELF; });
 
   test("the core lists plain and every enabled runner plugin, saves the choice and falls back to plain", async () => {
     register(["tmux", "rex"]);
@@ -102,6 +102,7 @@ describe("runners and agent launch", () => {
       index: async () => ({ default: definePlugin({ name: "box", description: "box", tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), bundles: [], guard: [], retention: [],
         provides: [], uses: [], emits: [], on: [], ui: null, background: "./background.ts" }) }),
       background: async () => ({ default: defineBackground({ watchers: [], memory: null, runner: box, stop: null, remove: null }) }) }]);
+    process.env.ORCA_SELF = JSON.stringify([process.execPath, resolve(import.meta.dir, "../../cli/main.ts")]);
     await saveConfig({ plugins: ["box"], runner: "plain" });
     const c = await createConversation(home.path(), "split");
     const runtime = runtimeFor(c.id, "orchestrator", async () => false);

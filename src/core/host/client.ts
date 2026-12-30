@@ -3,10 +3,11 @@ import { mkdir } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { join } from "node:path";
 import { z } from "zod";
-import { BUILD_ID, errorMessage, fail, ok, parseJson, paths, type Result } from "../../config";
+import { BUILD_ID, errorMessage, fail, loadConfig, ok, parseJson, paths, type Result } from "../../config";
 import { lockHeld, lockOwner, ownerAlive, pidAlive, tryStorageLock } from "../lock";
 import { builtinPlugins, forgetPluginModules } from "../plugins/loader";
-import { selfCommand } from "../runner/runtime";
+import { CHAIN_ENV, nextChain } from "../runner/chain";
+import { selfCommand } from "../runner/self";
 import { HostMessage, type UiAsk } from "./protocol";
 import { bindHost, HelloRecord, STARTED, type PluginHost, type Serving } from "./server";
 import { hostLock, socketFile, socketPathFile, startingLock } from "./where";
@@ -245,13 +246,18 @@ async function stopInProcess(conversation: string): Promise<void> {
   await started.data.release();
 }
 
-function spawnHost(conversation: string): Result<{ exited: () => boolean; refused: () => boolean }> {
+async function spawnHost(conversation: string): Promise<Result<{ exited: () => boolean; refused: () => boolean }>> {
+  const self = selfCommand();
+  if (!self.ok) return self;
+  const chain = nextChain(process.env[CHAIN_ENV], (await loadConfig()).maxLaunchDepth, Date.now());
+  if (!chain.ok) return chain;
   try {
     mkdirSync(paths.logs(conversation), { recursive: true, mode: 0o700 });
     const fd = openSync(join(paths.logs(conversation), "host.log"), "a");
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !["ORCA_AGENT", "ORCA_DATA", "ORCA_ARTIFACTS"].includes(key)) env[key] = value;
-    const proc = Bun.spawn([...selfCommand(), "host", "--conversation", conversation], { cwd: paths.root, env, stdin: "ignore", stdout: fd, stderr: fd, detached: true });
+    env[CHAIN_ENV] = chain.data;
+    const proc = Bun.spawn([...self.data, "host", "--conversation", conversation], { cwd: paths.root, env, stdin: "ignore", stdout: fd, stderr: fd, detached: true });
     proc.unref();
     closeSync(fd);
     return ok({ exited: () => proc.exitCode !== null || proc.signalCode !== null, refused: () => proc.exitCode === HOST_TAKEN });
@@ -284,7 +290,7 @@ async function startHost(conversation: string): Promise<Result<string>> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const late = await hostReady(conversation);
     if (late !== null) return ok(late);
-    const spawned = spawnHost(conversation);
+    const spawned = await spawnHost(conversation);
     if (!spawned.ok) return fail(`plugin host unavailable: ${spawned.error}`);
     for (;;) {
       const path = await hostReady(conversation);

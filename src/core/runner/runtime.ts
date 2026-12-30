@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
 import { currentTrace, type TraceParent } from "../../api";
 import { emitCore } from "../events";
-import { fail, loadConfig, ok, parseJson, paths, saveConfig, type Result } from "../../config";
+import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../../config";
 import { askUser } from "../confirm";
 import { readConversation } from "../conversations";
 import { put } from "../inbox";
@@ -16,20 +16,9 @@ import { ensureDataDirs } from "../bubbles";
 import { trustState } from "../trust";
 import { plainRunner } from "./plain";
 import { beginRun, held, listRuns, live, liveNow, newRun, pidPatch, readRun, running, updateOwnRun, type RunRecord } from "./runs";
+import { CHAIN_ENV, nextChain } from "./chain";
+import { selfCommand } from "./self";
 import { slug, workspaceFor } from "./worktree";
-import { z } from "zod";
-
-export function selfCommand(): string[] {
-  const forced = process.env.ORCA_SELF;
-  if (forced !== undefined && forced.length > 0) {
-    const json = parseJson(forced);
-    const command = json.ok ? z.array(z.string()).min(1).safeParse(json.data) : null;
-    if (command === null || !command.success) throw new Error("ORCA_SELF must be a JSON list of strings (the command that runs orca)");
-    return command.data;
-  }
-  const script = process.argv[1];
-  return script !== undefined && script.endsWith(".ts") ? [process.execPath, script] : [process.execPath];
-}
 
 export async function runners(conversation: string): Promise<Runner[]> {
   const registry = await hostRegistry(conversation);
@@ -69,12 +58,22 @@ async function listing(run: RunRecord): Promise<AgentListing> {
 }
 
 export async function launch(record: RunRecord, cwd: string, extra: string[], command: "agent" | "daemon" = "agent"): Promise<Result<RunRecord>> {
+  const self = selfCommand();
+  if (!self.ok) return notStarted(record, self.error);
+  const chain = nextChain(process.env[CHAIN_ENV], (await loadConfig()).maxLaunchDepth, Date.now());
+  if (!chain.ok) return notStarted(record, chain.error);
   const runner = (await runners(record.conversation)).find(r => r.name === record.runner) ?? plainRunner;
   const data = await ensureDataDirs(record.conversation);
-  const argv = [...selfCommand(), command, "--conversation", record.conversation, "--agent", record.agent, "--run", record.run, ...extra];
+  const argv = [...self.data, command, "--conversation", record.conversation, "--agent", record.agent, "--run", record.run, ...extra];
   await mkdir(paths.logs(record.conversation), { recursive: true, mode: 0o700 });
-  const { handle, pid } = await runner.start({ conversation: record.conversation, agent: record.agent, argv, cwd, env: agentEnv(record.conversation, record.agent, data.ok ? data.data : paths.data(record.conversation)), log: record.log });
+  const env = { ...agentEnv(record.conversation, record.agent, data.ok ? data.data : paths.data(record.conversation)), [CHAIN_ENV]: chain.data };
+  const { handle, pid } = await runner.start({ conversation: record.conversation, agent: record.agent, argv, cwd, env, log: record.log });
   return ok((await updateOwnRun(record, current => current.pid !== null ? { handle } : { handle, ...pidPatch(pid) })) ?? record);
+}
+
+async function notStarted(record: RunRecord, error: string): Promise<Result<RunRecord>> {
+  await updateOwnRun(record, { state: "failed", endedAt: new Date().toISOString(), error });
+  return fail(error);
 }
 
 export async function stopAgent(conversation: string, agent: string): Promise<string> {

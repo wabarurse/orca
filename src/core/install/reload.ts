@@ -1,14 +1,15 @@
 import { join } from "node:path";
-import { BUILD_ID, paths } from "../../config";
+import { BUILD_ID, errorMessage, fail, paths, type Result } from "../../config";
 import { listConversations } from "../conversations";
 import { daemonPid, readStatus, request } from "../daemon/channel";
 import { ensureDaemon } from "../daemon/client";
+import { CHAIN_ENV } from "../runner/chain";
 import { pidAlive, tryStorageLock } from "../lock";
 
 export type ReloadOptions = {
   build: string;
   conversations: () => Promise<string[]>;
-  start: (conversation: string) => Promise<unknown>;
+  start: (conversation: string) => Promise<Result<number>>;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   waitMs: number;
@@ -29,6 +30,7 @@ const defaults = (): ReloadOptions => ({
 
 export async function reloadRunningDaemons(options: Partial<ReloadOptions> = {}): Promise<void> {
   const o = { ...defaults(), ...options };
+  Reflect.deleteProperty(process.env, CHAIN_ENV);
   const lock = join(paths.runtime, "update-lock");
   let release = await tryStorageLock(lock, null);
   if (release === null) o.write("another update handoff is running; queued behind it");
@@ -53,7 +55,10 @@ async function reloadOne(conversation: string, o: ReloadOptions): Promise<string
     if (o.now() >= deadline) return "still running after the update wait; no process was killed. Run orca pull again after it finishes";
     await o.sleep(250);
   }
-  if (await daemonPid(conversation) === null) await o.start(conversation);
+  if (await daemonPid(conversation) === null) {
+    const started = await o.start(conversation).catch((error: unknown) => fail(errorMessage(error)));
+    if (!started.ok) return `its daemon stopped and did not start again: ${started.error}. Open the chat or run orca pull again to start it`;
+  }
   const startedBy = o.now() + o.startWaitMs;
   let running = await readStatus(conversation);
   while ((running === null || running.state === "stopped" || running.run === old.run) && o.now() < startedBy) { await o.sleep(100); running = await readStatus(conversation); }
