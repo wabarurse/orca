@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -164,6 +164,18 @@ describe("orca plugin", () => {
     expect(output).toContain("older-ui: all checks passed");
     expect(code).toBe(0);
   }, 60_000);
+
+  test("plugin check bundles ui.ts from the plugin's own files and fails one that imports from outside the folder", async () => {
+    const dir = join(home.path(), "drafts", "example-host");
+    cpSync(join(import.meta.dir, "../test/plugins/example-host"), dir, { recursive: true });
+    const good = await cli("check", dir);
+    expect(good.output).toContain("ok   ui.ts bundles from the plugin's own files");
+    const outside = join(realpathSync(mkdtempSync(join(tmpdir(), "orca-check-outside-"))), "shared.ts");
+    writeFileSync(outside, "export const shared = 1;\n");
+    writeFileSync(join(dir, "ui.ts"), `import { shared } from ${JSON.stringify(outside)};\nexport const used = shared;\n${readFileSync(join(dir, "ui.ts"), "utf8")}`);
+    const bad = await cli("check", dir);
+    expect([bad.code, bad.output.includes(`FAIL ui.ts imports ${outside}, which the plugin hash leaves out`)]).toEqual([1, true]);
+  }, 120_000);
 
   test("event contracts are types for every sender and receiver: plugin check passes a correct receiver and fails an unknown event or a wrong payload", async () => {
     registerBuiltins([EXAMPLE]);

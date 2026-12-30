@@ -25,6 +25,8 @@ import type { BoxComponent, TabComponent, TabProps } from "./api";
 import { faultPlugin, watchUiFolder } from "./faults";
 import { approvedUi, bundleUi, UI_KEEP_MS } from "./load";
 import { MountedTab, uiTheme } from "./mount";
+import { ChatComponents } from "./components";
+import type { BlockEntry } from "../../core/types";
 import { drawBoxForTest, fakeActions, openTabForTest, type TabProbe } from "./testing";
 
 const FIXTURE = resolve(import.meta.dir, "../../test/plugins/example-host");
@@ -132,6 +134,18 @@ async function bundleOf(conversation: string): Promise<Result<string>> {
 
 const noteAs = async (conversation: Conversation, text: string, signal: AbortSignal): Promise<Result<string>> =>
   userTool({ conversation: conversation.id, plugin: await examplePlugin(conversation.id), tool: "note", input: { action: "add", text }, cwd: conversation.directory, confirm: async () => true, signal });
+
+const entry = (uuid: string): BlockEntry => ({ type: "block", uuid, parent: null, ts: "", id: uuid, plugin: "example-host", kind: "example-host/noted", title: null, data: { id: "n1", text: "t", by: "user", total: 1 }, model: null, parts: null });
+
+async function mountOnce(components: ChatComponents, signals: AbortSignal[], ctx: TabProps["ctx"], block: BlockEntry, width: number): Promise<AbortSignal> {
+  for (let waited = 0; waited < 4000 && components.custom(block, width) === null; waited += 25) await Bun.sleep(25);
+  const node = components.custom(block, width)?.mount(ctx) ?? null;
+  if (node === null) throw new Error("the box did not mount");
+  node.destroyRecursively();
+  const signal = signals.at(-1);
+  if (signal === undefined) throw new Error("no signal");
+  return signal;
+}
 
 async function slowGuard(): Promise<void> {
   const slow = join(paths.plugins, "guard-slow");
@@ -387,6 +401,52 @@ describe("what a ui's tools and bundles may do", () => {
     await saveConfig({ plugins: ["example-host"] });
   }, 60_000);
 
+  test("a resize while a box's tool runs leaves the tool running", async () => {
+    registerBuiltins([]);
+    await install(`import { TextRenderable } from "orca/ui";\nlet asked = false;\nexport const components = { boxes: { "example-host/noted": ({ ctx, actions }) => {\n  if (!asked) { asked = true; void actions.tool("note", { action: "add", text: "from box" }).then(r => { actions.note(r.ok ? "TOOL OK " + r.data : "TOOL " + r.error); }); }\n  return new TextRenderable(ctx, { content: "box drawn" });\n} }, tabs: {} };\n`);
+    await slowGuard();
+    const c = await chat();
+    await c.note("first");
+    expect(await c.until("box drawn")).toContain("box drawn");
+    c.resize(60, 26);
+    expect(await c.until("TOOL", 6000)).toContain("example-host: TOOL OK noted n2");
+    await c.close();
+    await saveConfig({ plugins: ["example-host"] });
+  }, 60_000);
+
+});
+
+describe("what a ui's boxes keep and how it is bundled", () => {
+  test("a box keeps one tool signal per block across a resize and an evict-and-remount, aborted only when the block leaves, the plugin faults or goes, or the chat closes", async () => {
+    registerBuiltins([]);
+    await install(`import { TextRenderable } from "orca/ui";\nexport const components = { boxes: { "example-host/noted": ({ ctx }) => new TextRenderable(ctx, { content: "box" }) }, tabs: {} };\n`);
+    const conversation = await createConversation(mkdtempSync(join(tmpdir(), "orca-ui-signals-")), "signals");
+    const plugin = await examplePlugin(conversation.id);
+    const signals: AbortSignal[] = [];
+    const components = new ChatComponents({ conversation: conversation.id, directory: () => conversation.directory, actions: (_plugin, signal) => { signals.push(signal); return fakeActions().actions; }, changed: () => undefined, problem: () => undefined });
+    components.use([plugin]);
+    const setup = await createTestRenderer({ width: 80, height: 20 });
+    const mounted = (block: BlockEntry, width: number): Promise<AbortSignal> => mountOnce(components, signals, setup.renderer, block, width);
+    const kept = entry("b1");
+    const first = await mounted(kept, 40);
+    expect([await mounted(kept, 60), await mounted(kept, 60)].map(signal => signal === first)).toEqual([true, true]);
+    components.keep([{ kind: "piece", key: "b1", piece: { kind: "block", block: kept } }]);
+    expect(first.aborted).toBe(false);
+    components.keep([]);
+    expect(first.aborted).toBe(true);
+    const ends: [string, () => void][] = [["plugin gone", () => { components.use([]); }], ["chat closed", () => { components.close(); }], ["fault", () => { components.fault("example-host"); }]];
+    const aborted: string[] = [];
+    for (const [what, end] of ends) {
+      components.use([plugin]);
+      const signal = await mounted(entry(what), 40);
+      end();
+      if (signal.aborted) aborted.push(what);
+    }
+    expect(aborted).toEqual(ends.map(([what]) => what));
+    await setup.dispose();
+    await stopHost(conversation.id);
+  }, 60_000);
+
   test("a ui bundle is keyed by the plugin hash and the orca build, rebuilt when its bytes no longer match its digest, bundles unused for a week are swept, and imports from outside the plugin folder are refused", async () => {
     registerBuiltins([]);
     const dest = await install(null);
@@ -412,7 +472,7 @@ describe("what a ui's tools and bundles may do", () => {
     writeFileSync(join(dest, "ui.ts"), `import { shared } from ${JSON.stringify(outside)};\n${readFileSync(join(FIXTURE, "ui.ts"), "utf8")}\nexport const used = shared;\n`);
     await saveConfig({ approved: [`example-host@${await pluginHash(dest)}`] });
     const refused = await bundleOf(conversation.id);
-    expect(refused.ok ? "" : refused.error).toContain(`ui.ts imports ${outside} from outside its plugin folder; a ui may import only orca/*, node: modules and files of its own folder (no node_modules)`);
+    expect(refused.ok ? "" : refused.error).toContain(`ui.ts imports ${outside}, which the plugin hash leaves out; a ui may import only orca/*, node: modules and files of its own folder (no node_modules or dotfiles)`);
     await stopHost(conversation.id);
   }, 60_000);
 });

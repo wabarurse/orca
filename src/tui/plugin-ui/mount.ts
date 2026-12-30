@@ -44,14 +44,14 @@ const boxParts = (made: unknown): { node: Renderable; dispose: (() => void) | nu
 
 export type Drawn = { ok: true; node: Renderable; ms: number } | { ok: false; error: string; slow: boolean; ms: number };
 
-export function drawBox(component: BoxComponent<unknown>, props: BoxProps<unknown>, stop: AbortController): Drawn {
+export function drawBox(component: BoxComponent<unknown>, props: BoxProps<unknown>): Drawn {
   const name = props.plugin.name;
   const drawn = timed(() => asPlugin(name, () => component(props)));
-  if (!drawn.ok) { stop.abort(); return { ok: false, error: drawn.error, slow: false, ms: drawn.ms }; }
+  if (!drawn.ok) return { ok: false, error: drawn.error, slow: false, ms: drawn.ms };
   const parts = boxParts(drawn.value);
-  if (parts === null) { stop.abort(); return { ok: false, error: "did not return an OpenTUI renderable (build it from orca/ui)", slow: false, ms: drawn.ms }; }
+  if (parts === null) return { ok: false, error: "did not return an OpenTUI renderable (build it from orca/ui)", slow: false, ms: drawn.ms };
   const own = parts.dispose;
-  const dispose = (): void => { stop.abort(); if (own !== null) calm(() => { asPlugin(name, own); }); };
+  const dispose = (): void => { if (own !== null) calm(() => { asPlugin(name, own); }); };
   if (drawn.ms > BOX_RENDER_MS) {
     dispose();
     destroy(parts.node);

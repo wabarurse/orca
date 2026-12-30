@@ -20,8 +20,6 @@ const userRuntime = (confirm: (question: string) => Promise<boolean>): Runtime =
   confirm,
 });
 
-const cancelled = (signal: AbortSignal): boolean => signal.aborted;
-
 export type UserCall = { conversation: string; plugin: RegistryPlugin; tool: string; input: Record<string, unknown>; cwd: string; confirm: (question: string) => Promise<boolean>; signal: AbortSignal };
 
 const contentText = (content: ToolResult): string => typeof content === "string" ? content : content.map(block => block.type === "text" ? block.text : "[image]").join("\n");
@@ -35,7 +33,6 @@ export async function userTool({ conversation, plugin: asked, tool, input, cwd, 
   const entry = plugin.manifest.contributes.tools.find(candidate => candidate.name === tool);
   if (entry === undefined) return fail(`${plugin.name} has no tool ${tool}`);
   if (!entry.roles.includes(USER_ROLE)) return fail(`${tool} was not run: plugin ${plugin.name} offers it to ${entry.roles.join(", ")} only, and the user acts as ${USER_ROLE}`);
-  if (signal.aborted) return fail(`${tool} was cancelled`);
   const hooks = remoteHooks(conversation, enabled, USER_ROLE, name => remoteContext(conversation, name, USER_AGENT, USER_ROLE, null, cwd));
   const dispatch = createToolDispatch({
     conversation, agent: USER_AGENT, role: USER_ROLE, branch: null, cwd, data: paths.data(conversation), trusted: false, pluginSkills: [], guard: [], signal,
@@ -45,6 +42,6 @@ export async function userTool({ conversation, plugin: asked, tool, input, cwd, 
     const result = await dispatch.run({ id: `ui-${crypto.randomUUID()}`, name: tool, input }, { model: "", provider: NO_MODEL, settings: null }, signal);
     return result.ok ? ok(contentText(result.content)) : fail(contentText(result.content));
   } catch (error) {
-    return fail(cancelled(signal) ? `${tool} was cancelled` : `${tool} failed: ${errorMessage(error)}`);
+    return fail(signal.aborted ? `${tool} was cancelled` : `${tool} failed: ${errorMessage(error)}`);
   }
 }

@@ -29,7 +29,7 @@ const trimmed = (frame: string): string => frame.split("\n").map(line => line.tr
 export async function drawBoxForTest<D>(component: BoxComponent<D>, data: D, width: number, actions: UiActions): Promise<string> {
   const setup = await createTestRenderer({ width: width + 2, height: 24 });
   try {
-    const drawn = drawBox(props => component({ ...props, data }), { ctx: setup.renderer, data, title: null, width, theme: uiTheme(), actions, plugin: PLUGIN }, new AbortController());
+    const drawn = drawBox(props => component({ ...props, data }), { ctx: setup.renderer, data, title: null, width, theme: uiTheme(), actions, plugin: PLUGIN });
     if (!drawn.ok) throw new Error(drawn.error);
     setup.renderer.root.add(drawn.node);
     await setup.renderOnce();

@@ -153,7 +153,8 @@ export const components: Components<NotesContract> = {
   catches, a throwing timer or mouse handler, also of a string or number) is traced to your plugin: by the component,
   key, timer or promise of yours it came from, by the renderable a mouse handler sits on, or by its stack. It is
   logged, your boxes go back to their parts and your tab to its rows, and orca keeps running. One that cannot be
-  traced is logged as orca's in `.runtime/tui.log`. A `dispose` that throws is logged too. Catch in your handlers
+  traced (for example a throw inside `queueMicrotask`, where Bun loses track) is logged as orca's in
+  `.runtime/tui.log`. A `dispose` that throws is logged too. Catch in your handlers
   all the same.
 - The TUI bundles ui.ts with its relative imports (`Bun.build`, `orca/*` kept external) from the very bytes it hashed
   into `.runtime/ui/<name>-<hash>-<build>.js` (with a `.sha256` it checks on every use) and imports that file, so an
@@ -165,8 +166,9 @@ export const components: Components<NotesContract> = {
   show in the TUI); `tool(name, input)` runs one of your tools as the user the way an agent's call runs: every
   enabled plugin's `core/tool.before` first (a block refuses it, an ask shows a yes/no dialog, a host that does not
   answer refuses it), then `core/tool.after`, with a `tool` span in `spans.jsonl`. The tool's `roles` must include
-  `orchestrator` (the user's role) and your plugin must still be on; the call is cancelled when your box or tab goes
-  away or the user presses Esc in the chat; `rows(tab)` / `details(tab, row)`
+  `orchestrator` (the user's role) and your plugin must still be on; the call is cancelled when your tab closes, your
+  box's block leaves the chat (not on a redraw or resize), your plugin faults or is turned off, the chat closes, or
+  the user presses Esc in that chat; `rows(tab)` / `details(tab, row)`
   ask your `host.tab` provider, `data(scope)` is your data folder, `open(url)` opens an http(s)/mailto link,
   `note(text)` flashes a line.
 - `theme`: `text`, `muted`, `faint`, `accent`, `border`, `surface`, `tones` (normal, good, warn, bad, dim) as hex, and

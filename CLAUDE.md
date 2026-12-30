@@ -29,7 +29,10 @@ Rules:
   `components: { boxes, tabs }`; a box whose component is missing, failing or slow falls back to its saved parts, a tab
   to its `host.tab` rows; a throw that escapes it (traced by the plugin callback it came from through an AsyncLocalStorage,
   the renderable a mouse handler sits on, or the stack; `src/tui/plugin-ui/faults.ts`) is logged instead of ending
-  the TUI, and one of no known plugin goes to `.runtime/tui.log` as orca's. `actions.tool` runs through the same dispatch as an agent's call (`src/core/host/user-tool.ts`:
+  the TUI, and one of no known plugin goes to `.runtime/tui.log` as orca's. Known gaps (Bun/OpenTUI, no crash either way): Bun drops
+  the context in `queueMicrotask`, so a throw there is logged as orca's; OpenTUI timers that bypass the renderer's
+  `clock` (clipboard poll, scrollbox arrow repeat, tree-sitter init), first started inside a plugin call, keep that
+  plugin's context, so a core error thrown from them is blamed on the plugin. `actions.tool` runs through the same dispatch as an agent's call (`src/core/host/user-tool.ts`:
   tool.before/after hooks, a span). Agents, the daemon, the host, `-p` and the CLI never import it.
 - Keep tool descriptions and role prompts stable (the prompt cache depends on them); plugin prompt lines too.
 - The system prompt is rebuilt on every request (`src/core/system-prompt.ts`): the built-in role prompt

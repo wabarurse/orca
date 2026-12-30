@@ -13,6 +13,7 @@ import { approvalProblem, manifestFolders, pluginRoots, type PluginSource } from
 import { activationEvents, MANIFEST_FILE, readManifest, type Manifest } from "../core/host/manifest";
 import { contractSource } from "../core/host/contract";
 import { manifestTemplate, pluginTemplate } from "./template";
+import { buildUi } from "../tui/plugin-ui/build";
 
 type Out = (text: string) => void;
 type Ask = (question: string) => Promise<boolean>;
@@ -75,6 +76,12 @@ async function checkManifest(dir: string, name: string): Promise<Result<Manifest
   if (manifest.data.main !== null && !existsSync(join(dir, manifest.data.main))) return fail(`main ${manifest.data.main} does not exist`);
   if (manifest.data.ui !== null && !existsSync(join(dir, manifest.data.ui))) return fail(`ui ${manifest.data.ui} does not exist`);
   return manifest;
+}
+
+async function checkUiBundle(manifest: Manifest, dir: string, out: Out, fail: (text: string) => void): Promise<void> {
+  if (manifest.ui === null) return;
+  const built = await buildUi({ name: manifest.name, dir, ui: manifest.ui, hash: null }, await realpath(join(dir, manifest.ui)));
+  if (built.ok) out(`ok   ${manifest.ui} bundles from the plugin's own files\n`); else fail(built.error);
 }
 
 async function installedManifests(): Promise<Manifest[]> {
@@ -160,6 +167,7 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
         out(`ok   plugin.json: ${manifest.data.name}\n`);
         for (const line of describeManifest(manifest.data, dir)) out(`     ${line}\n`);
         for (const skill of manifest.data.contributes.skills) if (!existsSync(join(dir, skill, "SKILL.md"))) fail(`skill folder ${skill} has no SKILL.md`);
+        await checkUiBundle(manifest.data, dir, out, fail);
         const contract = contractSource(manifest.data, (await installedManifests()).filter(m => m.name !== name));
         const file = join(dir, "contract.ts");
         if (await Bun.file(file).text().catch(() => "") !== contract) { await writeFile(file, contract); out("ok   wrote contract.ts (the types plugin.json declares; import them in main.ts)\n"); }

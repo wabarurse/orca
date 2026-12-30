@@ -36,7 +36,7 @@ import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
 import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
 import { loadUis, type BoundUi, type ToolViews } from "./plugins";
-import { ChatComponents, UserTools } from "./plugin-ui/components";
+import { ChatComponents, type UserTools } from "./plugin-ui/components";
 import type { UiActions } from "./plugin-ui/api";
 import type { MountedTab } from "./plugin-ui/mount";
 import { blocks, composerRows, earlierItem, ItemCache, noBlockView, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
@@ -277,6 +277,7 @@ export class App {
     if (this.frame !== null) clearInterval(this.frame);
     this.alerts.leave();
     setFaultReport(null);
+    for (const chat of this.chats.values()) chat.components.close();
     this.deps.terminal.close();
   }
 
@@ -285,8 +286,9 @@ export class App {
       lastText: "", lastCode: null, recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, views: null, blockView: noBlockView(), components: this.chatComponents(id), pluginSet: null, pluginsKey: "" };
     this.chats.delete(id);
     this.chats.set(id, chat);
-    for (const oldest of this.chats.keys()) {
+    for (const [oldest, dropped] of this.chats) {
       if (this.chats.size <= KEPT_CHATS) break;
+      dropped.components.close();
       this.chats.delete(oldest);
     }
     return chat;
@@ -294,13 +296,13 @@ export class App {
 
   private chatComponents(id: string): ChatComponents {
     const directory = (): string => this.current?.conversation.id === id ? this.current.conversation.directory : this.deps.directory;
-    const components: ChatComponents = new ChatComponents({ conversation: id, directory, actions: (plugin, signal) => this.uiActions(id, plugin, signal),
+    const components: ChatComponents = new ChatComponents({ conversation: id, directory, actions: (plugin, signal) => this.uiActions(id, plugin, signal, components.tools),
       changed: () => { if (this.current?.chat.components === components) { this.render(); this.draw(); } },
       problem: (plugin, text) => { this.uiProblem(id, plugin, text); } });
     return components;
   }
 
-  private uiActions(id: string, plugin: RegistryPlugin, signal: AbortSignal): UiActions {
+  private uiActions(id: string, plugin: RegistryPlugin, signal: AbortSignal, tools: UserTools): UiActions {
     const bound = (): BoundUi | undefined => this.uis.find(entry => entry.name === plugin.name);
     const directory = this.current?.conversation.id === id ? this.current.conversation.directory : this.deps.directory;
     const settle = async <T>(work: () => Promise<T>): Promise<Result<T>> => { try { return ok(await work()); } catch (error) { return fail(errorMessage(error)); } };
@@ -313,7 +315,7 @@ export class App {
         if (ran.ok) await this.deliverQueued();
         return ran.ok ? ok(null) : ran;
       },
-      tool: (name, input) => this.userTools.run(stop => userTool({ conversation: id, plugin, tool: name, input, cwd: directory, confirm: question => this.ask({ kind: "confirm", question }), signal: AbortSignal.any([signal, stop]) })),
+      tool: (name, input) => tools.run(stop => userTool({ conversation: id, plugin, tool: name, input, cwd: directory, confirm: question => this.ask({ kind: "confirm", question }), signal: AbortSignal.any([signal, stop]) })),
       rows: tab => settle(() => tabRows(id, plugin.name, tab)),
       details: (tab, row) => settle(() => tabDetails(id, plugin.name, tab, row)),
       data: async scope => pluginData(id, plugin.name, scope),
@@ -341,7 +343,6 @@ export class App {
   }
 
   private readonly uiProblems = new Set<string>();
-  private readonly userTools = new UserTools();
 
   private uiProblem(id: string, plugin: string, text: string): void {
     const line = `${new Date().toISOString()} ${plugin}: ${text}\n`;
@@ -517,6 +518,7 @@ export class App {
       chat.lastText = last?.kind === "text" ? last.text : "";
       chat.lastCode = lastCodeBlock(list);
       chat.blocks = next;
+      chat.components.keep(next);
       chat.head = head;
       chat.cleared = cleared;
       chat.stale = false;
@@ -761,7 +763,7 @@ export class App {
 
   private async escape(): Promise<void> {
     if (this.signing !== null) this.signing.controller.abort();
-    else if (this.userTools.stop()) this.flash("stopped the plugin tool");
+    else if (this.opened.components.tools.stop()) this.flash("stopped the plugin tool");
     else await this.takeBack();
   }
 

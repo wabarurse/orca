@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { RegistryPlugin } from "../../core/host/plugin";
 import type { BlockEntry } from "../../core/types";
 import type { screens } from "../components";
-import { noCustomBoxes, type CustomBoxes } from "../view";
+import { noCustomBoxes, type Block, type CustomBoxes } from "../view";
 import type { BoxComponent, TabComponent, UiActions } from "./api";
 import { orcaActions } from "./faults";
 import { loadUi, type Loaded } from "./load";
@@ -20,6 +20,8 @@ const schemaOf = (raw: Record<string, unknown>): z.ZodType => {
   try { return z.fromJSONSchema(raw); } catch { return z.unknown(); }
 };
 
+type BoxSignal = { plugin: string; hash: string; uuid: string; controller: AbortController };
+
 export class ChatComponents {
   private plugins = new Map<string, RegistryPlugin>();
   private readonly ready = new Map<string, Loaded>();
@@ -29,6 +31,8 @@ export class ChatComponents {
   private key = "";
   private spent = 0;
   private skipped = false;
+  private readonly signals = new Map<string, BoxSignal>();
+  readonly tools = new UserTools();
   custom: CustomBoxes = noCustomBoxes;
 
   constructor(private readonly env: ComponentsEnv) {}
@@ -39,6 +43,7 @@ export class ChatComponents {
     if (key === this.key) return;
     this.key = key;
     this.plugins = new Map(withUi.map(plugin => [plugin.name, plugin]));
+    this.stopWhere(signal => this.plugins.get(signal.plugin)?.hash !== signal.hash);
     this.ready.clear();
     this.schemas.clear();
     this.rebuild();
@@ -46,7 +51,18 @@ export class ChatComponents {
 
   frame(): void { this.spent = 0; }
 
+  keep(blocks: Block[]): void {
+    const kept = new Set(blocks.flatMap(block => block.kind === "piece" && block.piece.kind === "block" ? [block.piece.block.uuid] : []));
+    this.stopWhere(signal => !kept.has(signal.uuid));
+  }
+
+  close(): void {
+    this.stopWhere(() => true);
+    this.tools.stop();
+  }
+
   fault(plugin: string): void {
+    this.stopWhere(signal => signal.plugin === plugin);
     if (!this.plugins.has(plugin)) return;
     this.ready.set(plugin, { boxes: new Map(), tabs: new Map() });
     this.rebuild();
@@ -61,6 +77,23 @@ export class ChatComponents {
     if (component === undefined) return null;
     const stop = new AbortController();
     return new MountedTab(`${name}\0${id}\0${plugin.hash}\0${crypto.randomUUID()}`, name, component, this.base(plugin, stop.signal), error => { this.env.problem(name, `tab ${id} ${error}`); }, stop);
+  }
+
+  private stopWhere(test: (signal: BoxSignal) => boolean): void {
+    for (const [key, signal] of this.signals) {
+      if (!test(signal)) continue;
+      signal.controller.abort();
+      this.signals.delete(key);
+    }
+  }
+
+  private signalOf(plugin: RegistryPlugin, block: BlockEntry): AbortSignal {
+    const key = `${plugin.name}\0${plugin.hash}\0${block.uuid}\0${String(Bun.hash(String(JSON.stringify(block.data))))}`;
+    const known = this.signals.get(key);
+    if (known !== undefined) return known.controller.signal;
+    const made: BoxSignal = { plugin: plugin.name, hash: plugin.hash, uuid: block.uuid, controller: new AbortController() };
+    this.signals.set(key, made);
+    return made.controller.signal;
   }
 
   private base(plugin: RegistryPlugin, signal: AbortSignal): { theme: ReturnType<typeof uiTheme>; actions: UiActions; plugin: { name: string; conversation: string; directory: string } } {
@@ -118,8 +151,7 @@ export class ChatComponents {
       mount: ctx => {
         if (this.slow.has(slot)) return null;
         if (this.spent > FRAME_BOXES_MS) { this.overBudget(plugin.name); return null; }
-        const stop = new AbortController();
-        const drawn = drawBox(component, { ...this.base(plugin, stop.signal), ctx, data: block.data, title: block.title, width }, stop);
+        const drawn = drawBox(component, { ...this.base(plugin, this.signalOf(plugin, block)), ctx, data: block.data, title: block.title, width });
         this.spent += drawn.ms;
         if (drawn.ok) return drawn.node;
         if (drawn.slow) this.slow.add(slot);

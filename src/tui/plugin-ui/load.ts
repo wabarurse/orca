@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rm, stat, utimes } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { z } from "zod";
 import { BUILD_ID, errorMessage, fail, loadConfig, ok, paths, type Result } from "../../config";
 import { writeAtomic } from "../../core/conversations";
 import type { RegistryPlugin } from "../../core/host/plugin";
-import { approvalOf, pluginHash, pluginSnapshot, type PluginSnapshot } from "../../core/plugins/loader";
+import { approvalOf, pluginHash } from "../../core/plugins/loader";
 import type { BoxComponent, TabComponent } from "./api";
-import { watchUiFolder } from "./faults";
+import { buildUi } from "./build";
+import { asPlugin, watchUiFolder } from "./faults";
 import { registerUiModules } from "./modules";
 
 export type Loaded = { boxes: Map<string, BoxComponent<unknown>>; tabs: Map<string, TabComponent> };
@@ -66,23 +67,10 @@ async function sweep(keep: string): Promise<void> {
   }
 }
 
-const outsideFolder = (snapshot: PluginSnapshot, inputs: string[]): string[] => inputs.map(input => resolve(process.cwd(), input)).filter(input => !snapshot.files.has(input));
-
-async function build(plugin: RegistryPlugin, path: string): Promise<Result<string>> {
-  const snapshot = await pluginSnapshot(await realpath(plugin.dir));
-  if (snapshot.hash !== plugin.hash) return fail(`${plugin.name} changed since the plugin host loaded it; run orca plugin update ${plugin.name}, then orca reload`);
-  const built = await Bun.build({ entrypoints: [path], files: Object.fromEntries(snapshot.files), target: "bun", format: "esm", external: ["orca/*", "orca2/*"], sourcemap: "inline", metafile: true, throw: false });
-  const [first] = built.outputs;
-  if (!built.success || first === undefined) return fail(`${uiName(plugin)} does not build: ${built.logs.map(log => log.message).join("; ")}`);
-  const outside = outsideFolder(snapshot, Object.keys(built.metafile?.inputs ?? {}));
-  if (outside.length > 0) return fail(`${uiName(plugin)} imports ${outside.slice(0, 3).join(", ")} from outside its plugin folder; a ui may import only orca/*, node: modules and files of its own folder (no node_modules)`);
-  return ok(await first.text());
-}
-
 export async function bundleUi(plugin: RegistryPlugin, path: string): Promise<Result<string>> {
   const out = join(uiFolder(), `${plugin.name}-${plugin.hash}-${buildKey()}.js`);
   if (await verified(out)) return ok(out);
-  const text = await build(plugin, path);
+  const text = await buildUi({ name: plugin.name, dir: plugin.dir, ui: uiName(plugin), hash: plugin.hash }, path);
   if (!text.ok) return text;
   await mkdir(dirname(out), { recursive: true });
   await writeAtomic(out, text.data);
@@ -97,7 +85,7 @@ async function importUi(plugin: RegistryPlugin, path: string): Promise<Result<Lo
   if (!file.ok) return file;
   watchUiFolder(plugin.name, await realpath(plugin.dir), await realpath(file.data));
   let module: unknown;
-  try { module = await import(file.data); }
+  try { module = await asPlugin(plugin.name, () => import(file.data)); }
   catch (error) { return fail(`${plugin.manifest.ui ?? "ui"} does not load: ${errorMessage(error)}`); }
   const parsed = UiModule.safeParse(module);
   if (!parsed.success) return fail(`${plugin.manifest.ui ?? "ui"} must export components: { boxes: { <event>: props => renderable }, tabs: { <tab>: props => view } }`);
