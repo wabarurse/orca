@@ -197,6 +197,8 @@ export class App {
   private readonly unwoken = new Map<string, { at: number; error: string }>();
   private lastCtrlC = Number.NEGATIVE_INFINITY;
   private quitting = false;
+  private stopped = false;
+  private get ended(): boolean { return this.quitting || this.stopped; }
   private noBubble = false;
   private activePlugins: string[] = [];
   private pluginsPage: { plugins: RegistryPlugin[]; problems: PluginProblem[]; enabled: string[] } | null = null;
@@ -276,6 +278,7 @@ export class App {
   }
 
   stop(): void {
+    this.stopped = true;
     this.signing?.controller.abort();
     if (this.timer !== null) clearInterval(this.timer);
     if (this.frame !== null) clearInterval(this.frame);
@@ -514,6 +517,7 @@ export class App {
   private tailBlocks(): number { return Math.max(TAIL_BLOCKS, this.deps.terminal.rows); }
 
   private render(): void {
+    if (this.stopped) return;
     const chat = this.opened;
     const cols = this.deps.terminal.cols;
     const head = chat.transcript.head();
@@ -522,7 +526,7 @@ export class App {
       const all = sinceClear(chat.transcript.all(), cleared);
       const list = pieces(all, agentNames(this.conversation.id));
       const next = blocks(list);
-      if (cleared !== chat.cleared) { chat.start = null; chat.cache.prune(next); }
+      if (cleared !== chat.cleared) { chat.start = null; chat.cache.prune(next); chat.components.cleared(); }
       const last = list.findLast(piece => piece.kind === "text");
       chat.lastText = last?.kind === "text" ? last.text : "";
       chat.lastCode = lastCodeBlock(list);
@@ -535,7 +539,7 @@ export class App {
     }
     const start = chat.start === null || chat.start > chat.blocks.length ? Math.max(0, chat.blocks.length - this.tailBlocks()) : chat.start;
     chat.start = start;
-    const shown = chat.cache.render(chat.blocks.slice(start), { cols, open: this.open, folds: chat.folds }, chat.blockView, chat.components.custom);
+    const shown = chat.cache.render(chat.blocks.slice(start), { cols, open: this.open, folds: chat.folds }, chat.blockView, chat.components.custom, chat.components.links);
     chat.items = start > 0 ? [earlierItem(start, cols), ...shown] : shown;
   }
 
@@ -558,7 +562,7 @@ export class App {
   }
 
   private async pollOnce(): Promise<void> {
-    if (this.quitting) return;
+    if (this.ended) return;
     const id = this.conversation.id;
     const chat = this.opened;
     const left = (): boolean => this.current?.chat !== chat;
@@ -1306,11 +1310,19 @@ export class App {
       const text = action.text;
       this.copyText(text).then(done => { this.flash(done.ok ? `copied ${text.length} character${text.length === 1 ? "" : "s"}` : `copy failed: ${done.error}`, !done.ok); },
         (error: unknown) => { this.failed(error); });
+    } else if (action.kind === "hover") {
+      this.current?.chat.components.hover(action.url);
     } else {
-      const url = action.url;
-      if (!OPENABLE.test(url)) { this.flash(`not opened: ${url}`); return; }
-      this.deps.openUrl(url).then(done => { this.flash(done.ok ? `opened ${url}` : `${done.error}: ${url}`, !done.ok); }, (error: unknown) => { this.failed(error); });
+      this.openLink(action.url);
     }
+  }
+
+  private openLink(url: string): void {
+    if (!OPENABLE.test(url)) {
+      if (this.current?.chat.components.click(url) !== true) this.flash(`not opened: ${url}`);
+      return;
+    }
+    this.deps.openUrl(url).then(done => { this.flash(done.ok ? `opened ${url}` : `${done.error}: ${url}`, !done.ok); }, (error: unknown) => { this.failed(error); });
   }
 
   private tabs(): (WorkTab & { chord: string | null; plugin: BoundUi | null })[] {
@@ -1515,6 +1527,7 @@ export class App {
   }
 
   private drewComponent(): boolean {
+    if (this.stopped) return true;
     this.current?.chat.components.frame();
     const shown = this.page?.view ?? null;
     if (this.shownView !== null && this.shownView !== shown) this.shownView.dispose();
@@ -1581,7 +1594,7 @@ export class App {
     const header: screens.ScreenHeader = { name: this.conversation.name, directory: shortFolder(this.conversation.directory), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
       account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null };
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
-    t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy),
+    t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy, chat.components.links),
       welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length), footer, cursor, overlay: this.overlay() });
   }
 

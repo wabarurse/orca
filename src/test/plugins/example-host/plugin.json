@@ -56,7 +56,8 @@
       "account": "echo ({url})",
       "summaryEffort": "low",
       "summaryRoom": "window"
-    }]
+    }],
+    "schemes": ["note"]
   },
   "activation": ["onStart"],
   "repos": []

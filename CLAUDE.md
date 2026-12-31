@@ -26,8 +26,9 @@ Rules:
   approved hash the host loaded, bundled with `Bun.build` from the hashed bytes into `.runtime/ui/<name>-<hash>-<build>.js` with a `.sha256` checked on
   every use; imports outside the folder or from node_modules are refused; bundles unused for 7 days go on the next build), through `orca/ui` (`src/tui/plugin-ui/api.ts`, OpenTUI renderables re-exported from
   the TUI's own copy, registered by `src/tui/plugin-ui/modules.ts`; `orca/ui/testing` for plugin tests). It exports
-  `components: { boxes, tabs }`; a box whose component is missing, failing or slow falls back to its saved parts, a tab
-  to its `host.tab` rows; a throw that escapes it (traced by the plugin callback it came from through an AsyncLocalStorage,
+  `components: { boxes, tabs, inline }`; a box whose component is missing, failing or slow falls back to its saved parts, a tab
+  to its `host.tab` rows, an inline link (a markdown link in a reply whose scheme the plugin claims in plugin.json
+  `schemes`, drawn by `src/tui/plugin-ui/inline.ts` while the markdown renders) to its label; a throw that escapes it (traced by the plugin callback it came from through an AsyncLocalStorage,
   the renderable a mouse handler sits on, or the stack; `src/tui/plugin-ui/faults.ts`) is logged instead of ending
   the TUI, and one of no known plugin goes to `.runtime/tui.log` as orca's. Known gaps (Bun/OpenTUI, no crash either way): Bun drops
   the context in `queueMicrotask`, so a throw there is logged as orca's; OpenTUI timers that bypass the renderer's

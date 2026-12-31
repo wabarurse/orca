@@ -1,4 +1,4 @@
-import { bold, BoxRenderable, fg, StyledText, TextRenderable, type BoxComponent, type Components, type Row, type TabComponent, type TextChunk, type Theme, type UiKey } from "orca/ui";
+import { bold, BoxRenderable, fg, StyledText, TextRenderable, underline, type BoxComponent, type Components, type InlineComponent, type Row, type TabComponent, type TextChunk, type Theme, type UiKey } from "orca/ui";
 import type { ExampleHostContract } from "./contract";
 
 const GOAL = 10;
@@ -74,4 +74,15 @@ const board: TabComponent = ({ ctx, width, height, theme, actions }) => {
   };
 };
 
-export const components: Components<ExampleHostContract> = { boxes: { "example-host/noted": noted }, tabs: { board } };
+const note: InlineComponent = ({ label, target, theme }) => ({
+  spans: [fg(theme.accent)("◆ "), underline(fg(theme.text)(label))],
+  onClick: actions => {
+    actions.tool("note", { action: "list" }).then(listed => {
+      const line = listed.ok ? listed.data.split("\n").find(row => row.startsWith(`${target}: `)) : undefined;
+      actions.note(line ?? `no note ${target}`);
+    }, (error: unknown) => { actions.note(String(error)); });
+  },
+  onHover: hint => { hint(`click to show note ${target}`); },
+});
+
+export const components: Components<ExampleHostContract> = { boxes: { "example-host/noted": noted }, tabs: { board }, inline: { note } };

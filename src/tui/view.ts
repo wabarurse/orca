@@ -5,7 +5,7 @@ import { RESULT_MARK, storedView, TOOL_MARK, toolView, type ToolView } from "../
 import { clock, phaseText } from "../core/spans";
 import type { AgentEvent, BlockEntry, Entry, OpenSpan, SpanKind, ToolCall, ToolOutcome } from "../core/types";
 import { z } from "zod";
-import { dim, expandTabs, fit, LINK_CLOSE, linkOpen, noColour, pastel, railMark, renderMarkdown, sanitize, type screens, shimmer, swimming, userFill, visibleLength, wordWrap, type TextInput } from "./components";
+import { dim, expandTabs, fit, LINK_CLOSE, linkOpen, noColour, pastel, railMark, renderMarkdown, sanitize, type InlineLinks, type screens, shimmer, swimming, userFill, visibleLength, wordWrap, type TextInput } from "./components";
 
 type Item = screens.ScreenItem;
 type Call = { call: ToolCall; outcome: ToolOutcome | null };
@@ -152,14 +152,14 @@ function callItems(key: string, run: Call[], state: ViewState, width: number): I
   return out;
 }
 
-export function blockItems(block: Block, state: ViewState, view: BlockView = noBlockView(), custom: CustomBoxes = noCustomBoxes): Item[] {
+export function blockItems(block: Block, state: ViewState, view: BlockView = noBlockView(), custom: CustomBoxes = noCustomBoxes, links: InlineLinks | null = null): Item[] {
   const width = Math.max(10, state.cols - 2);
   if (block.kind === "calls") return callItems(block.key, block.calls, state, width);
   const { key, piece } = block;
   if (piece.kind === "block") return [blockItem(piece.block, `b-${piece.block.id}`, state.cols, view, custom)];
   if (piece.kind === "user") return [userItem(piece.text, key, state)];
-  if (piece.kind === "text") return [{ kind: "rows", key, gap: true, rows: renderMarkdown(piece.text, width) }];
-  if (piece.kind === "from") return [{ kind: "fold", key, gap: true, title: `${FROM_MARK} from agent ${piece.from}`, failed: "", open: state.open.has(key), rows: renderMarkdown(piece.text, width - 2), opens: null }];
+  if (piece.kind === "text") return [{ kind: "rows", key, gap: true, rows: renderMarkdown(piece.text, width, undefined, links) }];
+  if (piece.kind === "from") return [{ kind: "fold", key, gap: true, title: `${FROM_MARK} from agent ${piece.from}`, failed: "", open: state.open.has(key), rows: renderMarkdown(piece.text, width - 2, undefined, links), opens: null }];
   return [{ kind: "rows", key, gap: true, rows: [dim(fit(`· ${sanitize(piece.text)}`, width))] }];
 }
 
@@ -184,23 +184,26 @@ export class ItemCache {
   private cols = 0;
   private folds: Map<string, Fold> | null = null;
   private custom: CustomBoxes = noCustomBoxes;
-  private readonly kept = new Map<string, { block: Block; items: Item[]; open: boolean[] }>();
+  private links: InlineLinks | null = null;
+  private readonly kept = new Map<string, { block: Block; items: Item[]; open: boolean[]; missed: boolean }>();
 
   reset(): void { this.kept.clear(); }
 
-  render(list: Block[], state: ViewState, view: BlockView = noBlockView(), custom: CustomBoxes = noCustomBoxes): Item[] {
-    if (state.cols !== this.cols || state.folds !== this.folds || custom !== this.custom) {
+  render(list: Block[], state: ViewState, view: BlockView = noBlockView(), custom: CustomBoxes = noCustomBoxes, links: InlineLinks | null = null): Item[] {
+    if (state.cols !== this.cols || state.folds !== this.folds || custom !== this.custom || links !== this.links) {
       this.kept.clear();
       this.cols = state.cols;
       this.folds = state.folds;
       this.custom = custom;
+      this.links = links;
     }
     const out: Item[] = [];
     for (const block of list) {
       const old = this.kept.get(block.key);
-      if (old !== undefined && sameBlock(old.block, block) && old.items.every((item, i) => state.open.has(item.key) === old.open[i])) { out.push(...old.items); continue; }
-      const made = blockItems(block, state, view, custom);
-      this.kept.set(block.key, { block, items: made, open: made.map(item => state.open.has(item.key)) });
+      if (old !== undefined && !old.missed && sameBlock(old.block, block) && old.items.every((item, i) => state.open.has(item.key) === old.open[i])) { out.push(...old.items); continue; }
+      const before = links?.misses() ?? 0;
+      const made = blockItems(block, state, view, custom, links);
+      this.kept.set(block.key, { block, items: made, open: made.map(item => state.open.has(item.key)), missed: (links?.misses() ?? 0) !== before });
       out.push(...made);
     }
     return out;
@@ -221,7 +224,7 @@ export function earlierItem(hidden: number, cols: number): Item {
 const SWIMMING: ReadonlySet<SpanKind> = new Set<SpanKind>(["model", "prep"]);
 const WAITING: ReadonlySet<SpanKind> = new Set<SpanKind>(["wait-worker", "wait-inbox", "wait-process"]);
 
-export function tail(events: AgentEvent[], lastDurableText: string, cols: number, now: number, busy: boolean): string[] {
+export function tail(events: AgentEvent[], lastDurableText: string, cols: number, now: number, busy: boolean, links: InlineLinks | null = null): string[] {
   let text = "";
   const running = new Map<string, ToolCall>();
   const open = new Map<string, OpenSpan>();
@@ -233,7 +236,7 @@ export function tail(events: AgentEvent[], lastDurableText: string, cols: number
     if (event.kind === "span_end") open.delete(event.span.id);
   }
   const width = Math.max(10, cols - 2);
-  const shown = text.trim().length > 0 && text.trim() !== lastDurableText.trim() ? renderMarkdown(text, width) : [];
+  const shown = text.trim().length > 0 && text.trim() !== lastDurableText.trim() ? renderMarkdown(text, width, undefined, links) : [];
   const calls = [...running.values()].map(call => {
     const span = open.get(call.id);
     const elapsed = span === undefined ? "" : ` (${clock(now - Date.parse(span.startedAt))})`;

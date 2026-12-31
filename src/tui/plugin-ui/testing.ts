@@ -1,6 +1,7 @@
 import { createTestRenderer } from "@opentui/core/testing";
 import { ok } from "../../config";
-import type { BoxComponent, TabComponent, UiActions, UiPlugin } from "./api";
+import type { BoxComponent, InlineComponent, TabComponent, UiActions, UiPlugin } from "./api";
+import { drawInline } from "./inline";
 import { drawBox, MountedTab, uiTheme } from "./mount";
 
 export type ActionCall = { action: keyof UiActions; args: unknown[] };
@@ -67,5 +68,19 @@ export async function openTabForTest(component: TabComponent, width: number, hei
     refresh: () => { tab.refresh(); },
     failed: () => tab.failed(),
     close: async () => { tab.dispose(); await setup.dispose(); },
+  };
+}
+
+export type InlineProbe = { text: string; click: () => boolean; hover: () => string[] | null };
+
+export function drawInlineForTest(component: InlineComponent, label: string, url: string, actions: UiActions): InlineProbe {
+  const target = url.slice(url.indexOf(":") + 1);
+  const drawn = drawInline(component, { label, target, url, theme: uiTheme(), plugin: PLUGIN });
+  if (!drawn.ok) throw new Error(drawn.error);
+  const { onClick, onHover } = drawn.handlers;
+  return {
+    text: Bun.stripANSI(drawn.text).replaceAll("\u00a0", " "),
+    click: () => { if (onClick === null) return false; onClick(actions); return true; },
+    hover: () => { if (onHover === null) return null; const notes: string[] = []; onHover(text => { notes.push(text); }); return notes; },
   };
 }

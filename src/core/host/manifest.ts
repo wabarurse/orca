@@ -33,6 +33,8 @@ const RetentionRecord = z.object({ tab: z.string().min(1), archiveAfterDays: z.n
 const BundleRecord = z.object({ name: z.string().regex(PLUGIN_NAME), role: Role, prompt: z.string(), plugins: z.array(z.string()) });
 const GuardRecord = z.object({ id: z.string(), group: z.enum(["efficiency", "security"]), reason: z.string() });
 const ServiceRecord = z.object({ name: z.string(), about: z.string() });
+export const BUILTIN_SCHEMES: readonly string[] = ["http", "https", "file", "mailto"];
+export const SCHEME = /^[a-z][a-z0-9+.-]{1,31}$/;
 export const NATIVE_PROVIDERS: readonly string[] = ["anthropic", "openai", "gemini", "none"];
 const ProviderSettingRecord = z.object({ name: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/), about: z.string(), type: z.enum(["string", "integer"]).default("string") });
 const ProviderRecord = z.object({
@@ -68,6 +70,7 @@ const ContributesRecord = z.object({
   guard: z.array(GuardRecord).default([]),
   services: z.array(ServiceRecord).default([]),
   providers: z.array(ProviderRecord).default([]),
+  schemes: z.array(z.string().regex(SCHEME)).default([]),
 });
 
 const UI_FILE = /^(?!.*(?:^|\/)\.\.?(?:\/|$))[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}\.tsx?$/;
@@ -117,8 +120,16 @@ function providerProblems(providers: Contributes["providers"]): string[] {
   return out;
 }
 
-const uiProblems = (manifest: Manifest): string[] => manifest.ui !== null && manifest.ui === manifest.main
-  ? [`ui ${manifest.ui} is also main: the TUI imports ui and the plugin host imports main, so they must be different files`] : [];
+function uiProblems(manifest: Manifest): string[] {
+  const out: string[] = [];
+  if (manifest.ui !== null && manifest.ui === manifest.main) out.push(`ui ${manifest.ui} is also main: the TUI imports ui and the plugin host imports main, so they must be different files`);
+  const schemes = manifest.contributes.schemes;
+  for (const [i, scheme] of schemes.entries()) {
+    if (BUILTIN_SCHEMES.includes(scheme)) out.push(`scheme ${scheme} is built in and cannot be claimed`);
+    if (schemes.indexOf(scheme) !== i) out.push(`scheme ${scheme} is declared twice`);
+  }
+  return out;
+}
 
 export function manifestProblems(manifest: Manifest, folder: string | null): string[] {
   const out: string[] = [];
@@ -263,6 +274,7 @@ export function deriveManifest(loaded: LoadedPlugin, ui: PluginUi | null, backgr
       guard: p.guard.map(rule => ({ id: rule.id, group: rule.group, reason: rule.reason })),
       services: p.provides.map(service => ({ name: service.name, about: service.about })),
       providers: [],
+      schemes: [],
     },
   };
 }

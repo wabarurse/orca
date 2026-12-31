@@ -1,3 +1,4 @@
+import { BUILTIN_SCHEMES } from "../../core/host/manifest";
 import { LINK_CLOSE, linkOpen, RESET, wordWrap } from "./text";
 
 const SGR = { bold: "\x1b[1m", dim: "\x1b[2m", italic: "\x1b[3m", underline: "\x1b[4m", strike: "\x1b[9m", code: "\x1b[1m" };
@@ -101,9 +102,25 @@ function linkable(url: string): boolean {
   } catch { return false; }
 }
 
+export type InlineLinks = { claims: (scheme: string) => boolean; draw: (url: string, label: string) => string | null; misses: () => number };
+
+let inlineLinks: InlineLinks | null = null;
+
+function claimed(url: string): boolean {
+  const scheme = /^([a-z][a-z0-9+.-]{1,31}):\S/i.exec(url)?.[1]?.toLowerCase();
+  return scheme !== undefined && !BUILTIN_SCHEMES.includes(scheme) && inlineLinks !== null && inlineLinks.claims(scheme);
+}
+
+function pluginLink(text: string, url: string, outer: string): string {
+  const label = Bun.stripANSI(inline(text, "", false));
+  const drawn = inlineLinks?.draw(url, label) ?? null;
+  return drawn === null ? `${SGR.dim}${SGR.underline}${label}${RESET}${outer}` : `${drawn}${RESET}${outer}`;
+}
+
 function link(rawText: string, rawUrl: string, outer: string): string {
   const url = cleanUrl(rawUrl);
   const text = rawText.trim() !== "" ? rawText : url;
+  if (claimed(url)) return pluginLink(text, url, outer);
   const label = inline(text, outer, false);
   const clickable = linkable(rawUrl);
   const shown = clickable ? `${linkOpen(url)}${label}${LINK_CLOSE}` : label;
@@ -215,8 +232,11 @@ function traced(rows: string[], trace?: RowTrace, mode?: "literal" | "block"): s
   return rows;
 }
 
-export function renderMarkdown(text: string, width: number, trace?: RowTrace): string[] {
-  return takeBlocks(sourceLines(text), true).blocks.flatMap((b) => renderBlock(b, width, trace));
+export function renderMarkdown(text: string, width: number, trace?: RowTrace, links: InlineLinks | null = null): string[] {
+  const outer = inlineLinks;
+  inlineLinks = links;
+  try { return takeBlocks(sourceLines(text), true).blocks.flatMap((b) => renderBlock(b, width, trace)); }
+  finally { inlineLinks = outer; }
 }
 
 export function renderLabelled(label: string, text: string, width: number, trace?: RowTrace): string[] {

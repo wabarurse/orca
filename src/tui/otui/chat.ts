@@ -1,7 +1,11 @@
 import { BoxRenderable, RGBA, ScrollBoxRenderable, StyledText, TextAttributes, TextRenderable, type MouseEvent, type RenderContext, type TextChunk } from "@opentui/core";
 import { CollapsiblePanelRenderable, CollapsibleRootRenderable, CollapsibleTriggerRenderable } from "@tuiparts/core/collapsible";
-import { CODE_ROW, HEADER_GAP, headerHeight, headerRows, type HeaderPiece, linkAt, linkSpanAt, noColour, type screens, underlineSpan, type LinkSpan } from "../components";
+import { CODE_ROW, HEADER_GAP, headerHeight, headerRows, type HeaderPiece, linkAt, linkSpanAt, noColour, OPENABLE, type screens, underlineSpan, type LinkSpan } from "../components";
 import { applySgr, styledRows } from "./ansi";
+
+type Spot = { row: number; span: LinkSpan };
+const sameSpot = (a: Spot | null, b: Spot | null): boolean => a?.row === b?.row && a?.span.start === b?.span.start && a?.span.url === b?.span.url;
+const pluginUrl = (spot: Spot | null): string | null => spot === null || OPENABLE.test(spot.span.url) ? null : spot.span.url;
 
 export const COLOURS = {
   light: "#afd7ff",
@@ -294,12 +298,18 @@ export class ChatView {
     return bar;
   }
 
+  private hoverPlugin(spot: Spot | null): void {
+    const url = pluginUrl(spot);
+    if (url !== null) this.events.action({ kind: "hover", url });
+  }
+
   private text(rows: string[]): TextRenderable {
     const text = new TextRenderable(this.ctx, { content: styledRows(rows), wrapMode: "char", selectable: true });
-    let hovered: { row: number; span: LinkSpan } | null = null;
-    const hover = (next: { row: number; span: LinkSpan } | null): void => {
-      if (next?.row === hovered?.row && next?.span.start === hovered?.span.start && next?.span.url === hovered?.span.url) return;
+    let hovered: Spot | null = null;
+    const hover = (next: Spot | null): void => {
+      if (sameSpot(next, hovered)) return;
       hovered = next;
+      this.hoverPlugin(next);
       text.content = styledRows(next === null ? rows : rows.map((row, i) => i === next.row ? underlineSpan(row, next.span) : row));
     };
     text.onMouseMove = (event: MouseEvent) => {
