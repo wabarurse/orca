@@ -2,7 +2,7 @@
 
 The sync server keeps your bubbles (memory, notebook, behavior lines, plugin switches) and your
 `~/.orca/system-prompt.md` the same on every device. Approved plugins travel with them; plugin data stays on each
-device. When two devices change the same item, the later edit wins.
+device. When two devices change the same item, the later edit wins. Deletions sync too.
 
 Developer notes (storage, limits, migrations, cleanup) are in [NOTES.md](NOTES.md).
 
@@ -85,9 +85,28 @@ waited.
 
 ---
 
+## 🧹 Deleting things
+
+You only ever delete on your own device. The next sync carries it, and the last write wins.
+
+| you do | what happens |
+|---|---|
+| delete a plugin's folder in `~/.orca/plugins` | the next sync deletes it on the server, then on your other devices |
+| delete a bubble (`d` on the page, or `orca bubble remove <name>`) | same. a device whose chats use it keeps it, and the next edit there (its chats saving memory counts) brings it back everywhere |
+| edit it, or reinstall the plugin, after the deletion | it comes back everywhere |
+| `orca bubble remove <name> --here` | only this device drops it |
+
+Sync doesn't ask about deletions. Every device keeps a copy of what it removes in `~/.orca/sync/backups`, and
+`orca clean` drops those after 30 days. Automatic syncs wait an hour before they believe a folder is really gone.
+
+To get a bubble back, move its copy to `~/.orca/bubbles/<id>` after `orca sync off <id>`.
+
+---
+
 ## 🔁 Update
 
-Redeploy the `orca-sync` service in Dokploy. Database changes apply when it starts.
+Redeploy the `orca-sync` service in Dokploy first, then `orca pull` on each device. Database changes apply when the
+server starts.
 
 ---
 

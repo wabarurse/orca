@@ -8,6 +8,21 @@ export type Saved = { key: string; body: string | null };
 
 export const backupDir = (): string => join(syncDir(), "backups");
 
+export const FOLDER_BACKUPS = ["plugins", "bubbles"] as const;
+export type FolderBackup = (typeof FOLDER_BACKUPS)[number];
+export const BACKUP_NAME = /-(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2}\.\d{3}Z)$/;
+
+export async function freshBackup(kind: FolderBackup, name: string): Promise<string> {
+  const folder = join(backupDir(), kind);
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  return join(folder, `${name}-${new Date().toISOString().replaceAll(":", "-")}`);
+}
+
+export function backedUpMs(name: string): number | null {
+  const at = BACKUP_NAME.exec(name);
+  return at === null ? null : Date.parse(`${at[1] ?? ""}:${at[2] ?? ""}:${at[3] ?? ""}`);
+}
+
 export async function saveBackup(scope: string, items: readonly Saved[], part: number): Promise<Result<string | null>> {
   if (items.length === 0) return ok(null);
   const file = join(backupDir(), `${scope}-${new Date().toISOString().replaceAll(":", "-")}-${part}.json`);

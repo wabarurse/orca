@@ -26,9 +26,10 @@ export const Item = z.object({
 });
 export type Item = z.infer<typeof Item>;
 
-export const BubbleRow = z.object({ id: z.string().regex(SCOPE), name: z.string(), rev: z.number(), deleted: z.boolean() });
+export const BubbleRow = z.object({ id: z.string().regex(SCOPE), name: z.string(), rev: z.number(), deleted: z.boolean(), stamp: z.string().regex(STAMP).nullable().optional() });
 export type BubbleRow = z.infer<typeof BubbleRow>;
-export const SyncRequest = z.object({ cursor: z.number().int().min(0), changes: z.array(Item).max(MAX_CHANGES) });
+export const BUBBLE_DELETED = "bubble:deleted";
+export const SyncRequest = z.object({ cursor: z.number().int().min(0), changes: z.array(Item).max(MAX_CHANGES), restores: z.string().regex(STAMP).nullable().default(null) });
 export type SyncRequest = z.infer<typeof SyncRequest>;
 export const SyncResponse = z.object({ rev: z.number(), changes: z.array(Item), accepted: z.array(z.string()), rejected: z.array(z.string()), more: z.boolean(), full: z.boolean() });
 export type SyncResponse = z.infer<typeof SyncResponse>;
@@ -38,8 +39,12 @@ export const BLOB = /^[a-f0-9]{64}$/;
 export const BUNDLE_PATH = /^(?!.*(?:^|\/)\.\.?(?:\/|$))[^/\0][^\0]{0,1023}$/;
 export const BundleFile = z.object({ path: z.string().regex(BUNDLE_PATH), sha256: z.string().regex(BLOB), size: z.number().int().min(0), mode: z.number().int().min(0).max(0o777) });
 export type BundleFile = z.infer<typeof BundleFile>;
-export const PutPlugin = z.object({ stamp: z.string().regex(STAMP), files: z.array(BundleFile).min(1).max(MAX_BUNDLE_FILES) });
+export const PutPlugin = z.object({ stamp: z.string().regex(STAMP), revives: z.string().regex(STAMP).nullable().default(null), files: z.array(BundleFile).min(1).max(MAX_BUNDLE_FILES) });
 export const PutPluginReply = z.object({ result: z.enum(["stored", "older", "missing"]), missing: z.array(z.string().regex(BLOB)) });
+export const PluginDeletion = z.object({ name: z.string().regex(PLUGIN), hash: z.string().regex(PLUGIN_HASH), stamp: z.string().regex(STAMP), from: z.string() });
+export type PluginDeletion = z.infer<typeof PluginDeletion>;
+export const DeletePlugin = z.object({ stamp: z.string().regex(STAMP) });
+export const DeletePluginReply = z.object({ result: z.enum(["deleted", "older"]) });
 export const PluginFiles = z.object({ files: z.array(BundleFile).max(MAX_BUNDLE_FILES) });
 export const Register = z.object({ name: z.string().regex(DEVICE_NAME) });
 export const Registered = z.object({ device: z.string().regex(DEVICE), name: z.string(), token: z.string() });

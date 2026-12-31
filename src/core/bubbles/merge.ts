@@ -7,10 +7,11 @@ import { withStorageLock } from "../lock";
 import { daemonPid } from "../daemon/channel";
 import { listRuns, live } from "../runner/runs";
 import { BEHAVIOR, behavior, replaceBehavior, type BehaviorLine } from "./behavior";
+import { setBubbleAside } from "./backup";
 import { ensureDataDirs } from "./data";
 import { LIMITS, memoryNodes, replaceNodes, type Entry, type MemoryNode } from "./nodes";
 import { copyPages, pageIndex } from "./notebook";
-import { leavingChats, listBubbles, markMerged, moveChat, readBubble, readDeletion, removeBubble, renameBubble, setBubblePlugin, type Bubble } from "./store";
+import { isMisc, leavingChats, listBubbles, markMerged, moveChat, readBubble, readDeletion, renameBubble, setBubblePlugin, type Bubble } from "./store";
 
 export type MergeOptions = { dryRun: boolean; force: boolean; now: string };
 export type MergePlan = {
@@ -252,13 +253,14 @@ export function renderMerge(plan: MergePlan, dryRun: boolean): string {
   return `${rows.join("\n")}\n`;
 }
 
-export async function removeUnusedBubble(which: string): Promise<Result<Bubble>> {
+export async function removeUnusedBubble(which: string): Promise<Result<Bubble & { backup: string }>> {
   const found = await findBubble(which);
   if (!found.ok) return found;
+  if (await isMisc(found.data.id)) return fail(`${found.data.name} can't be deleted: chats without a project live there`);
   const chats = (await listConversations()).filter(c => c.bubble === found.data.id);
   if (chats.length > 0) return fail(`${found.data.name} still has chats: ${chats.map(c => c.id).join(", ")}; merge it or move them first`);
   const leaving = await leavingChats(found.data.id);
   if (leaving.length > 0) return fail(`${found.data.name} still has chats whose delete did not finish: ${leaving.join(", ")}; finish each with: orca delete --conversation <id>`);
-  await removeBubble(found.data.id);
-  return ok(found.data);
+  const aside = await setBubbleAside(found.data.id, "move");
+  return aside.ok ? ok({ ...found.data, backup: aside.data }) : aside;
 }

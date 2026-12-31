@@ -21,6 +21,30 @@ A bundle leaves out `node_modules`, `.venv`, `venv`, `__pycache__`, `dist`, `bui
 `.gitignore` lists (each device rebuilds from the lockfile) and the git repos its `plugin.json` pins under `repos`
 (each device clones that commit when you approve the install).
 
+## Deletions
+
+One rule for bubbles, plugins and items: the later stamp wins, deletion or edit. Migration 0008 adds
+`bubbles.deleted_stamp` (bubbles deleted before it get the migration's time, so only an edit made after the deploy
+revives one) and `plugin_deletions` (name, last hash, stamp,
+device). Neither is ever purged; a deleted plugin's versions count as replaced and go with the cleanup.
+
+- A bubble's deletion is a change with the key `bubble:deleted` in its normal sync call. It is accepted when its stamp
+  is later than every item's; otherwise the bubble lives on and the deleting device pulls it back.
+- A sync call for a deleted bubble gets 410 unless it carries `restores`, the stamp of an edit later than the deletion.
+  That revives the bubble, and the device sends its whole copy with the original stamps (so `restores` also allows
+  stamps of other devices), which fills in what the cleanup purged. An old copy has no later stamp and revives nothing.
+- `GET /v1/bubbles` returns `stamp`; a server without it is an older one, and the client then holds its deletions back.
+- `DELETE /v1/plugins/<name>` with `{ stamp }` answers `deleted`, or `older` when the live version is later.
+  `GET /v1/plugins/deleted` lists deletions; `GET /v1/plugins` still lists live plugins only. A server without them
+  answers 404 `no such route`.
+- An upload over a plugin deletion must carry `revives: <the deletion's stamp>`. Uploads are stamped when they sync, so
+  without it (an older client, or one that has not seen the deletion) an old copy would win; it answers `older`.
+- `DELETE /v1/bubbles/<id>` stays for older clients and the misc migration; the server stamps it on arrival.
+
+Locks: every write to a bubble's items first takes its `bubbles` row `for update`, one bubble per transaction. The
+cleanup takes the plugin lock, then the rows of the long-deleted bubbles, so a bubble revived meanwhile is left out and
+a revive that comes later waits until the purge is done.
+
 ## Migrations
 
 At startup the server applies the plain SQL files in `server/migrations/` (`0001_init.sql`, ...) in filename order,
@@ -46,8 +70,8 @@ The infra's nightly backups cover both stores: `pg_dump` of `infra-postgres` and
 (14-day retention). Every night at `CLEANUP_HOUR` (server time, default 4) the server first writes a snapshot row
 (`snapshots` table: the rows it is about to remove, kept 14 days), then purges tombstones and deleted bubbles older
 than 30 days, plugin versions replaced more than 30 days ago, and file contents no remaining version uses. A device
-offline longer than that does a full resync on its next sync. A deleted bubble keeps its (item-less) row so a device
-that was offline cannot bring it back. Unused file contents are marked first and removed only 15 days later, so a
+offline longer than that does a full resync on its next sync. A deleted bubble keeps its (item-less) row and stamp, so an
+old copy cannot bring it back. Unused file contents are marked first and removed only 15 days later, so a
 snapshot's plugin versions can still be restored while it is kept. `bun server/main.ts cleanup` runs it by hand.
 
 ## Rollback

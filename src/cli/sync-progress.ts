@@ -22,6 +22,7 @@ const outcome = (r: ScopeResult): string => {
   const up = Object.keys(r.pushed).length > 0, down = Object.keys(r.pulled).length > 0;
   switch (r.outcome) {
     case "removed": return "removed (deleted everywhere)";
+    case "deleted": return "deleted on the server";
     case "kept": return "deleted elsewhere, kept";
     case "failed": return "failed";
     case "unchanged": return "unchanged";

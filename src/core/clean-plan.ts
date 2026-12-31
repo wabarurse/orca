@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { parseJson, paths } from "../config";
 import { writeAtomic } from "./conversations";
+import { FOLDER_BACKUPS } from "./sync/backup";
 
 export const PLAN_FRESH_MS = 15 * 60_000;
 
@@ -18,6 +19,7 @@ export const PlanItem = z.discriminatedUnion("action", [
   z.object({ action: z.literal("bubble"), ...Common, bubble: z.string() }),
   z.object({ action: z.literal("page"), ...Common, bubble: z.string(), page: z.string() }),
   z.object({ action: z.literal("scratch"), ...Common, name: z.string() }),
+  z.object({ action: z.literal("backup"), ...Common, kind: z.enum(FOLDER_BACKUPS), name: z.string() }),
   z.object({ action: z.literal("kept"), ...Common }),
 ]);
 export type PlanItem = z.infer<typeof PlanItem>;
@@ -57,8 +59,8 @@ export async function discardPlan(): Promise<void> {
   await rm(planFile(), { force: true });
 }
 
-const PAST = { folder: "removed", worktree: "removed", "agent-tree": "removed", agent: "removed", output: "removed", archive: "archived", purge: "removed", bubble: "removed", page: "removed", scratch: "removed" } as const;
-const WOULD = { folder: "would remove", worktree: "would remove", "agent-tree": "would remove", agent: "would remove", output: "would remove", archive: "would archive", purge: "would remove", bubble: "would remove", page: "would remove", scratch: "would remove" } as const;
+const PAST = { folder: "removed", worktree: "removed", "agent-tree": "removed", agent: "removed", output: "removed", archive: "archived", purge: "removed", bubble: "removed", page: "removed", scratch: "removed", backup: "removed" } as const;
+const WOULD = { folder: "would remove", worktree: "would remove", "agent-tree": "would remove", agent: "would remove", output: "would remove", archive: "would archive", purge: "would remove", bubble: "would remove", page: "would remove", scratch: "would remove", backup: "would remove" } as const;
 
 export function disposition(item: PlanItem, applied: boolean): string {
   if (item.action === "kept") return `kept: ${item.what}`;

@@ -120,7 +120,7 @@ What the core is:
   has left is skipped and reported, a marked one can no longer move. Its `finish` runs
   `removeConversation` per chat (four at once, starts paced by `guard/pace.ts` like a pull handoff: ten, then one every
   3 s; a refused plugin host start is waited out for 120 s and then keeps the chat, since its plugins' cleanup has not
-  run; a single chat's delete skips that cleanup with a note instead), then `removeUnusedBubble`, then `deleteEverywhere` when the bubble syncs. A failed chat
+  run; a single chat's delete skips that cleanup with a note instead), then `removeBubbleHere` (see Sync). A failed chat
   keeps the bubble, shown as "half deleted"; `d` again finishes it. Misc is refused.
 - A merged source has `mergedInto` in its `bubble.json` (local, not synced) and is left out of the Bubbles page, the
   picker and `orca bubbles` (`--all` lists it) until a chat joins it or its target is gone (`mergedAway`). One merged before that field existed is recognised
@@ -252,7 +252,19 @@ What the core is:
   (memory and behavior are read, merged and written under their locks: `updateNodes`, `updateBehavior`); `auto.ts` runs in
   the daemon maintenance check (pull at start, then after 5 idle minutes since the last chat activity, never while a turn
   or a live agent is running in the bubble, under `.runtime/sync-locks/<scope>`). A bubble deleted elsewhere is removed
-  here except its plugin data (`removeBubbleShared`). Approved plugins (`plugins.ts`, `stage.ts`) are uploaded as
+  here except its plugin data, or kept while chats here use it. Deleting is local and sync carries it; nothing deletes
+  on the server directly and nothing asks, and the later stamp wins against edits. `removeBubbleHere` (the page, `orca
+  bubble remove`) writes a stamped record to `sync/bubble-deletions.json` before the folder goes, and
+  `syncBubbleDeletions` (`bubble-deletions.ts`) sends it; `--here` and `orca clean` stop syncing the bubble instead. A
+  synced bubble or plugin folder that is just gone counts too, stamped with the last sync that saw it (so it never beats
+  a later edit): at once in a manual sync, in auto-sync only after an hour and not when all of them are gone
+  (`missing.ts`). A bubble that chats use or whose folder is damaged is pulled again; a missing or unreadable root,
+  `sync off`, a running install and a never-installed pull are no deletion; misc never goes. A deleted bubble with a
+  later local edit is revived whole (`syncDeleted`: the full copy with its original stamps), an old copy revives
+  nothing. A deleted plugin (`plugin-deletions.ts`, `plugin-state.ts`) loses its approval and `runner`, keeps its
+  switches for a reinstall, and is off in running chats meanwhile (`enabledNames`). Everything removed is first moved to
+  `sync/backups/{bubbles,plugins}/` (no copy, no removal); `orca clean` drops those after 30 days.
+  Approved plugins (`plugins.ts`, `stage.ts`) are uploaded as
   `name@hash` bundles: a file list whose contents are content-addressed blobs (sha256), leaving out dependency/build
   folders, dotfiles, symlinks, `.gitignore` matches and the git repos `plugin.json` pins under `repos` (url + commit + path).
   They are pulled into `~/.orca/sync/plugins/` (staging only, size and path checked first); only `orca sync` installs

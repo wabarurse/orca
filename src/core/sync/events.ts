@@ -1,8 +1,11 @@
 export type Counts = Record<string, number>;
 export type ScopeResult = {
-  scope: string; name: string; outcome: "unchanged" | "synced" | "removed" | "kept" | "failed";
+  scope: string; name: string; outcome: "unchanged" | "synced" | "removed" | "deleted" | "kept" | "failed";
   pushed: Counts; pulled: Counts; warnings: string[]; error: string | null;
 };
+
+export const blank = (scope: string, name: string): ScopeResult => ({ scope, name, outcome: "unchanged", pushed: {}, pulled: {}, warnings: [], error: null });
+export const failed = (result: ScopeResult, error: string): ScopeResult => ({ ...result, outcome: "failed", error });
 
 export type Direction = "up" | "down";
 
