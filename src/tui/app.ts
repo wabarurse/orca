@@ -14,6 +14,7 @@ import { beginBubbleDelete, previewBubbleDelete, type DeletePreview, type Remova
 import { removeConversation, renameConversation, renameNamedBubble } from "../core/lifecycle";
 import { ensureDaemon, say, unsay } from "../core/daemon/client";
 import { readLive } from "../core/daemon/live";
+import { browserPlace, thisMachine } from "../api/auth/browser-place";
 import { missingAccount, missingAccountText, type MissingAccount } from "../core/missing-account";
 import { saveImage } from "../core/images";
 import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type CommandContext, type CoreCommand, type Run } from "../core/commands";
@@ -148,7 +149,13 @@ export type TabName = Pick<Holder, "hold" | "pause" | "resume">;
 const POLL_MS = 250;
 const FRAME_MS = 40;
 const NOTE_ROWS = 4;
+const QUESTION_ROWS = 6;
 const errorText = (line: string): string => noColour() ? line : `\x1b[${pastel.red}m${line}\x1b[0m`;
+type Unsent = { text: string; images: string[] };
+const joined = (first: Unsent, then: Unsent): Unsent => ({
+  text: [first.text, then.text].filter(text => text.trim().length > 0).join("\n\n"),
+  images: [...new Set([...first.images, ...then.images])],
+});
 const signInRow = (line: string): string => /^https?:\/\/\S+$/.test(line) ? `${linkOpen(line)}${line}${LINK_CLOSE}` : line.startsWith("ssh ") ? line : dim(line);
 const noticeHeight = (notice: screens.ScreenNotice, cols: number): number =>
   Math.min(notice.max ?? Number.MAX_SAFE_INTEGER, notice.rows.flatMap(row => wordWrap(row, cols)).length);
@@ -190,7 +197,7 @@ export class App {
   private noteError = false;
   private copied = "";
   private missing: MissingAccount | null = null;
-  private held: { input: TextInput; text: string } | null = null;
+  private readonly held = new Map<TextInput, Unsent>();
   private signing: { controller: AbortController; text: string } | null = null;
   private shownError: string | null = null;
   private open = new Set<string>();
@@ -797,6 +804,12 @@ export class App {
 
   private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.copied = ""; this.draw(); }
 
+  private async copySelection(text: string): Promise<void> {
+    const done = await this.copyText(text);
+    if (done.ok) this.noteCopied(`copied ${text.length} character${text.length === 1 ? "" : "s"}`);
+    else this.flash(`copy failed: ${done.error}`, true);
+  }
+
   private noteCopied(text: string): void {
     if (this.page !== null || this.palette !== null) { this.flash(text); return; }
     this.copied = text;
@@ -944,29 +957,38 @@ export class App {
     if (text.length > 0) await this.remember(text);
     else this.history = browsing(this.history.entries);
     if (text.startsWith("/")) { await this.command(text); return; }
-    try {
-      if (await this.holdWithoutAccount(text)) return;
-      await say(this.conversation.id, text, this.images, delivery);
-    } catch (error) { this.input.setValue(text); this.failed(error); return; }
+    const id = this.conversation.id, input = this.input, images = this.images;
     this.images = [];
+    try {
+      if (await this.holdWithoutAccount(id, input, { text, images })) return;
+      await say(id, text, images, delivery);
+    } catch (error) { this.putBack(input, { text, images }); this.failed(error); return; }
     this.deps.terminal.scroll("end");
-    await this.startDaemon(this.conversation.id);
+    await this.startDaemon(id);
     await this.poll();
   }
 
-  private async holdWithoutAccount(text: string): Promise<boolean> {
-    const input = this.input;
-    this.missing = await this.deps.missingAccount(this.conversation.id);
-    if (this.missing === null) return false;
-    this.held = { input, text };
+  private async holdWithoutAccount(id: string, input: TextInput, message: Unsent): Promise<boolean> {
+    const missing = await this.deps.missingAccount(id);
+    if (this.conversation.id === id) this.missing = missing;
+    if (missing === null) return false;
+    const held = this.held.get(input);
+    this.held.set(input, held === undefined ? message : joined(held, message));
     this.draw();
     return true;
   }
 
   private giveBackHeld(): void {
-    if (this.held === null || this.missing !== null) return;
-    if (this.held.input.value.length === 0) this.held.input.setValue(this.held.text);
-    this.held = null;
+    const held = this.held.get(this.input);
+    if (held === undefined || this.missing !== null) return;
+    this.held.delete(this.input);
+    this.putBack(this.input, held);
+  }
+
+  private putBack(input: TextInput, message: Unsent): void {
+    const draft = joined(message, { text: input.value, images: input === this.input ? this.images : [] });
+    input.setValue(draft.text);
+    this.images = input === this.input ? draft.images : [...new Set([...this.images, ...message.images])];
   }
 
   private async takeBack(): Promise<void> {
@@ -1407,9 +1429,7 @@ export class App {
     } else if (action.kind === "wheel") {
       this.inputWheel(action.dir, action.row);
     } else if (action.kind === "copy") {
-      const text = action.text;
-      this.copyText(text).then(done => { if (done.ok) this.noteCopied(`copied ${text.length} character${text.length === 1 ? "" : "s"}`); else this.flash(`copy failed: ${done.error}`, true); },
-        (error: unknown) => { this.failed(error); });
+      this.copySelection(action.text).catch((error: unknown) => { this.failed(error); });
     } else if (action.kind === "hover") {
       this.current?.chat.components.hover(action.url);
     } else {
@@ -1699,7 +1719,7 @@ export class App {
   private accountRows(): string[] {
     if (this.missing === null || this.signing !== null) return [];
     const needed = dim(missingAccountText(this.missing, "tui"));
-    return this.held?.input === this.input ? [needed, errorText("your message was not sent. it comes back here once that's done.")] : [needed];
+    return this.held.has(this.input) ? [needed, errorText("your message was not sent. it comes back here once that's done.")] : [needed];
   }
 
   private notices(cols: number): screens.ScreenNotice[] {
@@ -1710,11 +1730,11 @@ export class App {
       shown("account", this.accountRows()),
       shown("signing", this.signing === null ? [] : this.signing.text.split("\n").map(signInRow)),
       shown("note", this.note.length === 0 ? [] : [this.noteError ? errorText(this.note) : dim(this.note)], NOTE_ROWS),
-      shown("copied", this.copied.length === 0 ? [] : [dim(this.copied)]),
-      shown("queued", waiting.map(m => dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols)))),
-      shown("images", this.images.length === 0 ? [] : [dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached · ctrl+x remove`)]),
-      shown("others", others === null ? [] : [others]),
-      shown("question", this.modal?.kind === "confirm" ? [this.modalLine(this.modal)] : []),
+      shown("copied", this.copied.length === 0 ? [] : [dim(this.copied)], 1),
+      shown("queued", waiting.map(m => dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols))), 4),
+      shown("images", this.images.length === 0 ? [] : [dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached · ctrl+x remove`)], 1),
+      shown("others", others === null ? [] : [others], 1),
+      shown("question", this.modal?.kind === "confirm" ? [this.modalLine(this.modal)] : [], QUESTION_ROWS),
     ].filter(notice => notice.rows.length > 0);
   }
 
@@ -1759,7 +1779,7 @@ export function contextLine(used: number | null, model: string): string {
 }
 
 async function openUrl(url: string): Promise<Result<null>> {
-  if (process.env.SSH_CONNECTION !== undefined) return fail("over ssh, open it yourself");
+  if ((await browserPlace(thisMachine())).kind === "elsewhere") return fail("over ssh, open it yourself");
   const opener = process.platform === "darwin" ? "/usr/bin/open" : process.platform === "linux" ? Bun.which("xdg-open") : null;
   if (opener === null) return fail("no browser opener (xdg-open) found");
   try {

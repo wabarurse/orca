@@ -1,36 +1,50 @@
-import { accounts, configuredProfile, DEFAULT_PROFILE, type Account, type ProviderName } from "../api/auth";
+import { accounts, apiKeyProfiles, configuredProfile, DEFAULT_PROFILE, storedProviders, type ProviderName } from "../api/auth";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { isNative, modelNameProblem, UNROUTED } from "../api/model";
 import { loadConfig } from "../config";
 import { readConversation } from "./conversations";
-import { allAccounts, providerOf } from "./providers";
+import { providerOf } from "./providers";
 
 export type MissingAccount =
   | { kind: "none" }
   | { kind: "provider"; model: string; provider: ProviderName; others: string[] }
   | { kind: "profile"; provider: ProviderName; profile: string; others: string[] };
 
-export async function missingAccount(conversation: string, override: string | null): Promise<MissingAccount | null> {
+export const ACCOUNT_WAIT_MS = 1000;
+
+type RouteOf = (conversation: string, model: string) => Promise<string>;
+
+async function savedAccounts(): Promise<{ provider: ProviderName; profile: string }[]> {
+  const native = (await accounts()).filter(account => account.ok);
+  const plugins = storedProviders().filter(name => !isNative(name)).flatMap(provider => apiKeyProfiles(provider).map(profile => ({ provider, profile })));
+  const google = (await readAntigravityProfiles()).profiles.map(profile => ({ provider: "gemini", profile }));
+  return [...native, ...plugins, ...google];
+}
+
+async function findMissing(conversation: string, override: string | null, routeOf: RouteOf): Promise<MissingAccount | null> {
   if ((process.env.ORCA_SCRIPTED ?? "").length > 0) return null;
   const chat = await readConversation(conversation);
   if ((chat?.antigravity ?? null) !== null) return null;
   const config = await loadConfig();
   const model = override ?? chat?.model ?? config.model;
   if (modelNameProblem(model) !== null) return null;
-  const provider = await providerOf(conversation, model);
+  const provider = await routeOf(conversation, model);
+  if (provider === UNROUTED) return null;
   const configured = configuredProfile(config, provider);
   const profile = configured.length > 0 ? configured : DEFAULT_PROFILE;
-  const selected = (list: Account[]): boolean => list.some(account => account.ok && account.provider === provider && account.profile === profile);
-  if (isNative(provider) && selected(await accounts())) return null;
-  const every = await allAccounts(conversation);
-  if (selected(every)) return null;
-  const signedIn = every.filter(account => account.ok);
-  const own = signedIn.filter(account => account.provider === provider).map(account => account.id);
-  if (own.length > 0) return { kind: "profile", provider, profile, others: own };
-  const google = (await readAntigravityProfiles()).profiles.map(name => `gemini:${name}`);
-  const others = [...signedIn.map(account => account.id), ...google];
-  if (others.length === 0) return { kind: "none" };
-  return provider === UNROUTED ? null : { kind: "provider", model, provider, others };
+  const saved = await savedAccounts();
+  if (saved.some(account => account.provider === provider && account.profile === profile)) return null;
+  if (saved.length === 0) return { kind: "none" };
+  const own = saved.filter(account => account.provider === provider);
+  const others = (own.length > 0 ? own : saved).map(account => `${account.provider}:${account.profile}`);
+  return own.length > 0 ? { kind: "profile", provider, profile, others } : { kind: "provider", model, provider, others };
+}
+
+export async function missingAccount(conversation: string, override: string | null, routeOf: RouteOf = providerOf): Promise<MissingAccount | null> {
+  const late = Promise.withResolvers<null>();
+  const timer = setTimeout(() => { late.resolve(null); }, ACCOUNT_WAIT_MS);
+  const found = findMissing(conversation, override, routeOf).catch((): null => null);
+  return Promise.race([found, late.promise]).finally(() => { clearTimeout(timer); });
 }
 
 export function missingAccountText(missing: MissingAccount, where: "tui" | "shell"): string {

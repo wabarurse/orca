@@ -68,12 +68,16 @@ async function withoutAccount(conversation: Conversation, options: HeadlessOptio
 export async function runHeadless(options: HeadlessOptions): Promise<number> {
   const chat = await headlessChat(options);
   if (!chat.ok) { options.out(chat.error.text); return chat.error.code; }
-  const conversation = chat.data;
-  if (await withoutAccount(conversation, options)) return 1;
+  const warm = warmStart(chat.data, options).catch((): void => undefined);
+  if (!await withoutAccount(chat.data, options)) return runChat(chat.data, options);
+  await warm;
+  return 1;
+}
+
+async function runChat(conversation: Conversation, options: HeadlessOptions): Promise<number> {
   await mkdir(paths.daemon(conversation.id), { recursive: true });
   const release = await tryStorageLock(lockPath(conversation.id), conversation.id);
   if (release === null) { options.out(`conversation ${conversation.id} is held by a running daemon\n`); return 70; }
-  void warmStart(conversation, options).catch((): void => undefined);
   const unguard = startGuard(conversation.id, text => { process.stderr.write(text); });
   const abort = new AbortController();
   const stop = (): void => { abort.abort(new Error("interrupted")); };

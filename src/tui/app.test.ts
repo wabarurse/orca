@@ -6,6 +6,7 @@ import { main } from "../cli/main";
 import { loadConfig, paths, saveConfig, type Result } from "../config";
 import { drainEvents } from "../core/events";
 import { createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin } from "../core/bubbles";
+import { writeStored } from "../api/auth/api-keys";
 import { saveClaudeTokens } from "../api/auth/claude";
 import { missingAccount } from "../core/missing-account";
 import { COMMANDS, type Run } from "../core/commands";
@@ -478,6 +479,78 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
         await t.app.refresh();
         expect(t.text()).toContain("anthropic:work is not signed in. run /login anthropic work, or switch with /accounts (signed in: anthropic:default).");
       } finally { t.app.stop(); if (previous !== undefined) process.env.ORCA_HOME = previous; }
+    });
+
+    const accountGate = (blocked: { on: boolean }): AppDeps["missingAccount"] => async () => blocked.on ? { kind: "none" } : null;
+
+    test("every message sent without an account comes back, joined with the draft typed meanwhile and with all images", async () => {
+      const blocked = { on: true };
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-held-")), 0, NO_TAB.newTab, null, accountGate(blocked));
+      const id = t.app.conversationId();
+      t.app["images"] = ["/tmp/one.png"];
+      await t.command("first");
+      await t.shows("was not sent");
+      t.app["images"] = ["/tmp/two.png"];
+      await t.command("second");
+      await t.press({ name: "paste", text: "still typing" });
+      t.app["images"] = ["/tmp/three.png"];
+      blocked.on = false;
+      await t.app.refresh();
+      expect(t.app["input"].value).toBe("first\n\nsecond\n\nstill typing");
+      expect(t.text()).toContain("3 images attached");
+      expect(await pending(id, "orchestrator")).toEqual([]);
+      await t.press({ name: "enter" });
+      await Bun.sleep(100);
+      expect((await pending(id, "orchestrator")).map(item => [item.message.text, item.message.images]))
+        .toEqual([["first\n\nsecond\n\nstill typing", ["/tmp/one.png", "/tmp/two.png", "/tmp/three.png"]]]);
+      t.app.stop();
+    });
+
+    test("a held message stays with its chat", async () => {
+      const blocked = { on: true };
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-held-chat-"));
+      const other = await createConversation(dir, "other");
+      await Bun.sleep(5);
+      await createConversation(dir, "first");
+      const t = await app(dir, 0, NO_TAB.newTab, null, accountGate(blocked));
+      const first = t.app.conversationId();
+      await t.command("for the first chat");
+      await t.shows("was not sent");
+      await openOrc(t, t.app, other.id);
+      blocked.on = false;
+      await t.app.refresh();
+      expect(t.app["input"].value).toBe("");
+      await openOrc(t, t.app, first);
+      await t.app.refresh();
+      expect(t.app["input"].value).toBe("for the first chat");
+      t.app.stop();
+    });
+
+    test("a model from a plugin: no wrong claim about accounts, and a plugin host that hangs, fails or throws never stops a message", async () => {
+      const previous = process.env.ORCA_HOME;
+      process.env.ORCA_HOME = mkdtempSync(join(home.path(), "plugin-only-"));
+      const hosts: [string, (() => Promise<string>)][] = [
+        ["starting", () => new Promise<string>(() => {})],
+        ["failed", async () => "none"],
+        ["throwing", async () => { throw new Error("host is gone"); }],
+      ];
+      try {
+        await writeStored("openrouter", "default", { apiKey: "sk-or-test" }, null);
+        await saveConfig({ model: "vendor/model" });
+        for (const [name, routeOf] of hosts) {
+          const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-plugin-only-")), 0, NO_TAB.newTab, null, id => missingAccount(id, null, routeOf));
+          expect(t.text()).not.toContain("signed in");
+          await t.command(`hello ${name}`);
+          for (let waited = 0; waited < 3000 && (await pending(t.app.conversationId(), "orchestrator")).length === 0; waited += 50) await Bun.sleep(50);
+          expect((await pending(t.app.conversationId(), "orchestrator")).map(item => item.message.text)).toEqual([`hello ${name}`]);
+          t.app.stop();
+        }
+        const chat = await createConversation(home.path(), "native");
+        const missing = await missingAccount(chat.id, "claude-opus-5-5");
+        expect(missing).toEqual({ kind: "provider", model: "claude-opus-5-5", provider: "anthropic", others: ["openrouter:default"] });
+        expect(await missingAccount(chat.id, "vendor/model", async () => "openrouter")).toBeNull();
+        expect(await missingAccount(chat.id, "vendor/model")).toBeNull();
+      } finally { if (previous !== undefined) process.env.ORCA_HOME = previous; }
     });
 
     test("an API key is typed into a hidden field that the screen and the key log never show", async () => {
