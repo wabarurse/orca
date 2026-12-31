@@ -239,6 +239,9 @@ describe("drawing the chat", () => {
     const many = await frame([{ key: "signing", rows: Array.from({ length: 30 }, (_, i) => `step ${i}`), max: null }]);
     expect(many.filter(line => line.length > 0).at(-1)).toBe("[input]");
     expect(many).toContain("step 0");
+    const asked = await frame([{ key: "signing", rows: Array.from({ length: 30 }, (_, i) => `step ${i}`), max: null }, { key: "queued", rows: ["queued: hi"], max: 4 }, { key: "question", rows: ["run it? y/n"], max: 6 }]);
+    expect(asked.filter(line => line.length > 0).slice(-3)).toEqual(["queued: hi", "run it? y/n", "[input]"]);
+    expect(asked).toContain("step 0");
     await setup.dispose();
   });
 
