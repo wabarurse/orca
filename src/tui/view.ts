@@ -5,7 +5,8 @@ import { RESULT_MARK, storedView, TOOL_MARK, toolView, type ToolView } from "../
 import { clock, phaseText } from "../core/spans";
 import type { AgentEvent, BlockEntry, Entry, OpenSpan, SpanKind, ToolCall, ToolOutcome } from "../core/types";
 import { z } from "zod";
-import { dim, expandTabs, fit, LINK_CLOSE, linkOpen, noColour, pastel, railMark, renderMarkdown, sanitize, type InlineLinks, type screens, shimmer, swimming, userFill, visibleLength, wordWrap, type TextInput } from "./components";
+import { RESET, dim, expandTabs, fit, LINK_CLOSE, linkOpen, noColour, pastel, railMark, renderMarkdown, sanitize, type InlineLinks, type screens, shimmer, swimming, userFill, visibleLength, wordWrap, type TextInput } from "./components";
+import { readLoginText, type LoginLine } from "../api/auth/login-text";
 
 type Item = screens.ScreenItem;
 type Call = { call: ToolCall; outcome: ToolOutcome | null };
@@ -253,9 +254,6 @@ export function tail(events: AgentEvent[], lastDurableText: string, cols: number
 }
 
 export const errorText = (line: string): string => noColour() ? line : `\x1b[${pastel.red}m${line}\x1b[0m`;
-export const signInRow = (line: string): string => /^https?:\/\/\S+$/.test(line) ? `${linkOpen(line)}${line}${LINK_CLOSE}` : line.startsWith("ssh ") ? line : dim(line);
-export const noticeHeight = (notice: screens.ScreenNotice, cols: number): number =>
-  Math.min(notice.max ?? Number.MAX_SAFE_INTEGER, notice.rows.flatMap(row => wordWrap(row, cols)).length);
 
 export type Composer = { prompt: string; input: TextInput };
 export type ComposerBox = { rows: string[]; row: number; col: number; cursor: boolean; bodyTop: number; bodyLeft: number; bodyRows: number };
@@ -281,4 +279,30 @@ export function composerRows(c: Composer, counts: string, right: string, cols: n
   const gap = " ".repeat(Math.max(0, inner - visibleLength(status) - tail.length));
   const bottom = status.length > 0 || tail.length > 0 ? `${railMark("│")} ${dim(`${status}${gap}${tail}`)} ${railMark("│")}` : railMark(`└${"─".repeat(cols - 2)}┘`);
   return { rows: [railMark(`┌${"─".repeat(cols - 2)}┐`), ...body, bottom], row: 1 + lay.row, col: 2 + indent + lay.col, cursor: lay.cursor, bodyTop: 1, bodyLeft: 2 + indent, bodyRows: body.length };
+}
+
+const spaces = (row: string): number => row.length - row.trimStart().length;
+const rowHeight = (row: string, cols: number): number => wordWrap(row.trimStart(), cols - spaces(row)).length;
+const rowsHeight = (rows: string[], cols: number): number => rows.reduce((sum, row) => sum + rowHeight(row, cols), 0);
+export const noticeHeight = (notice: screens.ScreenNotice, cols: number): number => Math.min(notice.max ?? Number.MAX_SAFE_INTEGER, rowsHeight(notice.rows, cols));
+
+function loginPaint({ kind, text }: LoginLine): string {
+  switch (kind) {
+    case "code": {
+      const lit = noColour() ? text : `\x1b[${pastel.lightBlue}m${text}${RESET}`;
+      return text.startsWith("http") ? `${linkOpen(text)}${lit}${LINK_CLOSE}` : lit;
+    }
+    case "note": case "wait": return dim(text);
+    case "title": return bold(text);
+    case "step": case "blank": return text;
+  }
+}
+
+export function signInRows(text: string, cols: number, room: number): string[] {
+  const all = readLoginText(text);
+  const without = (...kinds: LoginLine["kind"][]): LoginLine[] => all.filter(line => !kinds.includes(line.kind));
+  const drawn = (lines: LoginLine[]): string[] => lines.filter((line, at) => line.kind !== "blank" || lines[at - 1]?.kind !== "blank")
+    .map(line => " ".repeat(line.indent) + loginPaint(line));
+  const tries = [all, without("note"), without("note", "blank")].map(drawn);
+  return tries.find(rows => rowsHeight(rows, cols) <= room) ?? tries.at(-1) ?? [];
 }

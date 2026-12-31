@@ -265,7 +265,7 @@ host.provider("echo", {
   with a local callback) are exported too.
 - `login(login, ui)`: `login` is `{ profile, kind, url, key, settings }` (what the core collected); check it once,
   save with `writeStored`, answer the line the user reads. `ui.say(text)` prints, `ui.browse(url)` opens a browser in
-  the frontend that asked, `ui.signal` is its cancel (Esc in the TUI). `warning(profile, model, signal)`: a line shown
+  the frontend that asked and answers false when it could not (over ssh, say), `ui.signal` is its cancel (Esc in the TUI). `warning(profile, model, signal)`: a line shown
   after `/model` and `/accounts` (a small context, say), or `null`. `search`: `null`, or web search for the
   `web_search` tool when `"search": true`.
 - When the host cannot start, a turn on a plugin provider fails with `<name> (plugin <plugin>) did not answer: …; orca

@@ -16,7 +16,6 @@ import { openTuiTerminal, type Proc } from "./otui/terminal";
 
 const WELCOME = "welcome to orca. log in to get started.";
 const CLAUDE = { accessToken: "test-access", refreshToken: "test-refresh", expiresAt: Date.now() + 3_600_000 };
-const CLAUDE_PORT = 53692;
 
 describe("the first start", () => {
   const home = tempHome("first-login");
@@ -59,9 +58,9 @@ describe("the first start", () => {
     const drawn: screens.Screen[] = [];
     const paint = terminal.show.bind(terminal);
     terminal.show = screen => { drawn.push(screen); paint(screen); };
-    const copied: string[] = [], started: string[] = [], exits: number[] = [];
+    const copied: string[] = [], browsed: string[] = [], started: string[] = [], exits: number[] = [];
     const deps: AppDeps = { terminal, directory, conversation, now: () => Date.now(), clipboard: async () => ({ ok: false, error: "none" }), pasteText: async () => ({ ok: false, error: "none" }),
-      ensureDaemon: async id => { started.push(id); return ok(0); }, copy: async text => { copied.push(text); return ok(null); }, openUrl: async () => ok(null), open: async () => {}, stopAgents: async () => [],
+      ensureDaemon: async id => { started.push(id); return ok(0); }, copy: async text => { copied.push(text); return ok(null); }, openUrl: async url => { browsed.push(url); return ok(null); }, open: async () => {}, stopAgents: async () => [],
       exit: code => { exits.push(code); }, missingAccount: id => missingAccount(id, null), newTab: async () => ({ ok: false, error: "none" }), tab: null };
     const app = new App(deps);
     cleanups.push(() => { app.stop(); });
@@ -81,7 +80,7 @@ describe("the first start", () => {
       await setup.mockMouse.click((lines[row] ?? "").indexOf(text) + 2, row);
       await Bun.sleep(80);
     };
-    return { app, entered, setup, drawn, copied, started, exits, frame, shows, press, clickOn };
+    return { app, entered, setup, drawn, copied, browsed, started, exits, frame, shows, press, clickOn };
   }
 
   async function finishInBrowser(frame: string, denied = false): Promise<void> {
@@ -147,23 +146,50 @@ describe("the first start", () => {
     expect(await t.shows("bubble for this chat")).toContain("anthropic:default · claude-sonnet-5-5");
   });
 
-  test("over ssh the steps fit at 80x24 and 40x24, and the command copies as one line", async () => {
+  test("over ssh the whole block shows at 80x24, centred, and its command and link copy without the indent; no browser opens", async () => {
     providers();
     process.env.SSH_CONNECTION = "100.70.1.1 50000 100.80.12.7 22";
-    for (const width of [80, 40]) {
-      const t = await begin(freshHome(), null, { width, height: 24 });
+    for (const [width, height, logo] of [[80, 24, false], [130, 40, true], [40, 24, false]] as const) {
+      const t = await begin(freshHome(), null, { width, height });
       await t.press("RETURN");
       const frame = await t.shows("waiting for login…");
-      for (const part of ["1. on your own", `ssh -L ${CLAUDE_PORT}`, "2. open this link", "3. come back here", "esc goes back"]) expect(frame).toContain(part);
-      const lines = frame.split("\n");
-      const top = lines.findIndex(line => line.startsWith("ssh -L")), end = lines.findIndex(line => line.includes("it may ask"));
-      await t.setup.mockMouse.drag(0, top, width - 1, end - 1);
-      await t.shows("copied");
-      expect(t.copied.at(-1)?.trimEnd()).toMatch(/^ssh -L 53692:localhost:53692 -N \S+@100\.80\.12\.7$/);
+      const lines = frame.split("\n").map(line => line.trimEnd());
+      const at = (text: string): number => lines.findIndex(line => line.includes(text));
+      expect(frame.includes("####")).toBe(logo);
+      expect(frame).toContain("esc goes back");
+      const command = at("ssh -NL"), link = at("http://localhost");
+      for (const part of ["1. on your own", "2. keep it open", "3. log in there"]) expect(at(part)).toBeGreaterThan(0);
+      if (width >= 80) {
+        const title = lines.findIndex(line => line.trim() === "log in with claude");
+        expect([command - title, link - title, at("waiting for login") - title]).toEqual([4, 8, 15]);
+        for (const row of [title + 1, command - 1, command + 1, link - 1, link + 1]) expect(lines[row]).toBe("");
+        const block = lines.slice(title, at("waiting for login") + 1).filter(line => line.length > 0);
+        const left = Math.min(...block.map(line => line.search(/\S/))), right = width - Math.max(...block.map(line => line.length));
+        expect(Math.abs(left - right)).toBeLessThanOrEqual(1);
+      }
+      for (const [row, copy] of [[command, /^ssh -NL 53692:localhost:53692 \S+@100\.80\.12\.7$/], [link, /^http:\/\/localhost:53692\/login\/[\w-]+$/]] as const) {
+        const before = t.copied.length;
+        await t.setup.mockMouse.drag(0, row, width - 1, row + (width < 80 && row === command ? 1 : 0));
+        for (let waited = 0; waited < 2000 && t.copied.length === before; waited += 30) await Bun.sleep(30);
+        expect(t.copied.at(-1)?.trimEnd()).toMatch(copy);
+      }
+      expect(t.browsed).toEqual([]);
       await t.press("ESCAPE");
       await t.shows("log in to get started.");
       t.app.stop();
     }
+  });
+
+  test("at the desk the browser opens and the text is the short one", async () => {
+    providers();
+    const t = await begin(freshHome());
+    await t.press("RETURN");
+    const frame = await t.shows("waiting for login…");
+    expect(frame).toContain("opened your browser, log in there.");
+    expect(frame).toContain("####");
+    expect(frame).not.toContain("ssh");
+    expect(t.browsed).toHaveLength(1);
+    await t.press("ESCAPE");
   });
 
   test("narrow and wide: the logo shrinks and then goes, the choices stay", async () => {
@@ -265,18 +291,6 @@ describe("the first start", () => {
     expect(await both.shows("bubble for this chat")).toContain("anthropic:default · claude-sonnet-5-5");
   });
 
-  test("the path of the full login url copies as one line at 80 columns", async () => {
-    providers();
-    const t = await begin(freshHome());
-    await t.press("RETURN");
-    const lines = (await t.shows("waiting for login…")).split("\n");
-    const top = lines.findIndex(line => line.includes("the full url is in")) + 1, end = lines.findIndex(line => line.includes("waiting for login"));
-    await t.setup.mockMouse.drag(0, top, 79, end - 1);
-    await t.shows("copied");
-    expect(t.copied.at(-1)?.trimEnd()).toBe(join(paths.runtime, "login-url.txt"));
-    await t.press("ESCAPE");
-  });
-
   test("anyone with an account of any kind, even an expired or broken one, goes straight to the chat", async () => {
     const accounts: [string, () => Promise<unknown>][] = [
       ["an expired token", () => saveClaudeTokens("default", { ...CLAUDE, expiresAt: 1 })],
@@ -302,7 +316,10 @@ describe("the first start", () => {
     chmodSync(folder, 0o000);
     try {
       const t = await begin(project);
-      expect(await t.shows("EACCES")).not.toContain(WELCOME);
+      const frame = await t.shows("EACCES");
+      expect(frame).toContain("accounts unreadable · claude-sonnet-5-5");
+      expect(frame).not.toContain(WELCOME);
+      expect(frame).not.toContain("anthropic:default");
     } finally { chmodSync(folder, 0o700); }
   });
 

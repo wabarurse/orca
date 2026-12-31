@@ -95,7 +95,7 @@ export class ChatView {
   private readonly welcome: BoxRenderable;
   private readonly welcomeArt: TextRenderable;
   private readonly notices: BoxRenderable;
-  private noticed: { notice: screens.ScreenNotice; node: TextRenderable }[] = [];
+  private noticed: { notice: screens.ScreenNotice; node: BoxRenderable | TextRenderable }[] = [];
   private readonly footer: TextRenderable;
   private footerHeight = 1;
   private built: { key: string; item: Built }[] = [];
@@ -173,6 +173,26 @@ export class ChatView {
     this.nearTop();
   }
 
+  private noticeNode(rows: string[]): BoxRenderable | TextRenderable {
+    if (rows.every(row => row.length > 0 && !row.startsWith(" "))) return this.text(rows, "word");
+    const box = new BoxRenderable(this.ctx, { flexDirection: "column", overflow: "hidden" });
+    for (const row of rows) box.add(this.indented(row));
+    return box;
+  }
+
+  private indented(row: string): BoxRenderable {
+    if (row.length === 0) return new BoxRenderable(this.ctx, { height: 1, flexShrink: 0 });
+    const line = new BoxRenderable(this.ctx, { flexShrink: 0, paddingLeft: row.length - row.trimStart().length });
+    const text = this.text([row.trimStart()], "word");
+    line.onMouseDown = (event: MouseEvent) => {
+      if (event.button !== 0 || event.target !== line) return;
+      this.ctx.startSelection(text, text.x, event.y);
+      event.preventDefault();
+    };
+    line.add(text);
+    return line;
+  }
+
   private showNotices(next: screens.ScreenNotice[], maxRows: number): void {
     this.notices.maxHeight = maxRows;
     const kept = this.noticed.filter(({ notice }) => next.some(n => n.key === notice.key && n.max === notice.max && sameRows(n.rows, notice.rows)));
@@ -180,7 +200,7 @@ export class ChatView {
     this.noticed = next.map((notice, index) => {
       const same = kept.find(old => old.notice.key === notice.key);
       if (same !== undefined) return same;
-      const node = this.text(notice.rows, "word");
+      const node = this.noticeNode(notice.rows);
       node.flexShrink = notice.max === null ? 1 : 0;
       if (notice.max === null) node.minHeight = 1;
       else node.maxHeight = notice.max;

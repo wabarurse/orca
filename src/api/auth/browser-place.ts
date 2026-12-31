@@ -56,7 +56,3 @@ export async function browserPlace(machine: Machine): Promise<BrowserPlace> {
   if (session.ssh) return { kind: "elsewhere", ssh: sshTarget(session.connection, machine) };
   return { kind: hasBrowser(machine) ? "here" : "no-browser" };
 }
-
-export function tunnelCommand(port: string, target: SshTarget): string {
-  return `ssh -L ${port}:localhost:${port} -N ${target.port === null ? "" : `-p ${target.port} `}${target.login}`;
-}

@@ -8,6 +8,7 @@ import type { AgentEvent, BlockEntry, Entry, Message, OpenSpan } from "../core/t
 import { Alerts, gistOf } from "./alerts";
 import { contextLine } from "./app";
 import type { Key, screens } from "./components";
+import { loginLines, loginText } from "../api/auth/login-text";
 import { linkAt, linkSpanAt, underlineSpan } from "./components/links";
 import { autoChannel, isChannelSetting, notification, notifyChannel, passthrough, plainLine, programStatus, progress, reportsProgress } from "./components/notify";
 import { CODE_ROW, codeBlocks, renderMarkdown } from "./components/markdown";
@@ -16,7 +17,7 @@ import { wordWrap } from "./components/text";
 import { Display } from "./otui/display";
 import { sanitize, TextInput } from "./components";
 import { paletteOverlay, type Orc } from "./orcs";
-import { items, type Piece, pieces, tail, USER_ROWS, userItem } from "./view";
+import { items, type Piece, pieces, signInRows, tail, USER_ROWS, userItem } from "./view";
 
 describe("the conversation view", () => {
   const NOW = Date.parse("2026-01-01T00:10:00.000Z");
@@ -195,11 +196,11 @@ describe("drawing the chat", () => {
   });
 
   test("a notice above the input copies like chat text: a wrapped command or link comes out whole, and redraws keep the selection", async () => {
-    const command = "ssh -L 53692:localhost:53692 -N dev@a-rather-long-host-name.example.com";
+    const command = "ssh -NL 53692:localhost:53692 dev@a-rather-long-host-name.example.com";
     const url = "http://localhost:53692/login/WgwfYhas-a-long-one-that-wraps-too";
     const notice = (key: string, rows: string[]): screens.ScreenNotice => ({ key, rows, max: null });
     const shown = (streamed: string, extra: screens.ScreenNotice[]): screens.ChatScreen =>
-      ({ ...chat(["hello"]), tail: [streamed], notices: [notice("signing", ["run this:", command, "then open", url, "waiting"]), ...extra], footer: ["┌──┐", "│› │", "└──┘"] });
+      ({ ...chat(["hello"]), tail: [streamed], notices: [notice("signing", ["run this:", `     ${command}`, "", "then open", `     ${url}`, "", "waiting"]), ...extra], footer: ["┌──┐", "│› │", "└──┘"] });
     const setup = await createTestRenderer({ width: 40, height: 20 });
     const actions: screens.ScreenAction[] = [];
     const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
@@ -208,9 +209,9 @@ describe("drawing the chat", () => {
     const row = (text: string): number => setup.captureCharFrame().split("\n").findIndex(line => line.includes(text));
     const copies = (): string[] => actions.flatMap(a => a.kind === "copy" ? [a.text] : []);
 
-    await setup.mockMouse.drag(0, row("ssh -L"), 39, row("then open") - 1);
+    await setup.mockMouse.drag(0, row("ssh -NL"), 39, row("then open") - 2);
     expect(copies()).toEqual([command]);
-    await setup.mockMouse.drag(0, row("http://"), 39, row("waiting") - 1);
+    await setup.mockMouse.drag(0, row("http://"), 39, row("waiting") - 2);
     expect(copies()).toEqual([command, url]);
 
     display.show(shown("a b", [notice("copied", ["copied 63 characters"])]));
@@ -220,10 +221,23 @@ describe("drawing the chat", () => {
     expect(setup.captureCharFrame()).toContain("copied 63 characters");
     expect(display.selection()).toBe(url);
 
-    const wrapped = row("waiting") - 1;
-    await setup.mockMouse.click(2, wrapped);
+    const wrapped = row("waiting") - 2;
+    await setup.mockMouse.click(7, wrapped);
     expect(actions).toContainEqual({ kind: "link", url });
     await setup.dispose();
+  });
+
+  test("sign-in steps on a short screen drop the notes first, then the blank lines, never a step, the command or the link", () => {
+    const way = { kind: "tunnel" as const, ssh: { login: "dev@1.2.3.4", port: null }, detected: true };
+    const text = `${loginText(loginLines("claude", "http://localhost:5/login/x", way))}   esc cancels`;
+    const rows = (room: number): string[] => signInRows(text, 80, room).map(row => Bun.stripANSI(row));
+    expect(rows(16).join("\n")).toBe(text);
+    expect(rows(15)).toHaveLength(13);
+    expect(rows(15).join("\n")).not.toContain("can't connect?");
+    const least = ["log in with claude", "  1. on your own computer, open a new terminal and run:", "     ssh -NL 5:localhost:5 dev@1.2.3.4", "  2. keep it open, then open this link in your browser:",
+      "     http://localhost:5/login/x", "  3. log in there, then come back here", "waiting for login…   esc cancels"];
+    expect(rows(12)).toEqual(least);
+    expect(rows(3)).toEqual(least);
   });
 
   test("a long note stays within its rows, and notices never push the input off a short screen", async () => {

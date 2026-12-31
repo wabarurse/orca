@@ -79,7 +79,7 @@ export async function runProvider(handlers: ProviderHandlers, op: ProviderOp, pa
       const login: ProviderLogin = parse(LoginRecord, params, op);
       const result = await handlers.login(login, {
         say: text => { void io.frontend({ kind: "note", text }).catch(() => undefined); },
-        browse: async url => { await io.frontend({ kind: "browse", url }); },
+        browse: async url => await io.frontend({ kind: "browse", url }) !== false,
         signal: io.signal,
       });
       return result;

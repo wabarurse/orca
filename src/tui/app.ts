@@ -14,7 +14,7 @@ import { beginBubbleDelete, previewBubbleDelete, type DeletePreview, type Remova
 import { removeConversation, renameConversation, renameNamedBubble } from "../core/lifecycle";
 import { ensureDaemon, say, unsay } from "../core/daemon/client";
 import { readLive } from "../core/daemon/live";
-import { browserPlace, thisMachine } from "../api/auth/browser-place";
+import { openInBrowser } from "../api/auth/open-browser";
 import { missingAccount, missingAccountText, neverSignedIn, onGoogleOnly, type MissingAccount } from "../core/missing-account";
 import { saveImage } from "../core/images";
 import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type CommandContext, type CoreCommand, type Run } from "../core/commands";
@@ -45,7 +45,7 @@ import { ChatComponents, type UserTools } from "./plugin-ui/components";
 import type { UiActions } from "./plugin-ui/api";
 import type { MountedTab } from "./plugin-ui/mount";
 import { LoginScreen } from "./login-screen";
-import { blocks, composerRows, earlierItem, errorText, ItemCache, noBlockView, noticeHeight, signInRow, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
+import { blocks, composerRows, earlierItem, errorText, ItemCache, noBlockView, noticeHeight, signInRows, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab, type WorkView } from "./work";
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
@@ -744,7 +744,8 @@ export class App {
     this.noBubble = meta?.noBubble === true;
     if (subscription === null || profiles === null) {
       const name = await providerOf(this.conversation.id, this.model), profile = configuredProfile(config, name);
-      this.account = name === UNROUTED || modelNameProblem(this.model) !== null ? "no provider"
+      const readable = await neverSignedIn().then(() => true, () => false);
+      this.account = !readable ? "accounts unreadable" : name === UNROUTED || modelNameProblem(this.model) !== null ? "no provider"
         : missing === null ? `${name}:${profile.length > 0 ? profile : "default"}` : NOT_SIGNED_IN;
     } else {
       const status = profiles.selected === subscription.profile ? "" : profiles.profiles.includes(subscription.profile) ? " (inactive)" : " (signed out)";
@@ -990,10 +991,14 @@ export class App {
     const missing = await this.deps.missingAccount(id);
     if (this.conversation.id === id) this.missing = missing;
     if (missing === null) return false;
-    const held = this.held.get(input);
-    this.held.set(input, held === undefined ? message : joined(held, message));
+    this.hold(input, message);
     this.draw();
     return true;
+  }
+
+  private hold(input: TextInput, message: Unsent): void {
+    const held = this.held.get(input);
+    this.held.set(input, held === undefined ? message : joined(held, message));
   }
 
   private giveBackHeld(): void {
@@ -1004,9 +1009,10 @@ export class App {
   }
 
   private putBack(input: TextInput, message: Unsent): void {
-    const draft = joined(message, { text: input.value, images: input === this.input ? this.images : [] });
+    if (input !== this.input) { this.hold(input, message); return; }
+    const draft = joined(message, { text: input.value, images: this.images });
     input.setValue(draft.text);
-    this.images = input === this.input ? draft.images : [...new Set([...this.images, ...message.images])];
+    this.images = draft.images;
   }
 
   private async takeBack(): Promise<void> {
@@ -1310,7 +1316,7 @@ export class App {
       ensureDaemon: conversation => this.ensureDaemon(conversation),
       stopAgents: conversation => this.deps.stopAgents(conversation),
       write,
-      openBrowser: async url => { await this.deps.openUrl(url); },
+      openBrowser: async url => (await this.deps.openUrl(url)).ok,
       handOver: async argv => ok(await this.handingOver(() => this.deps.terminal.handOver(argv, fallback.directory))),
       secret: async prompt => {
         const typed = await this.ask({ kind: "input", prompt, initial: "", secret: true });
@@ -1715,7 +1721,6 @@ export class App {
     if (this.drewComponent()) return;
     if (this.page !== null) { this.drawPage(this.page); return; }
     const cols = t.cols;
-    const notices = this.notices(cols);
     const footer: string[] = [];
     let cursor: { row: number; col: number } | null = null;
     if (this.modal?.kind === "pick") footer.push(fit(this.modalLine(this.modal), cols), ...pickRows(this.modal.state, cols, PICK_ROWS + 1));
@@ -1729,6 +1734,7 @@ export class App {
     footer.push(...box.rows);
     const header: screens.ScreenHeader = { name: this.conversation.name, directory: shortFolder(this.conversation.directory), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
       account: this.missing?.kind === "none" ? NOT_SIGNED_IN : this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null };
+    const notices = this.notices(cols, t.rows - headerHeight(header, cols) - footer.length - 1);
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
     t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy, chat.components.links),
       welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length - notices.reduce((sum, notice) => sum + noticeHeight(notice, cols), 0)), notices, footer, cursor, overlay: this.overlay() });
@@ -1740,13 +1746,12 @@ export class App {
     return this.held.has(this.input) ? [needed, errorText("your message was not sent. it comes back here once that's done.")] : [needed];
   }
 
-  private notices(cols: number): screens.ScreenNotice[] {
+  private notices(cols: number, room: number): screens.ScreenNotice[] {
     const waiting = this.busy ? this.queued.slice(-4) : [];
     const others = waitingLine(this.orcs, this.conversation.id, cols);
     const shown = (key: string, rows: string[], max: number | null = null): screens.ScreenNotice => ({ key, rows, max });
-    return [
+    const list = [
       shown("account", this.accountRows()),
-      shown("signing", this.signing === null ? [] : this.signing.text.split("\n").map(signInRow)),
       shown("note", this.note.length === 0 ? [] : [this.noteError ? errorText(this.note) : dim(this.note)], NOTE_ROWS),
       shown("copied", this.copied.length === 0 ? [] : [dim(this.copied)], 1),
       shown("queued", waiting.map(m => dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols))), 4),
@@ -1754,6 +1759,9 @@ export class App {
       shown("others", others === null ? [] : [others], 1),
       shown("question", this.modal?.kind === "confirm" ? [this.modalLine(this.modal)] : [], QUESTION_ROWS),
     ].filter(notice => notice.rows.length > 0);
+    if (this.signing === null) return list;
+    const left = room - list.filter(notice => notice.key !== "copied").reduce((sum, notice) => sum + noticeHeight(notice, cols), 0);
+    return [shown("signing", signInRows(this.signing.text, cols, left)), ...list];
   }
 
   private overlay(): screens.ScreenOverlay | null {
@@ -1796,16 +1804,6 @@ export function contextLine(used: number | null, model: string): string {
   return ` · ctx ${used === null ? "-" : tokens(used)}/${window.estimated ? "~" : ""}${tokens(window.limit)}`;
 }
 
-async function openUrl(url: string): Promise<Result<null>> {
-  if ((await browserPlace(thisMachine())).kind === "elsewhere") return fail("over ssh, open it yourself");
-  const opener = process.platform === "darwin" ? "/usr/bin/open" : process.platform === "linux" ? Bun.which("xdg-open") : null;
-  if (opener === null) return fail("no browser opener (xdg-open) found");
-  try {
-    const exited = await Bun.spawn([opener, url], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exited;
-    return exited === 0 ? ok(null) : fail(`${opener} exited ${exited}`);
-  } catch (error) { return fail(errorMessage(error)); }
-}
-
 export async function startTui(directory: string, conversation: string | null): Promise<number> {
   const { openTuiTerminal } = await import("./otui");
   const opened = openTuiTerminal();
@@ -1820,7 +1818,7 @@ export async function startTui(directory: string, conversation: string | null): 
       clipboard: async () => { const image = await readClipboardImage(); return image.ok ? ok(image.data.bytes) : image; },
       copy: text => writeClipboardText(text),
       pasteText: () => readClipboardText(),
-      openUrl,
+      openUrl: openInBrowser,
       stopAgents,
       missingAccount: id => missingAccount(id, null),
       conversation,

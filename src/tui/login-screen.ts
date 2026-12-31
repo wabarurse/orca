@@ -8,7 +8,7 @@ import { modelForFirstLogin, type Choice } from "../core/settings";
 import type { AppDeps } from "./app";
 import { bold, dim, OPENABLE, redactKeyLog, TextInput, visibleLength, whaleRows, wordWrap, type InputClipboard, type Key, type screens } from "./components";
 import { pickKey, pickRows, pickStart, type PickState } from "./pick";
-import { composerRows, errorText, noticeHeight, signInRow } from "./view";
+import { composerRows, errorText, noticeHeight, signInRows } from "./view";
 
 type LoginDeps = Pick<AppDeps, "terminal" | "directory" | "ensureDaemon" | "stopAgents" | "copy" | "pasteText" | "openUrl">;
 type LoginEnd = { kind: "in"; created: boolean } | { kind: "quit" };
@@ -29,6 +29,7 @@ const FIRST: Choice<string>[] = [
   { value: OTHERS, label: "other ways to log in", detail: "", current: false },
 ];
 const NOTE_ROWS = 4;
+const FRAME_ROWS = 3;
 const POLL_MS = 500;
 const FINISH_MS = 3000;
 const QUIT_HINT = "ctrl+c quits";
@@ -39,6 +40,10 @@ const menuOf = (kind: Menu["kind"], choices: Choice<string>[]): Menu =>
 const blank = (count: number): string[] => Array.from({ length: Math.max(0, count) }, () => "");
 const indent = (rows: string[], cols: number): string => " ".repeat(Math.max(0, Math.floor((cols - Math.max(0, ...rows.map(visibleLength))) / 2)));
 const centred = (rows: string[], cols: number): string[] => rows.map(row => `${indent([row], cols)}${row}`);
+function centredBlock(text: string, cols: number, room: number): string[] {
+  const rows = signInRows(text, cols, room), pad = indent(rows, cols);
+  return rows.map(row => row.length > 0 ? pad + row : row);
+}
 const notice = (key: string, rows: string[], max: number | null): screens.ScreenNotice => ({ key, rows, max });
 
 export class LoginScreen {
@@ -226,8 +231,8 @@ export class LoginScreen {
         return chat === null ? fail("no chat is open yet") : ok(await readConversation(chat.id) ?? chat);
       },
       directory, ensureDaemon, stopAgents,
-      write: text => { if (attempt !== null) { attempt.text = text.trim(); this.draw(); } },
-      openBrowser: async url => { await this.deps.openUrl(url); },
+      write: text => { if (attempt !== null) { attempt.text = text.trimEnd(); this.draw(); } },
+      openBrowser: async url => (await this.deps.openUrl(url)).ok,
       handOver: async argv => ok(await terminal.handOver(argv, directory)),
       secret: prompt => this.ask(attempt, prompt, "", true),
       input: (prompt, initial) => this.ask(attempt, prompt, initial, false),
@@ -250,7 +255,7 @@ export class LoginScreen {
     return typed === null ? fail("cancelled; nothing was saved.") : ok(typed);
   }
 
-  private body(cols: number, rows: number): Body {
+  private body(cols: number, rows: number, noteRows: number): Body {
     const { stage } = this;
     switch (stage.kind) {
       case "menu": {
@@ -262,7 +267,7 @@ export class LoginScreen {
       }
       case "attempt": {
         const { question, text } = stage.attempt;
-        if (question === null) return { headline: "", notices: [notice("signing", text.split("\n").map(signInRow), null)], rows: [], hint: BACK_HINT, cursor: null };
+        if (question === null) return { headline: "", notices: [notice("signing", centredBlock(text, cols, rows - noteRows - FRAME_ROWS), null)], rows: [], hint: BACK_HINT, cursor: null };
         const box = composerRows({ prompt: "› ", input: question.input }, "", "", cols, 3);
         return { headline: "", notices: [notice("question", [question.prompt], NOTE_ROWS)], rows: box.rows, hint: `enter saves · ${BACK_HINT}`, cursor: box.cursor ? { row: box.row, col: box.col } : null };
       }
@@ -275,8 +280,8 @@ export class LoginScreen {
     if (this.ended) return;
     const { terminal } = this.deps;
     const { cols, rows } = terminal;
-    const body = this.body(cols, rows);
     const notes = this.note === null ? [] : [notice("note", centred([this.note.error ? errorText(this.note.text) : dim(this.note.text)], cols), NOTE_ROWS)];
+    const body = this.body(cols, rows, notes.reduce((sum, shown) => sum + noticeHeight(shown, cols), 0));
     const notices = [...body.notices, ...notes];
     const lead = notices.length > 0 ? [""] : [];
     const footer = [...lead, ...body.rows, ...(body.rows.length > 0 ? [""] : []), ...centred([dim(body.hint)], cols)];
