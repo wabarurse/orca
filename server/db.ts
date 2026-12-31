@@ -4,7 +4,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, ok, type Result } from "../src/config/result";
-import { BATCH_BYTES, BundleFile, ITEM_MAX_BYTES, MAX_CHANGES, SKEW_MS, TOMBSTONE_DAYS, bundleHash, bundleProblem, stampMs, tokenProof, type BubbleRow, type Item, type SyncResponse } from "../src/core/sync/items";
+import { BATCH_BYTES, BundleFile, ITEM_MAX_BYTES, MAX_CHANGES, SKEW_MS, TOMBSTONE_DAYS, bundleHash, bundleProblem, stampMs, tokenProof, type BubbleRow, type Item, type PluginDeletion, type SyncResponse } from "../src/core/sync/items";
 import type { BlobStore } from "./blobs";
 
 export type Db = SQL;
@@ -153,6 +153,11 @@ export async function listPlugins(sql: Db): Promise<{ name: string; hash: string
       left join plugin_versions v on v.name = p.name and v.hash = p.hash left join devices d on d.id = p.device_id order by p.name limit ${LIST_LIMIT}`);
 }
 
+export async function listPluginDeletions(sql: Db): Promise<PluginDeletion[]> {
+  return rows(z.object({ name: z.string(), hash: z.string(), stamp: z.string(), from: z.string() }),
+    sql`select p.name, p.hash, p.stamp, coalesce(d.name, p.device_id) as "from" from plugin_deletions p left join devices d on d.id = p.device_id order by p.name limit ${LIST_LIMIT}`);
+}
+
 export async function pluginFiles(sql: Db, name: string, hash: string): Promise<BundleFile[] | null> {
   const [found] = await rows(z.object({ files: z.array(BundleFile) }), sql`select files from plugin_versions where name = ${name} and hash = ${hash}`);
   return found?.files ?? null;
@@ -170,22 +175,51 @@ export async function addBlob(sql: Db, sha256: string, object: string, size: num
 
 export type Put = { result: "stored" | "older" | "missing"; missing: string[] };
 
-export async function putPlugin(sql: Db, device: Device, name: string, hash: string, stamp: string, files: BundleFile[], max: number): Promise<Result<Put, string>> {
-  if (stampMs(stamp) > Date.now() + SKEW_MS || !stamp.endsWith(device.id)) return fail("stamp refused (clock ahead or not this device's)");
+const STAMP_REFUSED = "stamp refused (clock ahead or not this device's)";
+const badStamp = (stamp: string, device: Device): boolean => stampMs(stamp) > Date.now() + SKEW_MS || !stamp.endsWith(device.id);
+const Stamped = z.object({ stamp: z.string() });
+const lockPlugins = async (tx: Tx): Promise<void> => { await tx`select pg_advisory_xact_lock(4209)`; };
+
+async function superseded(tx: Tx, name: string, stamp: string, revives: string | null): Promise<boolean> {
+  const [live] = await rows(Stamped, tx`select stamp from plugins where name = ${name}`);
+  if (live !== undefined && live.stamp >= stamp) return true;
+  const [deletion] = await rows(Stamped, tx`select stamp from plugin_deletions where name = ${name}`);
+  return deletion !== undefined && (deletion.stamp !== revives || deletion.stamp >= stamp);
+}
+
+export async function deletePlugin(sql: Db, device: Device, name: string, stamp: string): Promise<Result<"deleted" | "older", string>> {
+  if (badStamp(stamp, device)) return fail(STAMP_REFUSED);
+  return sql.begin(async (tx): Promise<Result<"deleted" | "older", string>> => {
+    await lockPlugins(tx);
+    const [live] = await rows(z.object({ hash: z.string(), stamp: z.string() }), tx`select hash, stamp from plugins where name = ${name}`);
+    if (live === undefined) return ok("deleted");
+    if (live.stamp >= stamp) return ok("older");
+    await tx`insert into plugin_deletions (name, hash, stamp, device_id) values (${name}, ${live.hash}, ${stamp}, ${device.id})
+      on conflict (name) do update set hash = excluded.hash, stamp = excluded.stamp, device_id = excluded.device_id, deleted_at = now()`;
+    await tx`delete from plugins where name = ${name}`;
+    await tx`update plugin_versions set replaced_at = now() where name = ${name} and replaced_at is null`;
+    return ok("deleted");
+  });
+}
+
+export async function putPlugin(sql: Db, device: Device, name: string, hash: string, stamp: string, files: BundleFile[], max: number, revives: string | null = null): Promise<Result<Put, string>> {
+  if (badStamp(stamp, device)) return fail(STAMP_REFUSED);
   if (bundleHash(files) !== hash) return fail("the file list does not match the hash");
   const wrong = bundleProblem(files, max);
   if (wrong !== null) return fail(`${name}: ${wrong} (PLUGIN_MAX_BYTES)`);
   const size = files.reduce((sum, file) => sum + file.size, 0), wanted = [...new Set(files.map(file => file.sha256))];
   return sql.begin(async (tx): Promise<Result<Put, string>> => {
+    await lockPlugins(tx);
+    if (await superseded(tx, name, stamp, revives)) return ok({ result: "older", missing: [] });
     const held = await rows(z.object({ sha256: z.string(), size: num }), tx`update blobs set unused_since = null where sha256 in ${tx(wanted)} returning sha256, size`);
     const stored = new Map(held.map(b => [b.sha256, b.size])), missing = wanted.filter(sha => !stored.has(sha));
     if (missing.length > 0) return ok({ result: "missing", missing });
     if (files.some(file => stored.get(file.sha256) !== file.size)) return fail("a file's size does not match the stored content");
     await tx`insert into plugin_versions (name, hash, size, device_id, stamp, files) values (${name}, ${hash}, ${size}, ${device.id}, ${stamp}, ${files}::jsonb)
       on conflict (name, hash) do nothing`;
-    const swapped = await rows(z.object({ name: z.string() }), tx`insert into plugins (name, hash, stamp, device_id) values (${name}, ${hash}, ${stamp}, ${device.id})
-      on conflict (name) do update set hash = excluded.hash, stamp = excluded.stamp, device_id = excluded.device_id where plugins.stamp < excluded.stamp returning name`);
-    if (swapped.length === 0) return ok({ result: "older", missing: [] });
+    await tx`insert into plugins (name, hash, stamp, device_id) values (${name}, ${hash}, ${stamp}, ${device.id})
+      on conflict (name) do update set hash = excluded.hash, stamp = excluded.stamp, device_id = excluded.device_id`;
+    await tx`delete from plugin_deletions where name = ${name}`;
     await tx`update plugin_versions set replaced_at = now() where name = ${name} and hash <> ${hash} and replaced_at is null`;
     await tx`update plugin_versions set replaced_at = null where name = ${name} and hash = ${hash}`;
     return ok({ result: "stored", missing: [] });

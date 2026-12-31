@@ -2,22 +2,26 @@ import { z } from "zod";
 import { fail, ok, type Result } from "../../config";
 import { listConversations } from "../conversations";
 import { describeOwner, lockOwner, tryStorageLock } from "../lock";
-import { forgetRetiredMisc, listBubbles, miscBubble, readBubble, removeBubbleShared, retiredMisc } from "../bubbles";
+import { forgetRetiredMisc, leavingChats, listBubbles, miscBubble, readBubble, removeBubbleShared, removeUnusedBubble, retiredMisc } from "../bubbles";
 import { saveBackup, type Saved } from "./backup";
-import { scopeLabel, type Counts, type Progress, type ScopeResult } from "./events";
+import { forgetBubbleDeletion, pendingBubbleDeletions, recordBubbleDeletion } from "./bubble-deletions";
+import { scopeLabel, silent, type Counts, type Progress, type ScopeResult } from "./events";
 import { AddedApp, App, BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Me, Proof, Registered, REQUEST_MAX_BYTES, SCOPE, SyncResponse, tokenProof, tokenSha256, USER_SCOPE, wins, type Item } from "./items";
 import { applyItems, localItems, syncsKey, type LocalItem } from "./local";
 import { loadManifest, removeManifest, saveManifest, stampPending, type Known, type Manifest } from "./manifest";
-import { syncPlugins, type PendingPlugin } from "./plugins";
+import { syncPlugins, type PluginOutcome } from "./plugins";
 import { call, formatDuration, readSettings, saveSettings, settingsFile, syncLock, type Problem, type Settings } from "./transport";
 import { randomBytes } from "node:crypto";
 import { rm } from "node:fs/promises";
 
 export { readSettings, saveSettings, serverProblem, syncLock, type Problem, type Settings } from "./transport";
 export { readManifest } from "./manifest";
-export { cloneStaged, markInstalled, syncPluginsOnly, type PendingPlugin } from "./plugins";
+export { cloneStaged, confirmDeletions, markInstalled, removeDeleted, syncPluginsOnly, type PendingPlugin } from "./plugins";
+export { keepRemoved, type PendingRemoval } from "./plugin-deletions";
+export { syncSwitched } from "./plugin-state";
+export { pendingBubbleDeletions } from "./bubble-deletions";
 export { silent, type Counts, type Progress, type ScopeResult, type SyncEvent } from "./events";
-export type SyncReport = { scopes: ScopeResult[]; plugins: PendingPlugin[]; uploaded: string[]; warnings: string[] };
+export type SyncReport = PluginOutcome & { scopes: ScopeResult[] };
 
 export type SetUp = { settings: Settings; registered: boolean };
 const Health = z.object({ ok: z.literal(true) });
@@ -83,8 +87,11 @@ const failed = (result: ScopeResult, error: string): ScopeResult => ({ ...result
 async function dropDeleted(scope: string, name: string): Promise<ScopeResult> {
   const result: ScopeResult = { ...blank(scope, name), outcome: "removed" };
   if (scope === USER_SCOPE || await readBubble(scope) === null) { await removeManifest(scope); return { ...result, outcome: "unchanged" }; }
-  const chats = (await listConversations()).filter(c => c.bubble === scope).map(c => c.id);
-  if (chats.length > 0) return { ...result, outcome: "kept", warnings: [`${name} was deleted everywhere, but chats here still use it (${chats.join(", ")}); kept on this device`] };
+  const chats = [...new Set([...(await listConversations()).filter(c => c.bubble === scope).map(c => c.id), ...await leavingChats(scope)])];
+  if (chats.length > 0) {
+    await saveManifest(scope, { ...(await loadManifest(scope)).manifest, checkedAt: Date.now() });
+    return { ...result, outcome: "kept", warnings: [`${name} was deleted on another device, but chats here still use it (${chats.join(", ")}), so it stays on this device only and no longer syncs; it goes at the next sync after its last chat is deleted (orca sync off ${scope} keeps it for good)`] };
+  }
   const data = await removeBubbleShared(scope);
   await removeManifest(scope);
   return data === null ? result : { ...result, warnings: [`${name}: plugin data of this bubble is not on the server and was kept in ${data}`] };
@@ -143,7 +150,10 @@ type Run = {
   queue: string[]; tried: Map<string, string>; seen: Set<string>; resync: boolean; progress: Progress;
 };
 
+const folderGone = async (scope: string, manifest: Manifest): Promise<boolean> => scope !== USER_SCOPE && manifest.cursor > 0 && await readBubble(scope) === null;
+
 async function observe(run: Run): Promise<void> {
+  if (await folderGone(run.scope, run.manifest)) { run.local = new Map(); return; }
   const items = await localItems(run.scope);
   run.local = new Map(items.map(item => [item.key, item]));
   run.manifest = stampPending(run.manifest, run.scope, items, run.settings.device, Date.now());
@@ -284,6 +294,7 @@ export async function listServerBubbles(settings: Settings, timeoutMs: number): 
 
 export async function pendingCount(settings: Settings, scope: string, save: boolean): Promise<number> {
   const loaded = await loadManifest(scope);
+  if (await folderGone(scope, loaded.manifest)) return 0;
   const manifest = stampPending(loaded.manifest, scope, await localItems(scope), settings.device, Date.now());
   if (save && JSON.stringify(manifest.pending) !== JSON.stringify(loaded.manifest.pending)) await saveManifest(scope, manifest);
   return Object.keys(manifest.pending).length;
@@ -356,16 +367,16 @@ export async function syncAll(settings: Settings, timeoutMs: number, progress: P
   progress({ kind: "connect", server: settings.server, device: settings.name });
   const retired = await retireOldMisc(settings, Math.min(timeoutMs, LIST_TIMEOUT_MS));
   if (!retired.ok) return retired;
+  const results = await finishBubbleDeletions(settings, progress, waitMs);
   const rows = await listServerBubbles(settings, Math.min(timeoutMs, LIST_TIMEOUT_MS));
   if (!rows.ok) return fail(during(`listing bubbles on ${settings.server}`, rows.error));
   const scopes = [...new Set([USER_SCOPE, ...(await listBubbles()).map(b => b.id), ...rows.data.filter(r => !r.deleted).map(r => r.id)])]
-    .filter(scope => SCOPE.test(scope) && !settings.off.includes(scope));
-  const results: ScopeResult[] = [];
+    .filter(scope => SCOPE.test(scope) && !settings.off.includes(scope) && !results.some(r => r.scope === scope && r.outcome === "failed"));
   for (const scope of scopes) results.push(await lockedScope(settings, scope, rows.data, timeoutMs, progress, waitMs));
   for (const row of rows.data.filter(r => r.deleted && !settings.off.includes(r.id))) {
     if (await readBubble(row.id) !== null) results.push(await dropRemote(row, progress, waitMs));
   }
-  const plugins = await underSyncLock("plugins", "syncing plugins", progress, waitMs, () => syncPlugins(settings, timeoutMs, progress));
+  const plugins = await underSyncLock("plugins", "syncing plugins", progress, waitMs, () => syncPlugins(settings, timeoutMs, progress, false));
   if (!plugins.ok) return fail(problem(plugins.error));
   if (!plugins.data.ok) return plugins.data;
   return ok({ scopes: results, ...plugins.data.data });
@@ -377,7 +388,45 @@ export async function deleteEverywhere(id: string): Promise<Result<null, Problem
   const done = await call(settings, settings.server, "DELETE", `/v1/bubbles/${id}`, null, z.unknown(), 30_000);
   if (!done.ok && done.error.kind !== "gone") return done;
   await removeManifest(id);
+  await forgetBubbleDeletion(id);
   return ok(null);
+}
+
+export async function removeEverywhere(id: string, name: string, removeHere: () => Promise<Result<unknown>>): Promise<Result<string | null>> {
+  const done = await underSyncLock(id, `deleting ${name}`, silent, LOCK_WAIT_MS, async (): Promise<Result<string | null>> => {
+    await recordBubbleDeletion(id, name);
+    const removed = await removeHere();
+    if (!removed.ok) { await forgetBubbleDeletion(id); return removed; }
+    const remote = await deleteEverywhere(id);
+    return ok(remote.ok ? null : `still on the sync server (${remote.error.message}); the next orca sync deletes it there, or retry with: orca bubble remove ${id} --everywhere`);
+  });
+  return done.ok ? done.data : done;
+}
+
+export async function resumeBubble(id: string): Promise<void> {
+  await forgetBubbleDeletion(id);
+  if (id !== USER_SCOPE && await readBubble(id) === null) await removeManifest(id);
+}
+
+async function finishBubbleDeletion(id: string, name: string): Promise<ScopeResult> {
+  const result = blank(id, name);
+  if ((await pendingBubbleDeletions())[id] === undefined) return result;
+  const here = await readBubble(id) === null ? ok(null) : await removeUnusedBubble(id);
+  if (!here.ok) { await forgetBubbleDeletion(id); return { ...result, warnings: [`${name} was not deleted: ${here.error}`] }; }
+  const remote = await deleteEverywhere(id);
+  return remote.ok ? { ...result, outcome: "deleted" } : failed(result, `deleting ${name} on the server: ${remote.error.message}`);
+}
+
+export async function finishBubbleDeletions(settings: Settings, progress: Progress, waitMs: number): Promise<ScopeResult[]> {
+  const results: ScopeResult[] = [];
+  for (const [id, { name }] of Object.entries(await pendingBubbleDeletions())) {
+    progress({ kind: "step", text: `deleting bubble ${name} on ${settings.server}` });
+    const done = await underSyncLock(id, `deleting ${name}`, progress, waitMs, () => finishBubbleDeletion(id, name));
+    const result = done.ok ? done.data : failed(blank(id, name), done.error);
+    if (result.outcome !== "unchanged") progress({ kind: "scope.done", result });
+    results.push(result);
+  }
+  return results;
 }
 
 export async function connectedApps(settings: Settings): Promise<Result<App[], Problem>> {

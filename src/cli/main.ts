@@ -136,7 +136,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "bubble") {
     const which = args[0], dir = option(args, "--dir");
-    if (which === undefined || which.startsWith("--") || dir === null) return misuse("bubble needs a bubble name or id, then --dir <folder>", `orca bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  ${BUBBLE_RENAME_USAGE}\n  orca bubble remove <name|id> [--everywhere]\n  orca bubble join <name|id> [--conversation id]`);
+    if (which === undefined || which.startsWith("--") || dir === null) return misuse("bubble needs a bubble name or id, then --dir <folder>", `orca bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  ${BUBBLE_RENAME_USAGE}\n  orca bubble remove <name|id> [--here | --everywhere]\n  orca bubble join <name|id> [--conversation id]`);
     const matches = (await listBubbles()).filter(b => b.id === which || b.name === which);
     if (matches.length !== 1) return refuse(matches.length === 0 ? `no bubble ${which}` : `${matches.length} bubbles are named ${which}; use its id`);
     const target = matches[0];

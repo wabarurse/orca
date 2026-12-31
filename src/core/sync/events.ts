@@ -1,6 +1,6 @@
 export type Counts = Record<string, number>;
 export type ScopeResult = {
-  scope: string; name: string; outcome: "unchanged" | "synced" | "removed" | "kept" | "failed";
+  scope: string; name: string; outcome: "unchanged" | "synced" | "removed" | "deleted" | "kept" | "failed";
   pushed: Counts; pulled: Counts; warnings: string[]; error: string | null;
 };
 

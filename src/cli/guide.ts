@@ -27,7 +27,7 @@ export const USAGE = `orca [start] [folder]            open the TUI for a folder
   orca bubble <name|id> --dir <folder>  set a bubble's home folder (chats there see it first)
   ${BUBBLE_MERGE_USAGE}  merge memory, notebook, behavior, chats, plugins; keep <from> as a backup
   ${BUBBLE_RENAME_USAGE}  rename a bubble (no other bubble may have the name)
-  orca bubble remove <name|id> [--everywhere]  remove a bubble no chat uses from this device; --everywhere also from the sync server and other devices
+  orca bubble remove <name|id> [--here | --everywhere]  delete a bubble no chat uses; with sync on also from the server and other devices (--here: only this device; --everywhere: also when its sync is off)
   orca bubble join <name|id> [--conversation id]  link a chat to a bubble (e.g. one pulled by orca sync); sets its home folder if it has none
   ${SYNC_USAGE}
   orca daemon stop [--conversation id]  shut down the chat's orchestrator daemon (to load changed plugins use orca reload instead)

@@ -106,14 +106,16 @@ async function repoint(from: string, into: string): Promise<void> {
   }
 }
 
+const syncAnew = (id: string): Promise<void> => rm(join(paths.root, "sync", `${id}.json`), { force: true });
+
 async function adoptLegacyMisc(legacy: Bubble): Promise<void> {
   const fixed = bubbleDir(MISC_ID);
   if (await readBubble(MISC_ID) !== null) {
     const aside = join(paths.runtime, "replaced-misc", `${MISC_ID}-${Date.now()}`);
     await mkdir(dirname(aside), { recursive: true });
     await rename(fixed, aside);
-    await rm(join(paths.root, "sync", `${MISC_ID}.json`), { force: true });
   }
+  await syncAnew(MISC_ID);
   await rename(bubbleDir(legacy.id), fixed);
   await writeBubble({ ...legacy, id: MISC_ID, name: MISC });
   await repoint(legacy.id, MISC_ID);
@@ -129,7 +131,7 @@ export async function miscBubble(): Promise<Bubble> {
     }
     const found = await readBubble(MISC_ID);
     const bubble: Bubble = found ?? { id: MISC_ID, name: MISC, directory: null, createdAt: new Date().toISOString(), plugins: { on: [], off: [] }, mergedInto: null };
-    if (found === null) await writeBubble(bubble);
+    if (found === null) { await syncAnew(MISC_ID); await writeBubble(bubble); }
     if (pointer === null || pointer.id !== MISC_ID || legacy !== null) await savePointer({ id: MISC_ID, retired: [...new Set(retired)] });
     return bubble;
   });
@@ -177,6 +179,7 @@ export async function ensureBubble(conversation: string): Promise<Result<Bubble>
     const existing = await readBubble(current.bubble);
     if (existing !== null) return ok(existing);
     const bubble: Bubble = { id: current.bubble, name: current.name, directory: current.directory, createdAt: new Date().toISOString(), plugins: { on: [], off: [] }, mergedInto: null };
+    await syncAnew(bubble.id);
     await writeBubble(bubble);
     await ensureDataDirs(conversation);
     return ok(bubble);

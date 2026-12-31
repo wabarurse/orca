@@ -6,6 +6,9 @@ import { ARCHIVE_DAYS, expiredPages, listBubbles, listPages, memoryNodes, purgeN
 import { agentItems, forgetAgents, removeAgentTrees } from "./clean-agents";
 import { disposition, newPlan, type Plan, type PlanItem } from "./clean-plan";
 import { suggestChats } from "./clean-suggest";
+import { MISC_ID } from "./sync/items";
+import { syncLock } from "./sync/transport";
+import { withStorageLock } from "./lock";
 import { base, changed, DAY_MS, failed, gitState, kept, LIMIT, mapLimit, readNames, removed, safeSegment, sizeMemo, stamped, stampOf, verdict, worktreeRoot, type Outcome, type Sizes, type Step, type Verdict } from "./clean-util";
 import { withPluginHashMemo } from "./plugins";
 import { enabledFrom } from "./plugins/enable";
@@ -133,7 +136,7 @@ async function bubbleItems(seen: Seen[], bubbles: Bubble[], now: number, step: S
   const found = await mapLimit(bubbles, LIMIT.retention, async (bubble): Promise<PlanItem[]> => {
     try {
       const empty = (await memoryNodes(bubble.id)).length === 0 && (await listPages(bubble.id)).length === 0;
-      if (!attached.has(bubble.id) && empty) return [{ action: "bubble", ...base(paths.bubble(bubble.id), `bubble "${bubble.name}" is empty and has no conversation`, "", 0), bubble: bubble.id }];
+      if (!attached.has(bubble.id) && empty && bubble.id !== MISC_ID) return [{ action: "bubble", ...base(paths.bubble(bubble.id), `bubble "${bubble.name}" is empty and has no conversation`, "", 0), bubble: bubble.id }];
       const expired = await expiredPages(bubble.id, now, ARCHIVE_DAYS);
       if (!expired.ok) return [kept(paths.bubble(bubble.id), `notebook of "${bubble.name}" could not be read (${expired.error})`)];
       return expired.data.map((page): PlanItem => ({ action: "page", ...base(join(paths.bubble(bubble.id), "notebook", "archive", `${page.id}.txt`), `notebook page "${page.title}" archived over ${ARCHIVE_DAYS} days ago`, page.archivedAt ?? "", 0), bubble: bubble.id, page: page.id }));
@@ -295,7 +298,7 @@ async function removeOneBubble(entry: Of<"bubble">, attached: Set<string>): Prom
   try {
     const empty = (await memoryNodes(entry.bubble)).length === 0 && (await listPages(entry.bubble)).length === 0;
     if (attached.has(entry.bubble) || !empty) return verdict(entry, changed(entry, "the bubble is in use now"));
-    await removeBubble(entry.bubble);
+    await withStorageLock(syncLock(entry.bubble), () => removeBubble(entry.bubble));
     return verdict(entry, removed(entry));
   } catch (error) { return verdict(entry, failed(entry, `inspection failed (${errorMessage(error)})`)); }
 }

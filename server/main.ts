@@ -2,10 +2,10 @@ import { SQL } from "bun";
 import { rm } from "node:fs/promises";
 import { z } from "zod";
 import { fail, ok, parseJson, type Result } from "../src/config/result";
-import { BLOB, BUNDLE_LIST_MAX_BYTES, MISC_ID, PLUGIN, PLUGIN_HASH, ProofRequest, PutPlugin, Register, REQUEST_MAX_BYTES, SCOPE, SyncRequest } from "../src/core/sync/items";
+import { BLOB, BUNDLE_LIST_MAX_BYTES, DeletePlugin, MISC_ID, PLUGIN, PLUGIN_HASH, ProofRequest, PutPlugin, Register, REQUEST_MAX_BYTES, SCOPE, SyncRequest } from "../src/core/sync/items";
 import { s3Blobs, type BlobStore } from "./blobs";
 import {
-  addBlob, authenticate, cleanup, deviceProof, deleteBubble, findBlob, listBubbles, listDevices, listPlugins, migrate, pluginFiles, putPlugin, register, revokeDevice, syncBubble, type Db, type Device,
+  addBlob, authenticate, cleanup, deviceProof, deleteBubble, deletePlugin, findBlob, listBubbles, listDevices, listPluginDeletions, listPlugins, migrate, pluginFiles, putPlugin, register, revokeDevice, syncBubble, type Db, type Device,
 } from "./db";
 import { clientAddress, limiter, readBounded, UNIX_PEER, type Limiter } from "./limits";
 
@@ -85,8 +85,18 @@ const putPluginRoute: Route = async (ctx, { req, device, id, hash }) => {
   if (!PLUGIN.test(id) || !PLUGIN_HASH.test(hash)) return problem(400, "expected /v1/plugins/<name>/<hash>");
   const input = await body(req, PutPlugin, BUNDLE_LIST_MAX_BYTES);
   if (!input.ok) return input.error;
-  const stored = await putPlugin(ctx.sql, device, id, hash, input.data.stamp, input.data.files, ctx.max);
+  const stored = await putPlugin(ctx.sql, device, id, hash, input.data.stamp, input.data.files, ctx.max, input.data.revives);
   return stored.ok ? json(stored.data) : problem(400, stored.error);
+};
+
+const deletedPluginsRoute: Route = async (ctx, { id }) => id === "deleted" ? json(await listPluginDeletions(ctx.sql)) : problem(404, "no such route");
+
+const deletePluginRoute: Route = async (ctx, { req, device, id }) => {
+  if (!PLUGIN.test(id)) return problem(400, "expected /v1/plugins/<name>");
+  const input = await body(req, DeletePlugin, REGISTER_BODY_MAX);
+  if (!input.ok) return input.error;
+  const done = await deletePlugin(ctx.sql, device, id, input.data.stamp);
+  return done.ok ? json({ result: done.data }) : problem(400, done.error);
 };
 
 const getPluginRoute: Route = async (ctx, { id, hash }) => {
@@ -125,7 +135,8 @@ const ROUTES = new Map<string, Route>([
   ["GET /v1/device", async (_ctx, { device }) => json({ device: device.id, name: device.name })],
   ["GET /v1/bubbles", async ctx => json(await listBubbles(ctx.sql))],
   ["POST /v1/bubbles/:/:", syncRoute], ["DELETE /v1/bubbles/:", deleteRoute],
-  ["GET /v1/plugins", async ctx => json(await listPlugins(ctx.sql))],
+  ["GET /v1/plugins", async ctx => json(await listPlugins(ctx.sql))], ["GET /v1/plugins/:", deletedPluginsRoute],
+  ["DELETE /v1/plugins/:", deletePluginRoute],
   ["PUT /v1/plugins/:/:", putPluginRoute], ["GET /v1/plugins/:/:", getPluginRoute], ["PUT /v1/blobs/:", putBlobRoute], ["GET /v1/blobs/:", getBlobRoute],
 ]);
 

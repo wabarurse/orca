@@ -1,12 +1,13 @@
 import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { loadConfig, paths, type Result } from "../config";
-import { findBubble, joinBubble, listBubbles, removeUnusedBubble, setBubbleDirectory } from "../core/bubbles";
+import { loadConfig, ok, paths, type Result } from "../config";
+import { findBubble, isMisc, joinBubble, listBubbles, removeUnusedBubble, setBubbleDirectory, type Bubble } from "../core/bubbles";
 import { readConversation } from "../core/conversations";
 import { builtinPlugins, pluginHash } from "../core/plugins";
 import {
-  addConnectedApp, cloneStaged, connectedApps, deleteEverywhere, LOCK_WAIT_MS, logout, markInstalled, readSettings, revokeConnectedApp, saveSettings, scopesWithLocalChanges, serverProblem, setup, syncAll, type PendingPlugin, type Progress, type ScopeResult, type Settings, type SyncReport,
+  addConnectedApp, cloneStaged, confirmDeletions, connectedApps, keepRemoved, LOCK_WAIT_MS, logout, markInstalled, pendingBubbleDeletions, readSettings, removeDeleted, removeEverywhere, resumeBubble, revokeConnectedApp, saveSettings,
+  scopesWithLocalChanges, serverProblem, setup, silent, syncAll, syncSwitched, underSyncLock, type PendingPlugin, type PendingRemoval, type Progress, type ScopeResult, type Settings, type SyncReport,
 } from "../core/sync/client";
 import { deviceName, PLUGIN, SCOPE, USER_SCOPE } from "../core/sync/items";
 import { installStaged } from "./plugin";
@@ -16,11 +17,11 @@ type Out = (text: string) => void;
 const misuse = (err: Out, reason: string, usage: string): number => { err(`orca: ${reason}\nusage: ${usage}\n`); return 2; };
 type Ask = (question: string) => Promise<boolean>;
 
-export const SYNC_USAGE = `orca sync [--yes]                     push and pull every bubble with the sync server; lists only bubbles that changed
+export const SYNC_USAGE = `orca sync [--yes]                     push and pull every bubble and plugin with the sync server, deletions too; asks before it installs or removes a plugin (--yes: don't ask)
   orca sync setup [url] | logout       connect this device to your sync server (asks for the URL if not given) or forget its token
   orca sync setup <url> --move         the same server moved to a new address: keep this device's token
   orca sync off|on <bubble|user>       stop or resume syncing one bubble (user = your system prompt)
-  orca sync plugins off|on <name>      stop or resume syncing one plugin's code
+  orca sync plugins off|on <name>      stop or resume syncing one plugin's code; on also shares a plugin again that you kept after it was deleted elsewhere
   orca sync apps [revoke <id>]         list the apps (Claude, ChatGPT, Gemini) connected to your bubbles through the server, or cut one off
   orca sync apps add <name> <redirect-uri>  make a client id and secret for an app that asks for them (Gemini)`;
 
@@ -37,6 +38,8 @@ async function toggle(list: "off" | "pluginsOff", state: string, name: string, o
   if (list === "pluginsOff" && !PLUGIN.test(name)) return misuse(err, `invalid plugin name ${name}`, "orca sync plugins off|on <name>");
   const rest = settings[list].filter(entry => entry !== id);
   await saveSettings({ ...settings, [list]: state === "off" ? [...rest, id] : rest });
+  if (list === "pluginsOff") await syncSwitched(id, state === "on");
+  else if (state === "on") await resumeBubble(id);
   out(`${state === "off" ? "no longer syncing" : "syncing"} ${name}\n`);
   return 0;
 }
@@ -72,11 +75,14 @@ async function setUp(given: string | undefined, move: boolean, out: Out, err: Ou
   return 0;
 }
 
+const showDeleted = (names: readonly string[], out: Out): void => { if (names.length > 0) out(`plugins deleted on the server: ${names.join(", ")} (other devices are asked before they remove their copy)\n`); };
+
 function showScopes(report: SyncReport, out: Out): ScopeResult[] {
   const shown = report.scopes.filter(r => r.outcome !== "unchanged");
-  if (shown.length === 0) out("everything is up to date\n");
+  if (shown.length === 0 && report.deleted.length + report.waiting.length + report.removals.length === 0) out("everything is up to date\n");
   for (const warning of [...report.scopes.flatMap(r => r.warnings), ...report.warnings]) out(`warning: ${warning}\n`);
   if (report.uploaded.length > 0) out(`plugins uploaded: ${report.uploaded.join(", ")}\n`);
+  showDeleted(report.deleted, out);
   return shown;
 }
 
@@ -105,6 +111,41 @@ export async function installPending(pending: readonly PendingPlugin[], yes: boo
   for (const p of pending) await markInstalled(p);
   out(`installed ${pending.map(p => p.name).join(", ")}; run orca reload in a running chat to load them\n`);
   return 0;
+}
+
+async function sendWaiting(settings: Settings, waiting: readonly string[], yes: boolean, out: Out, ask: Ask, interactive: boolean): Promise<number> {
+  if (waiting.length === 0) return 0;
+  out(`gone from this device since the last sync: ${waiting.join(", ")}\n`);
+  if (!yes && !interactive) { out("Nothing was deleted on the server. Use --yes to delete them there too.\n"); return 3; }
+  if (!yes && !await ask(`Delete ${waiting.length === 1 ? "it" : `all ${waiting.length}`} on the sync server too?`)) {
+    out("Kept on the server; the next sync asks again (orca sync plugins on <name> brings one back here, off <name> stops syncing it).\n");
+    return 0;
+  }
+  const sent = await confirmDeletions(settings, waiting, SYNC_TIMEOUT_MS);
+  if (!sent.ok) { out(`deleting plugins failed: ${sent.error.message}\n`); return 1; }
+  for (const warning of sent.data.warnings) out(`warning: ${warning}\n`);
+  showDeleted(sent.data.deleted, out);
+  return 0;
+}
+
+export async function removePending(removals: readonly PendingRemoval[], yes: boolean, out: Out, ask: Ask, interactive: boolean): Promise<number> {
+  if (removals.length === 0) return 0;
+  for (const item of removals) out(`${item.name.padEnd(20)} deleted by ${item.from}, still installed here${item.changed ? "; it was changed here since its last sync" : ""}\n`);
+  const names = removals.map(item => item.name).join(", ");
+  if (!yes && !interactive) { out(`Approval needed to remove ${names} here; nothing was removed. Use --yes to approve.\n`); return 3; }
+  if (!yes && !await ask(`Remove ${names} from this device? (a copy goes to ~/.orca/sync/backups/plugins, plugin data stays)`)) {
+    await keepRemoved(removals);
+    out(`Kept ${names} on this device only, no longer synced (orca sync plugins on <name> shares it again).\n`);
+    return 0;
+  }
+  let code = 0;
+  for (const item of removals) {
+    const done = await removeDeleted(item);
+    out(done.ok ? `removed ${item.name}; copy in ${done.data}\n` : `${done.error}\n`);
+    if (!done.ok) code = 1;
+  }
+  out("run orca reload in a running chat to unload removed plugins\n");
+  return code;
 }
 
 async function toggles(args: string[], out: Out, err: Out): Promise<number | null> {
@@ -162,8 +203,9 @@ async function admin(args: string[], out: Out, err: Out, interactive: boolean): 
 }
 
 async function unreachable(settings: Settings, message: string, out: Out): Promise<number> {
-  const waiting = await scopesWithLocalChanges(settings);
+  const waiting = await scopesWithLocalChanges(settings), deletions = Object.values(await pendingBubbleDeletions()).map(d => d.name);
   out(`server unreachable (${message}): ${waiting.length} bubble${waiting.length === 1 ? " has" : "s have"} local changes, will push next sync\n`);
+  if (deletions.length > 0) out(`deleted here, still to delete on the server: ${deletions.join(", ")}\n`);
   return 1;
 }
 
@@ -176,8 +218,11 @@ async function syncNow(settings: Settings, yes: boolean, view: SyncView, ask: As
   if (!report.ok) { view.out(`sync failed: ${report.error.message}\n`); return 1; }
   const shown = showScopes(report.data, view.out);
   await showPending(shown, report.data.plugins, view.out);
-  if (report.data.plugins.length === 0) return report.data.scopes.some(r => r.outcome === "failed") ? 1 : 0;
-  return installPending(report.data.plugins, yes, view.out, ask, interactive, view.progress);
+  const { plugins, removals, waiting, scopes } = report.data;
+  const sent = await sendWaiting(settings, waiting, yes, view.out, ask, interactive);
+  const installed = plugins.length === 0 ? 0 : await installPending(plugins, yes, view.out, ask, interactive, view.progress);
+  const removed = await removePending(removals, yes, view.out, ask, interactive);
+  return Math.max(sent, installed, removed, scopes.some(r => r.outcome === "failed") ? 1 : 0);
 }
 
 export async function runSync(args: string[], out: Out, err: Out, ask: Ask, interactive: boolean, screen: Screen | null): Promise<number> {
@@ -195,21 +240,37 @@ export const syncsBubble = (args: string[]): boolean => (args[0] === "remove" ||
 
 const stop = (error: string): number => { process.stderr.write(`orca: ${error}\n`); return 1; };
 
-async function removeBubble(args: string[], out: Out, err: Out): Promise<number> {
-  const which = args[1], everywhere = args[2] === "--everywhere";
-  if (which === undefined || args.length !== (everywhere ? 3 : 2)) return misuse(err, "bubble remove needs one bubble and optionally --everywhere", "orca bubble remove <name|id> [--everywhere]");
-  const found = await findBubble(which);
-  if (!found.ok && !(everywhere && SCOPE.test(which))) return stop(found.error);
-  if (found.ok) {
-    const removed = await removeUnusedBubble(found.data.id);
-    if (!removed.ok) return stop(removed.error);
-    out(`removed ${removed.data.name} (${removed.data.id}) from this device\n`);
-  }
-  if (!everywhere) return 0;
-  const id = found.ok ? found.data.id : which, remote = await deleteEverywhere(id);
-  if (!remote.ok) return stop(`${remote.error.message}; retry with: orca bubble remove ${id} --everywhere`);
-  out(`deleted ${id} on the sync server; other devices remove it at their next sync\n`);
+const REMOVE_USAGE = "orca bubble remove <name|id> [--here | --everywhere]";
+
+async function removeHereOnly(bubble: Bubble, synced: boolean, out: Out): Promise<number> {
+  const removed = await underSyncLock(bubble.id, `removing ${bubble.name}`, silent, LOCK_WAIT_MS, () => removeUnusedBubble(bubble.id));
+  if (!removed.ok) return stop(removed.error);
+  if (!removed.data.ok) return stop(removed.data.error);
+  out(`removed ${bubble.name} (${bubble.id}) from this device${synced ? "; the sync server and other devices keep it" : ""}\n`);
   return 0;
+}
+
+async function removeBubbleSynced(id: string, bubble: Bubble | null, out: Out): Promise<number> {
+  const name = bubble?.name ?? id, done = await removeEverywhere(id, name, async () => bubble === null ? ok(null) : removeUnusedBubble(id));
+  if (!done.ok) return stop(done.error);
+  if (bubble !== null) out(`removed ${name} (${id}) from this device\n`);
+  if (done.data !== null) return stop(done.data);
+  out(`deleted ${id} on the sync server; other devices remove it at their next sync, unless chats there still use it\n`);
+  return 0;
+}
+
+type Reach = "here" | "everywhere" | "default";
+const REACH = new Map<string | undefined, Reach>([[undefined, "default"], ["--here", "here"], ["--everywhere", "everywhere"]]);
+
+async function removeBubble(args: string[], out: Out, err: Out): Promise<number> {
+  const which = args[1], reach = REACH.get(args[2]);
+  if (which === undefined || args.length > 3 || reach === undefined) return misuse(err, "bubble remove needs one bubble and optionally --here or --everywhere", REMOVE_USAGE);
+  const found = await findBubble(which), settings = await readSettings(), bubble = found.ok ? found.data : null, id = bubble?.id ?? which;
+  if (!found.ok && !(reach === "everywhere" && SCOPE.test(which))) return stop(found.error);
+  if (await isMisc(id)) return stop("misc can't be deleted: chats without a project live there, and every device shares it");
+  if (reach === "everywhere" && settings === null) return stop("sync is not set up on this device (orca sync setup <url>); nothing was removed");
+  const local = reach === "here" || settings === null || (reach === "default" && settings.off.includes(id));
+  return bubble !== null && local ? removeHereOnly(bubble, settings !== null, out) : removeBubbleSynced(id, bubble, out);
 }
 
 async function joinBubbleHere(args: string[], out: Out, err: Out, conversation: () => Promise<Result<string>>): Promise<number> {

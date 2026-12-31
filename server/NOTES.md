@@ -21,6 +21,18 @@ A bundle leaves out `node_modules`, `.venv`, `venv`, `__pycache__`, `dist`, `bui
 `.gitignore` lists (each device rebuilds from the lockfile) and the git repos its `plugin.json` pins under `repos`
 (each device clones that commit when you approve the install).
 
+## Deletions
+
+A deleted bubble keeps its row (`deleted_at`) forever and every later sync of that id gets 410, so no device can bring
+it back. A deleted plugin moves from `plugins` to `plugin_deletions` (migration 0008: name, last hash, stamp, device),
+also kept forever; its versions count as replaced and go with the cleanup.
+
+- `DELETE /v1/plugins/<name>` with `{ stamp }` answers `deleted`, or `older` when the live row has a later stamp.
+- `GET /v1/plugins/deleted` lists them. `GET /v1/plugins` still lists live plugins only, so older clients never see a
+  deleted one. A server without these routes answers 404, and the client then says the server needs updating.
+- An upload over a deletion must carry `revives: <the deletion's stamp>`; without it (older clients, or a client that
+  has not seen the deletion yet) the answer is `older` and nothing changes.
+
 ## Migrations
 
 At startup the server applies the plain SQL files in `server/migrations/` (`0001_init.sql`, ...) in filename order,

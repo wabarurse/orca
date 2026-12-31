@@ -6,7 +6,7 @@ import { writeAtomic } from "../conversations";
 import { withStorageLock } from "../lock";
 import { REQUEST_MAX_BYTES, observe, tick, type Clock } from "./items";
 
-export type Problem = { kind: "unreachable" | "gone" | "server" | "setup"; message: string };
+export type Problem = { kind: "unreachable" | "gone" | "missing" | "server" | "setup"; message: string };
 export const Settings = z.object({ server: z.string(), device: z.string(), name: z.string(), token: z.string(), off: z.array(z.string()), pluginsOff: z.array(z.string()) });
 export type Settings = z.infer<typeof Settings>;
 const ClockFile = z.object({ ms: z.number(), counter: z.number() });
@@ -83,7 +83,7 @@ export async function request(settings: Settings | null, server: string, method:
   try { res = await fetch(`${server.replace(/\/$/, "")}${path}`, { method, headers, body, signal }); }
   catch (error) { return fail({ kind: "unreachable", message: failureText(error, timeoutMs) }); }
   if (res.status === 410) return fail({ kind: "gone", message: `${path} was deleted on the server` });
-  if (!res.ok) return fail({ kind: "server", message: `${method} ${path}: ${res.status} ${(await res.text().catch(() => "")).slice(0, 300)}` });
+  if (!res.ok) return fail({ kind: res.status === 404 ? "missing" : "server", message: `${method} ${path}: ${res.status} ${(await res.text().catch(() => "")).slice(0, 300)}` });
   return ok(res);
 }
 
