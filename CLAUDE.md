@@ -144,7 +144,8 @@ What the core is:
 - Started once: an agent process holds the storage lock `runs/<agent>.holder` while it runs, and a second process
   for the same agent exits with 70. A run record changes only under `runs/<agent>.json.lock`; the launcher adds the
   runner's handle, the agent its own pid, and a process writes only the record whose `run` id it was started with
-  (`updateOwnRun`). A storage lock (`src/config/lock.ts`) whose owner is dead, or that has no readable `owner.json`
+  (`updateOwnRun`). A spawn holds `runs/<agent>.spawning` until the record exists, so `inbox` (which refuses a name
+  that is no agent of the chat) accepts mail for an agent whose worktree is still being made. A storage lock (`src/config/lock.ts`) whose owner is dead, or that has no readable `owner.json`
   (or a leftover `takeover/`, which is renamed away so only one taker proceeds) and is over 5 s old by its folder
   time, is taken over; an `owner.json` that exists but cannot be read counts as held. Limits: a holder stopped for 5 s
   or more between creating the folder and writing its owner (SIGSTOP, sleep) can lose it, and a clock moved back

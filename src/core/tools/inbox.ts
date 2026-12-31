@@ -1,9 +1,30 @@
 import { put } from "../inbox";
 import { imageFile } from "../images";
-import { readRun, running, cleanedBranch } from "../runner/runs";
-import type { Tool } from "./registry";
+import { listConversations } from "../conversations";
+import { agentNames, cleanedBranch, listRuns, readRun, running, spawning } from "../runner/runs";
+import type { Tool, ToolContext } from "./registry";
 
 const ADDRESS = /^(orchestrator|user|[a-z][a-z0-9]*-[\w.-]+)$/;
+
+const NAMES_SHOWN = 5;
+
+async function runningNames(ctx: ToolContext): Promise<string> {
+  const others = (await listRuns(ctx.conversation)).filter(run => run.agent !== "orchestrator" && run.agent !== ctx.agent);
+  const names = (await Promise.all(others.map(async run => await running(run) ? [run.agent] : []))).flat().reverse();
+  if (names.length === 0) return "no other agent is running here";
+  const left = names.length - NAMES_SHOWN;
+  return `running here: ${names.slice(0, NAMES_SHOWN).join(", ")}${left > 0 ? ` and ${left} more` : ""}`;
+}
+
+async function otherChat(ctx: ToolContext, to: string): Promise<string> {
+  if (to === ctx.conversation || !(await listConversations()).some(chat => chat.id === to)) return "";
+  return `; it is another chat: only if the user wants that chat messaged, use orca msg "text" --conversation ${to}`;
+}
+
+async function refuseUnknown(ctx: ToolContext, to: string): Promise<void> {
+  if (await spawning(ctx.conversation, to) || agentNames(ctx.conversation).has(to)) return;
+  throw new Error(`not sent: no agent ${to} in this chat (${await runningNames(ctx)})${await otherChat(ctx, to)}`);
+}
 
 async function notRunning(conversation: string, agent: string): Promise<{ state: string; branch: string } | null> {
   const run = await readRun(conversation, agent);
@@ -15,7 +36,7 @@ async function notRunning(conversation: string, agent: string): Promise<{ state:
 
 export const inbox: Tool = {
   parallel: () => false,
-  spec: { name: "inbox", description: "Send a message. to: \"orchestrator\" (a worker's report: outcome, changed files, checks, failures, decisions needed), \"user\" (shown in the user's chat; use it to show images by id), or an agent id such as worker-fix-login (queued for it; it reads the message after its current tool batch). A message never starts or resumes an agent: use subagent spawn for that. Keep reports within 2000 characters; put long evidence in the notebook and cite the page id.",
+  spec: { name: "inbox", description: "Send a message to another agent of this chat. to: \"orchestrator\" (a worker's report: outcome, changed files, checks, failures, decisions needed), \"user\" (shown in the user's chat; use it to show images by id), or an agent id such as worker-fix-login (queued for it; it reads the message after its current tool batch). A message never starts or resumes an agent: use subagent spawn for that. Keep reports within 2000 characters; put long evidence in the notebook and cite the page id.",
     input_schema: { type: "object", properties: {
       to: { type: "string" },
       text: { type: "string" },
@@ -29,8 +50,10 @@ export const inbox: Tool = {
     if (text.trim().length === 0) throw new Error("text must be non-empty");
     const images = Array.isArray(input.images) ? input.images.filter((id): id is string => typeof id === "string") : [];
     for (const id of images) if (imageFile(ctx.conversation, id) === null) throw new Error(`no image ${id} in this conversation`);
+    const toAgent = to !== "orchestrator" && to !== "user";
+    if (toAgent) await refuseUnknown(ctx, to);
     await put(ctx.conversation, to, ctx.agent, text, { images, delivery: "steer" });
-    const ended = to === "orchestrator" || to === "user" ? null : await notRunning(ctx.conversation, to);
+    const ended = toAgent ? await notRunning(ctx.conversation, to) : null;
     if (ended === null) return `sent to ${to}`;
     return `queued for ${to}, which is not running (${ended.state}): it reads the message only when subagent spawn on its branch ${ended.branch} continues it`;
   },

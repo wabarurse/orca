@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { TraceParent } from "../../api";
 import { parseJson, paths } from "../../config";
 import { writeAtomic } from "../conversations";
-import { lockOwner, ownerAlive, pidAlive, processStart, withStorageLock, type LockOwner } from "../lock";
+import { lockHeld, lockOwner, ownerAlive, pidAlive, processStart, tryStorageLock, withStorageLock, type LockOwner } from "../lock";
 import type { AgentInfo } from "../tools/registry";
 import { z } from "zod";
 import { RoleRecord } from "../roles";
@@ -117,7 +117,7 @@ export function forgetRun(conversation: string, agent: string, still: (current: 
     const current = await readRun(conversation, agent);
     if (current === null || current.agent === "orchestrator" || !await still(current)) return false;
     await appendFile(cleanedPath(conversation), `${agent}\t${current.branch}\n`, { mode: 0o600 });
-    await Promise.all([file(conversation, agent), holderPath(conversation, agent), ...files].map(path => rm(path, { force: true })));
+    await Promise.all([file(conversation, agent), holderPath(conversation, agent), spawningPath(conversation, agent), ...files].map(path => rm(path, { recursive: true, force: true })));
     return true;
   });
 }
@@ -145,6 +145,15 @@ export async function holder(conversation: string, agent: string): Promise<LockO
 
 export async function held(record: RunRecord): Promise<boolean> {
   return live(record) || (active(record) && await holder(record.conversation, record.agent) !== null);
+}
+
+const spawningPath = (conversation: string, agent: string): string => join(paths.runs(conversation), `${agent}.spawning`);
+
+export const spawning = (conversation: string, agent: string): Promise<boolean> => lockHeld(spawningPath(conversation, agent));
+
+export async function whileSpawning<T>(conversation: string, agent: string, action: () => Promise<T>): Promise<T> {
+  const release = await tryStorageLock(spawningPath(conversation, agent), conversation);
+  try { return await action(); } finally { if (release !== null) await release(); }
 }
 
 export const STARTING_GRACE_MS = 30_000;

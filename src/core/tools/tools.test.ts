@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -25,6 +25,7 @@ import { memory } from "./memory";
 import { subagent } from "./subagent";
 import { createConversation, readConversation } from "../conversations";
 import { joinMisc, readBubble } from "../bubbles";
+import { paths } from "../../config";
 import { ensureBuiltinSkills } from "../builtin-skills";
 
 describe("the bash guard", () => {
@@ -501,14 +502,14 @@ describe("the inbox tool", () => {
     return { result, queued: (await pending(conversation, to)).map(row => `${row.message.from}: ${row.message.text}`) };
   }
 
-  test("a message to an agent whose process is alive, to one that started a moment ago, to the orchestrator or to an unknown agent is answered with sent to", async () => {
+  test("a message to an agent whose process is alive, to one that started a moment ago, to the orchestrator or to the user is answered with sent to", async () => {
     const chat = await createConversation(home.path(), "running");
     const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
     try {
       await record(chat.id, "live", { state: "running", pid: child.pid });
       await record(chat.id, "answered", { state: "reported", reported: true, pid: child.pid });
       await record(chat.id, "starting", {});
-      for (const to of ["worker-live", "worker-answered", "worker-starting", "orchestrator", "worker-unknown"])
+      for (const to of ["worker-live", "worker-answered", "worker-starting", "orchestrator", "user"])
         expect([to, await send(chat.id, to)]).toEqual([to, { result: `sent to ${to}`, queued: ["worker-sender: are you there"] }]);
     } finally {
       child.kill();
@@ -540,8 +541,29 @@ describe("the inbox tool", () => {
   test("a message to an agent whose record orca clean removed is queued like one to an ended agent, naming its branch", async () => {
     const chat = await createConversation(home.path(), "cleaned");
     await writeRun({ ...newRun({ conversation: chat.id, agent: "worker-feat-old", role: "worker", bundle: "worker", branch: "feat/old", runner: "plain" }), state: "exited", endedAt: ENDED });
+    const leftover = join(paths.runs(chat.id), "worker-feat-old.spawning");
+    mkdirSync(leftover);
     expect(await forgetRun(chat.id, "worker-feat-old", async () => true, [])).toBe(true);
+    expect(existsSync(leftover)).toBe(false);
     const result = await send(chat.id, "worker-feat-old");
     expect(result.result).toBe("queued for worker-feat-old, which is not running (ended; orca clean removed its old transcript and record): it reads the message only when subagent spawn on its branch feat/old continues it");
+  });
+
+  test("a message to a name that is no agent of this chat is refused with the running agents and another chat's id also with the command for that chat, and no file is written in any chat", async () => {
+    const chat = await createConversation(home.path(), "here"), quiet = await createConversation(home.path(), "quiet"), other = await createConversation(home.path(), "other");
+    for (const [n, branch] of ["a", "b", "c", "d", "e", "fix"].entries()) await record(chat.id, branch, { startedAt: new Date(Date.now() - 10_000 + n).toISOString() });
+    await record(chat.id, "sender", {});
+    await record(chat.id, "gone", { state: "exited", endedAt: ENDED });
+    await record(other.id, "theirs", {});
+    const here = "running here: worker-fix, worker-e, worker-d, worker-c, worker-b and 1 more";
+    const refusals: [string, string, string][] = [
+      [chat.id, "worker-fxi", `not sent: no agent worker-fxi in this chat (${here})`],
+      [quiet.id, "worker-fxi", "not sent: no agent worker-fxi in this chat (no other agent is running here)"],
+      [chat.id, chat.id, `not sent: no agent ${chat.id} in this chat (${here})`],
+      [chat.id, other.id, `not sent: no agent ${other.id} in this chat (${here}); it is another chat: only if the user wants that chat messaged, use orca msg "text" --conversation ${other.id}`],
+      [chat.id, "worker-theirs", `not sent: no agent worker-theirs in this chat (${here})`],
+    ];
+    for (const [from, to, error] of refusals) await expect(send(from, to)).rejects.toThrow(new Error(error));
+    expect([chat, quiet, other].filter(c => existsSync(paths.inboxes(c.id)))).toEqual([]);
   });
 });
