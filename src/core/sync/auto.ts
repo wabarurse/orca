@@ -3,7 +3,7 @@ import { listConversations, readConversation } from "../conversations";
 import { daemonPid, readStatus } from "../daemon/channel";
 import { tryStorageLock, withStorageLock } from "../lock";
 import { listRuns, live } from "../runner/runs";
-import { describeCounts, finishBubbleDeletions, listServerBubbles, observeScope, pendingBubbleDeletions, readManifest, readSettings, retireOldMisc, silent, syncLock, syncOne, syncPluginsOnly, type ScopeResult, type Settings } from "./client";
+import { describeCounts, listServerBubbles, observeScope, readManifest, readSettings, recordedRemovals, retireOldMisc, silent, syncBubbleDeletions, syncLock, syncOne, syncPluginsOnly, type ScopeResult, type Settings } from "./client";
 import { USER_SCOPE } from "./items";
 
 export const IDLE_MS = 5 * 60_000;
@@ -29,7 +29,12 @@ export async function activity(bubble: string): Promise<Activity> {
 
 export const idleEnough = (state: Activity, now: number, first: boolean): boolean => !state.busy && (first || now - state.lastMs >= IDLE_MS);
 
-type Gate = { started: boolean; kept: Set<string>; said: Set<string> };
+type Gate = { started: boolean; kept: Set<string>; bubbles: Set<string>; plugins: Set<string> };
+
+function say(lines: readonly string[], said: ReadonlySet<string>, log: (text: string) => void): Set<string> {
+  for (const line of lines.filter(text => !said.has(text))) log(`sync: ${line}\n`);
+  return new Set(lines);
+}
 
 async function dueScopes(settings: Settings, conversation: string, bubble: string | null, state: Activity, gate: Gate): Promise<string[]> {
   const first = !gate.started;
@@ -53,11 +58,11 @@ function report(result: ScopeResult, gate: Gate, log: (text: string) => void): v
 async function syncDue(settings: Settings, conversation: string, due: readonly string[], gate: Gate, log: (text: string) => void): Promise<Result<null, string>> {
   const retired = await retireOldMisc(settings, TIMEOUT_MS);
   if (!retired.ok) return fail(retired.error.message);
-  const deletions = (await finishBubbleDeletions(settings, silent, 0)).filter(r => r.outcome !== "unchanged" || r.warnings.length > 0);
-  for (const r of deletions.filter(done => done.error === null)) log(`sync ${r.name}: ${[r.outcome, ...r.warnings].join("; ")}\n`);
   const rows = await listServerBubbles(settings, TIMEOUT_MS);
   if (!rows.ok) return fail(`listing bubbles on ${settings.server}: ${rows.error.message}`);
-  for (const scope of due.filter(id => !deletions.some(r => r.scope === id))) {
+  const { results, warnings } = await syncBubbleDeletions(settings, rows.data, { progress: silent, waitMs: 0, auto: true });
+  gate.bubbles = say([...results.filter(r => r.outcome === "deleted").map(r => `bubble ${r.name}: deleted on the server`), ...results.flatMap(r => r.warnings), ...warnings], gate.bubbles, log);
+  for (const scope of due.filter(id => !results.some(r => r.scope === id && r.outcome !== "unchanged"))) {
     const release = await tryStorageLock(syncLock(scope), conversation);
     if (release === null) continue;
     try {
@@ -66,7 +71,7 @@ async function syncDue(settings: Settings, conversation: string, due: readonly s
       report(result, gate, log);
     } finally { await release(); }
   }
-  const undone = deletions.find(r => r.error !== null)?.error ?? null;
+  const undone = results.find(r => r.error !== null)?.error ?? null;
   return undone === null ? ok(null) : fail(undone);
 }
 
@@ -77,18 +82,17 @@ async function autoOnce(gate: Gate, conversation: string, log: (text: string) =>
   const state = bubble === null ? { busy: false, lastMs: 0 } : await activity(bubble);
   const due = await dueScopes(settings, conversation, bubble, state, gate);
   gate.started = gate.started || !state.busy;
-  if (due.length === 0 && Object.keys(await pendingBubbleDeletions()).length === 0) return ok(null);
+  if (due.length === 0 && Object.keys(await recordedRemovals()).length === 0) return ok(null);
   const synced = await syncDue(settings, conversation, due, gate, log);
   if (!synced.ok) return synced;
   const staged = await withStorageLock(syncLock("plugins"), () => syncPluginsOnly(settings, TIMEOUT_MS, silent));
   if (!staged.ok) return fail(staged.error.message);
-  for (const line of staged.data.filter(text => !gate.said.has(text))) log(`sync: ${line}\n`);
-  gate.said = new Set(staged.data);
+  gate.plugins = say(staged.data, gate.plugins, log);
   return ok(null);
 }
 
 export function autoSync(conversation: string, log: (text: string) => void): () => Promise<void> {
-  const gate: Gate = { started: false, kept: new Set(), said: new Set() };
+  const gate: Gate = { started: false, kept: new Set(), bubbles: new Set(), plugins: new Set() };
   let next = 0, backoff = CHECK_MS, running = false;
   return async () => {
     if (running || Date.now() < next) return;

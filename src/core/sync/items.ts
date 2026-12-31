@@ -26,9 +26,10 @@ export const Item = z.object({
 });
 export type Item = z.infer<typeof Item>;
 
-export const BubbleRow = z.object({ id: z.string().regex(SCOPE), name: z.string(), rev: z.number(), deleted: z.boolean() });
+export const BubbleRow = z.object({ id: z.string().regex(SCOPE), name: z.string(), rev: z.number(), deleted: z.boolean(), stamp: z.string().regex(STAMP).nullable().optional() });
 export type BubbleRow = z.infer<typeof BubbleRow>;
-export const SyncRequest = z.object({ cursor: z.number().int().min(0), changes: z.array(Item).max(MAX_CHANGES) });
+export const BUBBLE_DELETED = "bubble:deleted";
+export const SyncRequest = z.object({ cursor: z.number().int().min(0), changes: z.array(Item).max(MAX_CHANGES), restores: z.string().regex(STAMP).nullable().default(null) });
 export type SyncRequest = z.infer<typeof SyncRequest>;
 export const SyncResponse = z.object({ rev: z.number(), changes: z.array(Item), accepted: z.array(z.string()), rejected: z.array(z.string()), more: z.boolean(), full: z.boolean() });
 export type SyncResponse = z.infer<typeof SyncResponse>;

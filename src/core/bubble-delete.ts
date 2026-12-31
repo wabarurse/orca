@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { errorMessage, fail, ok, paths, type Result } from "../config";
 import {
-  behavior, clearDeletion, isMisc, leavingChats, markDeletingIn, listBubbles, listPages, memoryNodes, readBubble, readDeletion, removeUnusedBubble, writeDeletion, type Bubble,
+  behavior, clearDeletion, isMisc, leavingChats, markDeletingIn, listBubbles, listPages, memoryNodes, readBubble, readDeletion, writeDeletion, type Bubble,
 } from "./bubbles";
 import { regenerable } from "./clean-agents";
 import { outlastRefusal, pacer, realClock, type Clock } from "./guard/pace";
@@ -12,7 +12,7 @@ import { removeConversation } from "./lifecycle";
 import { lockHeld, tryStorageLock } from "./lock";
 import { wasRefused } from "./runner/refusal";
 import { listRuns, live } from "./runner/runs";
-import { readSettings, removeEverywhere } from "./sync/client";
+import { readSettings, removeBubbleHere } from "./sync/client";
 
 export type TreeCheck = { dirty: string[]; unchecked: number; ignored: number };
 export type SyncReach = "none" | "off" | "everywhere";
@@ -128,13 +128,6 @@ async function finish(bubble: Bubble, chats: readonly string[], left: string[], 
   const turns = chats.map(id => ({ id, ready: pace() }));
   const problems = (await mapLimit(turns, LIMIT.removals, async turn => { await turn.ready; return removeChat(turn.id, removing); })).filter(problem => problem !== null);
   if (problems.length > 0) return fail(unfinished(problems, chats.length));
-  const reach = await syncReach(bubble.id);
-  const here = (): Promise<Result<string | null>> => removeHere(bubble);
-  const removed = reach === "everywhere" ? await removeEverywhere(bubble.id, bubble.name, here) : await here();
-  return removed.ok ? ok({ chats: chats.length, left, notes: removing.notes, warning: removed.data }) : removed;
-}
-
-async function removeHere(bubble: Bubble): Promise<Result<string | null>> {
-  const removed = await removeUnusedBubble(bubble.id).catch((error: unknown) => fail(errorMessage(error)));
-  return removed.ok ? ok(null) : removed;
+  const removed = await removeBubbleHere(bubble, "synced").catch((error: unknown) => fail(errorMessage(error)));
+  return removed.ok ? ok({ chats: chats.length, left, notes: removing.notes, warning: null }) : removed;
 }

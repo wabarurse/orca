@@ -27,7 +27,7 @@ export const USAGE = `orca [start] [folder]            open the TUI for a folder
   orca bubble <name|id> --dir <folder>  set a bubble's home folder (chats there see it first)
   ${BUBBLE_MERGE_USAGE}  merge memory, notebook, behavior, chats, plugins; keep <from> as a backup
   ${BUBBLE_RENAME_USAGE}  rename a bubble (no other bubble may have the name)
-  orca bubble remove <name|id> [--here | --everywhere]  delete a bubble no chat uses; with sync on also from the server and other devices (--here: only this device; --everywhere: also when its sync is off)
+  orca bubble remove <name|id> [--here]  delete a bubble no chat uses from this device (a copy stays in sync/backups/bubbles); the next sync also deletes it on the other devices (--here: only this one)
   orca bubble join <name|id> [--conversation id]  link a chat to a bubble (e.g. one pulled by orca sync); sets its home folder if it has none
   ${SYNC_USAGE}
   orca daemon stop [--conversation id]  shut down the chat's orchestrator daemon (to load changed plugins use orca reload instead)
@@ -66,7 +66,7 @@ const GUIDANCE = `How to use it as an agent:
 - Change state; only when the user asks: model/effort/fast/accounts/mux/notifications with an argument, compact, stop,
   clear-chat, msg, rename, traces migrate, bubble, bubble rename, bubble merge, bubble join, sync, sync off/on, sync plugins off/on, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
   --set/--unset, mcp login/logout, prompt add. A running TUI shows a changed model, effort or account within a few seconds.
-- Never without an explicit request, and never on your own conversation: delete, bubble remove (and --everywhere), sync setup/logout, sync apps revoke, daemon stop, kill, clean (without --preview),
+- Never without an explicit request, and never on your own conversation: delete, bubble remove, sync setup/logout, sync apps revoke, daemon stop, kill, clean (without --preview),
   pull, login, logout (orca reload is the exception above: use it, not daemon stop, to load plugins). They end agents, remove data, replace the binary or change sign-in.
 - orca login gemini <name> saves a Google account label. Select it with
   orca accounts gemini:<name>. orca model lists its available models.

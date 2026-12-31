@@ -1,25 +1,27 @@
 import { z } from "zod";
-import { fail, ok, type Result } from "../../config";
+import { fail, ok, paths, type Result } from "../../config";
 import { listConversations } from "../conversations";
-import { describeOwner, lockOwner, tryStorageLock } from "../lock";
-import { forgetRetiredMisc, leavingChats, listBubbles, miscBubble, readBubble, removeBubbleShared, removeUnusedBubble, retiredMisc } from "../bubbles";
+import { tryStorageLock } from "../lock";
+import { forgetRetiredMisc, leavingChats, listBubbles, miscBubble, readBubble, retiredMisc, setBubbleAside } from "../bubbles";
 import { saveBackup, type Saved } from "./backup";
-import { forgetBubbleDeletion, pendingBubbleDeletions, recordBubbleDeletion } from "./bubble-deletions";
-import { scopeLabel, silent, type Counts, type Progress, type ScopeResult } from "./events";
-import { AddedApp, App, BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Me, Proof, Registered, REQUEST_MAX_BYTES, SCOPE, SyncResponse, tokenProof, tokenSha256, USER_SCOPE, wins, type Item } from "./items";
+import { syncBubbleDeletions } from "./bubble-deletions";
+import { blank, failed, scopeLabel, type Counts, type Progress, type ScopeResult } from "./events";
+import { AddedApp, App, BATCH_BYTES, BubbleRow, ITEM_MAX_BYTES, MAX_CHANGES, Me, Proof, Registered, REQUEST_MAX_BYTES, SCOPE, SyncResponse, laterStamp, tokenProof, tokenSha256, USER_SCOPE, wins, type Item } from "./items";
 import { applyItems, localItems, syncsKey, type LocalItem } from "./local";
 import { loadManifest, removeManifest, saveManifest, stampPending, type Known, type Manifest } from "./manifest";
 import { syncPlugins, type PluginOutcome } from "./plugins";
-import { call, formatDuration, readSettings, saveSettings, settingsFile, syncLock, type Problem, type Settings } from "./transport";
+import { underSyncLock } from "./scope-lock";
+import { call, readSettings, saveSettings, settingsFile, syncLock, type Problem, type Settings } from "./transport";
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 
 export { readSettings, saveSettings, serverProblem, syncLock, type Problem, type Settings } from "./transport";
 export { readManifest } from "./manifest";
-export { cloneStaged, confirmDeletions, markInstalled, removeDeleted, syncPluginsOnly, type PendingPlugin } from "./plugins";
-export { keepRemoved, type PendingRemoval } from "./plugin-deletions";
-export { syncSwitched } from "./plugin-state";
-export { pendingBubbleDeletions } from "./bubble-deletions";
+export { cloneStaged, markInstalled, syncPluginsOnly, type PendingPlugin } from "./plugins";
+export { deletedPlugins, syncSwitched } from "./plugin-state";
+export { recordedRemovals, removeBubbleHere, resumeBubble, syncBubbleDeletions } from "./bubble-deletions";
+export { LOCK_WAIT_MS, underSyncLock } from "./scope-lock";
 export { silent, type Counts, type Progress, type ScopeResult, type SyncEvent } from "./events";
 export type SyncReport = PluginOutcome & { scopes: ScopeResult[] };
 
@@ -81,28 +83,19 @@ const KINDS: [string, (key: string) => boolean][] = [
 ];
 const kindOf = (key: string): string => KINDS.find(([, test]) => test(key))?.[0] ?? "item";
 const count = (counts: Counts, key: string): void => { const kind = kindOf(key); counts[kind] = (counts[kind] ?? 0) + 1; };
-const blank = (scope: string, name: string): ScopeResult => ({ scope, name, outcome: "unchanged", pushed: {}, pulled: {}, warnings: [], error: null });
-const failed = (result: ScopeResult, error: string): ScopeResult => ({ ...result, outcome: "failed", error });
 
-async function dropDeleted(scope: string, name: string): Promise<ScopeResult> {
+async function dropDeleted(scope: string, name: string, canRevive: boolean): Promise<ScopeResult> {
   const result: ScopeResult = { ...blank(scope, name), outcome: "removed" };
-  if (scope === USER_SCOPE || await readBubble(scope) === null) { await removeManifest(scope); return { ...result, outcome: "unchanged" }; }
   const chats = [...new Set([...(await listConversations()).filter(c => c.bubble === scope).map(c => c.id), ...await leavingChats(scope)])];
   if (chats.length > 0) {
-    await saveManifest(scope, { ...(await loadManifest(scope)).manifest, checkedAt: Date.now() });
-    return { ...result, outcome: "kept", warnings: [`${name} was deleted on another device, but chats here still use it (${chats.join(", ")}), so it stays on this device only and no longer syncs; it goes at the next sync after its last chat is deleted (orca sync off ${scope} keeps it for good)`] };
+    const why = `${name} was deleted on another device, but chats here still use it (${chats.join(", ")}), so it stays here${canRevive ? "; a later edit to it brings it back everywhere" : ""}`;
+    return { ...result, outcome: "kept", warnings: [why] };
   }
-  const data = await removeBubbleShared(scope);
+  const aside = await setBubbleAside(scope, "stay");
+  if (!aside.ok) return failed(result, `${name} was deleted on another device, but ${aside.error}`);
   await removeManifest(scope);
-  return data === null ? result : { ...result, warnings: [`${name}: plugin data of this bubble is not on the server and was kept in ${data}`] };
-}
-
-async function removedHere(scope: string, name: string, manifest: Manifest): Promise<ScopeResult | null> {
-  if (scope === USER_SCOPE || manifest.cursor === 0 || await readBubble(scope) !== null) return null;
-  await removeManifest(scope);
-  const current = await readSettings();
-  if (current !== null && !current.off.includes(scope)) await saveSettings({ ...current, off: [...current.off, scope] });
-  return { ...blank(scope, name), warnings: [`${name} was removed on this device only; it stays on the server (orca sync on ${scope} pulls it back, orca bubble remove ${scope} --everywhere deletes it)`] };
+  const data = paths.bubbleData(scope), copy = `${name} was deleted on another device and removed here; a copy is in ${aside.data}`;
+  return { ...result, warnings: existsSync(data) ? [copy, `${name}: plugin data of this bubble is not on the server and was kept in ${data}`] : [copy] };
 }
 
 const problem = (message: string): Problem => ({ kind: "setup", message });
@@ -147,7 +140,7 @@ async function baseline(settings: Settings, scope: string, timeoutMs: number, re
 
 type Run = {
   settings: Settings; scope: string; timeoutMs: number; result: ScopeResult; manifest: Manifest; local: Map<string, LocalItem>;
-  queue: string[]; tried: Map<string, string>; seen: Set<string>; resync: boolean; progress: Progress;
+  queue: string[]; tried: Map<string, string>; seen: Set<string>; resync: boolean; restores: string | null; progress: Progress;
 };
 
 const folderGone = async (scope: string, manifest: Manifest): Promise<boolean> => scope !== USER_SCOPE && manifest.cursor > 0 && await readBubble(scope) === null;
@@ -203,6 +196,10 @@ function recordPush(run: Run, batch: readonly Item[], reply: SyncResponse): void
 async function receive(run: Run, incoming: readonly Item[]): Promise<Result<null, string>> {
   for (const item of incoming) run.seen.add(item.key);
   await observe(run);
+  for (const { key, stamp, hash, deleted } of incoming.filter(item => run.manifest.pending[item.key]?.stamp === item.stamp)) {
+    run.manifest.items[key] = { hash, stamp, deleted };
+    delete run.manifest.pending[key];
+  }
   const winners = incoming.filter(item => syncsKey(run.scope, item.key) && wins(item, run.manifest.pending[item.key] ?? run.manifest.items[item.key] ?? null));
   const applied = await applyItems(run.scope, winners);
   run.result.warnings.push(...applied.warnings);
@@ -219,11 +216,14 @@ function batchWhat(run: Run, size: number): string {
   return size > 0 ? `pushing ${size} change${size === 1 ? "" : "s"} of ${label} to ${run.settings.server}` : `pulling ${label} from ${run.settings.server}`;
 }
 
+const othersStamp = (settings: Settings, batch: readonly Item[]): string | null =>
+  batch.filter(item => !item.stamp.endsWith(settings.device)).reduce<string | null>((latest, item) => laterStamp(latest, item.stamp), null);
+
 async function exchange(run: Run): Promise<Result<null, Problem>> {
   let more = true, cursor = run.manifest.cursor;
   while (run.queue.length > 0 || more) {
     const batch = await takeBatch(run);
-    const res = await call(run.settings, run.settings.server, "POST", `/v1/bubbles/${run.scope}/sync`, { cursor, changes: batch }, SyncResponse, run.timeoutMs);
+    const res = await call(run.settings, run.settings.server, "POST", `/v1/bubbles/${run.scope}/sync`, { cursor, changes: batch, restores: run.restores ?? othersStamp(run.settings, batch) }, SyncResponse, run.timeoutMs);
     if (!res.ok) return fail(during(batchWhat(run, batch.length), res.error));
     recordPush(run, batch, res.data);
     if (res.data.full && !run.resync) { run.resync = true; cursor = 0; more = true; continue; }
@@ -257,7 +257,10 @@ async function firstContact(settings: Settings, scope: string, server: BubbleRow
 
 const moved = (result: ScopeResult): boolean => Object.keys(result.pushed).length + Object.keys(result.pulled).length > 0;
 
-async function settle(run: Run, server: BubbleRow | null, name: string): Promise<ScopeResult> {
+const stopped = (result: ScopeResult, error: Problem): ScopeResult => error.kind === "gone"
+  ? { ...result, warnings: [...result.warnings, `${result.name} was deleted on another device just now; the next sync handles it`] } : failed(result, error.message);
+
+async function settle(run: Run, server: BubbleRow | null): Promise<ScopeResult> {
   const { scope, result } = run;
   const remoteSame = server === null ? run.local.size === 0 && run.manifest.cursor === 0 : server.rev === run.manifest.cursor;
   if (run.queue.length === 0 && remoteSame) {
@@ -265,27 +268,58 @@ async function settle(run: Run, server: BubbleRow | null, name: string): Promise
     return { ...result, outcome: moved(result) ? "synced" : "unchanged" };
   }
   const done = await exchange(run);
-  if (!done.ok) return done.error.kind === "gone" ? dropDeleted(scope, name) : failed(result, done.error.message);
+  if (!done.ok) return stopped(result, done.error);
   if (run.resync) await finishResync(run);
   await saveManifest(scope, { ...run.manifest, syncedAt: Date.now(), checkedAt: Date.now() });
   return { ...result, outcome: moved(result) ? "synced" : "unchanged" };
 }
 
+const LOCAL_KEYS = new Set(["meta:remote"]);
+
+function lastEdit(manifest: Manifest): string | null {
+  return Object.entries(manifest.pending).filter(([key]) => !LOCAL_KEYS.has(key)).reduce<string | null>((latest, [, entry]) => laterStamp(latest, entry.stamp), null);
+}
+
+function wholeCopy(manifest: Manifest, local: readonly LocalItem[]): Manifest {
+  const present = new Set(local.map(item => item.key)), items: Manifest["items"] = {}, pending = { ...manifest.pending };
+  for (const [key, entry] of Object.entries(manifest.items)) {
+    if (!entry.deleted && present.has(key) && pending[key] === undefined) pending[key] = entry;
+    else items[key] = entry;
+  }
+  return { ...manifest, cursor: 0, items, pending };
+}
+
+async function syncDeleted(run: Run, server: BubbleRow): Promise<ScopeResult> {
+  const { scope, result, settings } = run;
+  if (await readBubble(scope) === null) { await removeManifest(scope); return result; }
+  const local = await localItems(scope), observed = stampPending(run.manifest, scope, local, settings.device, Date.now()), edit = lastEdit(observed);
+  if (edit === null || typeof server.stamp !== "string" || edit <= server.stamp) {
+    const dropped = await dropDeleted(scope, result.name, server.stamp !== undefined);
+    if (dropped.outcome === "kept") await saveManifest(scope, { ...observed, checkedAt: Date.now() });
+    return dropped;
+  }
+  run.manifest = wholeCopy(observed, local);
+  run.restores = edit;
+  result.warnings.push(`${result.name} was deleted on another device, but it was edited here after that, so it is back everywhere`);
+  await observe(run);
+  return settle(run, server);
+}
+
 async function syncScope(settings: Settings, scope: string, server: BubbleRow | null, timeoutMs: number, progress: Progress): Promise<ScopeResult> {
   const name = await scopeName(scope, server), result = blank(scope, name);
   progress({ kind: "scope.start", scope, name });
-  if (server?.deleted === true) return dropDeleted(scope, name);
   const loaded = await loadManifest(scope);
-  const removed = await removedHere(scope, name, loaded.manifest);
-  if (removed !== null) return removed;
+  const run: Run = { settings, scope, timeoutMs, result, manifest: loaded.manifest, local: new Map(), queue: [], tried: new Map(), seen: new Set(), resync: false, restores: null, progress };
+  if (server?.deleted === true) return syncDeleted(run, server);
+  if (await folderGone(scope, loaded.manifest)) return result;
   if (loaded.corrupt) result.warnings.push(`${name}: the sync record was unreadable and was set aside; syncing as a first sync`);
   const pull = Math.max(0, (server?.rev ?? 0) - loaded.manifest.cursor);
   const first = await firstContact(settings, scope, server, timeoutMs, result, loaded.manifest, progress);
-  if (!first.ok) return first.error.kind === "gone" ? dropDeleted(scope, name) : failed(result, first.error.message);
-  const run: Run = { settings, scope, timeoutMs, result, manifest: first.data, local: new Map(), queue: [], tried: new Map(), seen: new Set(), resync: false, progress };
+  if (!first.ok) return stopped(result, first.error);
+  run.manifest = first.data;
   await observe(run);
   progress({ kind: "scope.plan", scope, name, push: run.queue.length, pull });
-  return settle(run, server, name);
+  return settle(run, server);
 }
 
 export async function listServerBubbles(settings: Settings, timeoutMs: number): Promise<Result<BubbleRow[], Problem>> {
@@ -320,34 +354,12 @@ export async function syncOne(settings: Settings, scope: string, rows: readonly 
   return result;
 }
 
-export const LOCK_WAIT_MS = 120_000, LIST_TIMEOUT_MS = 30_000;
-
-export async function underSyncLock<T>(scope: string, what: string, progress: Progress, waitMs: number, action: () => Promise<T>): Promise<Result<T, string>> {
-  const path = syncLock(scope), started = Date.now();
-  let told = false;
-  for (;;) {
-    const release = await tryStorageLock(path, null);
-    if (release !== null) { try { return ok(await action()); } finally { await release(); } }
-    const owner = describeOwner(await lockOwner(path));
-    if (Date.now() - started >= waitMs) return fail(`${what}: another sync (${owner}) still holds ${path} after ${formatDuration(waitMs)}`);
-    if (!told) progress({ kind: "wait", text: `${what}: waiting for another sync to finish (${owner})` });
-    told = true;
-    await Bun.sleep(200);
-  }
-}
+export const LIST_TIMEOUT_MS = 30_000;
 
 async function lockedScope(settings: Settings, scope: string, rows: readonly BubbleRow[], timeoutMs: number, progress: Progress, waitMs: number): Promise<ScopeResult> {
   const done = await underSyncLock(scope, `syncing ${scope}`, progress, waitMs, () => syncOne(settings, scope, rows, timeoutMs, progress));
   if (done.ok) return done.data;
   const result = failed(blank(scope, await scopeName(scope, rows.find(row => row.id === scope) ?? null)), done.error);
-  progress({ kind: "scope.done", result });
-  return result;
-}
-
-async function dropRemote(row: BubbleRow, progress: Progress, waitMs: number): Promise<ScopeResult> {
-  progress({ kind: "scope.start", scope: row.id, name: row.name });
-  const done = await underSyncLock(row.id, `removing ${row.name}`, progress, waitMs, () => dropDeleted(row.id, row.name));
-  const result = done.ok ? done.data : failed(blank(row.id, row.name), done.error);
   progress({ kind: "scope.done", result });
   return result;
 }
@@ -367,66 +379,18 @@ export async function syncAll(settings: Settings, timeoutMs: number, progress: P
   progress({ kind: "connect", server: settings.server, device: settings.name });
   const retired = await retireOldMisc(settings, Math.min(timeoutMs, LIST_TIMEOUT_MS));
   if (!retired.ok) return retired;
-  const results = await finishBubbleDeletions(settings, progress, waitMs);
   const rows = await listServerBubbles(settings, Math.min(timeoutMs, LIST_TIMEOUT_MS));
   if (!rows.ok) return fail(during(`listing bubbles on ${settings.server}`, rows.error));
+  const deletions = await syncBubbleDeletions(settings, rows.data, { progress, waitMs, auto: false }), results = [...deletions.results];
+  const settled = new Set(results.filter(r => r.outcome !== "unchanged").map(r => r.scope));
   const scopes = [...new Set([USER_SCOPE, ...(await listBubbles()).map(b => b.id), ...rows.data.filter(r => !r.deleted).map(r => r.id)])]
-    .filter(scope => SCOPE.test(scope) && !settings.off.includes(scope) && !results.some(r => r.scope === scope && r.outcome === "failed"));
+    .filter(scope => SCOPE.test(scope) && !settings.off.includes(scope) && !settled.has(scope));
   for (const scope of scopes) results.push(await lockedScope(settings, scope, rows.data, timeoutMs, progress, waitMs));
-  for (const row of rows.data.filter(r => r.deleted && !settings.off.includes(r.id))) {
-    if (await readBubble(row.id) !== null) results.push(await dropRemote(row, progress, waitMs));
-  }
   const plugins = await underSyncLock("plugins", "syncing plugins", progress, waitMs, () => syncPlugins(settings, timeoutMs, progress, false));
   if (!plugins.ok) return fail(problem(plugins.error));
   if (!plugins.data.ok) return plugins.data;
-  return ok({ scopes: results, ...plugins.data.data });
-}
-
-export async function deleteEverywhere(id: string): Promise<Result<null, Problem>> {
-  const settings = await readSettings();
-  if (settings === null) return fail({ kind: "setup", message: "sync is not set up on this device (orca sync setup <url>)" });
-  const done = await call(settings, settings.server, "DELETE", `/v1/bubbles/${id}`, null, z.unknown(), 30_000);
-  if (!done.ok && done.error.kind !== "gone") return done;
-  await removeManifest(id);
-  await forgetBubbleDeletion(id);
-  return ok(null);
-}
-
-export async function removeEverywhere(id: string, name: string, removeHere: () => Promise<Result<unknown>>): Promise<Result<string | null>> {
-  const done = await underSyncLock(id, `deleting ${name}`, silent, LOCK_WAIT_MS, async (): Promise<Result<string | null>> => {
-    await recordBubbleDeletion(id, name);
-    const removed = await removeHere();
-    if (!removed.ok) { await forgetBubbleDeletion(id); return removed; }
-    const remote = await deleteEverywhere(id);
-    return ok(remote.ok ? null : `still on the sync server (${remote.error.message}); the next orca sync deletes it there, or retry with: orca bubble remove ${id} --everywhere`);
-  });
-  return done.ok ? done.data : done;
-}
-
-export async function resumeBubble(id: string): Promise<void> {
-  await forgetBubbleDeletion(id);
-  if (id !== USER_SCOPE && await readBubble(id) === null) await removeManifest(id);
-}
-
-async function finishBubbleDeletion(id: string, name: string): Promise<ScopeResult> {
-  const result = blank(id, name);
-  if ((await pendingBubbleDeletions())[id] === undefined) return result;
-  const here = await readBubble(id) === null ? ok(null) : await removeUnusedBubble(id);
-  if (!here.ok) { await forgetBubbleDeletion(id); return { ...result, warnings: [`${name} was not deleted: ${here.error}`] }; }
-  const remote = await deleteEverywhere(id);
-  return remote.ok ? { ...result, outcome: "deleted" } : failed(result, `deleting ${name} on the server: ${remote.error.message}`);
-}
-
-export async function finishBubbleDeletions(settings: Settings, progress: Progress, waitMs: number): Promise<ScopeResult[]> {
-  const results: ScopeResult[] = [];
-  for (const [id, { name }] of Object.entries(await pendingBubbleDeletions())) {
-    progress({ kind: "step", text: `deleting bubble ${name} on ${settings.server}` });
-    const done = await underSyncLock(id, `deleting ${name}`, progress, waitMs, () => finishBubbleDeletion(id, name));
-    const result = done.ok ? done.data : failed(blank(id, name), done.error);
-    if (result.outcome !== "unchanged") progress({ kind: "scope.done", result });
-    results.push(result);
-  }
-  return results;
+  const { data } = plugins.data;
+  return ok({ ...data, scopes: results, warnings: [...deletions.warnings, ...data.warnings] });
 }
 
 export async function connectedApps(settings: Settings): Promise<Result<App[], Problem>> {

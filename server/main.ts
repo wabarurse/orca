@@ -5,7 +5,7 @@ import { fail, ok, parseJson, type Result } from "../src/config/result";
 import { BLOB, BUNDLE_LIST_MAX_BYTES, DeletePlugin, MISC_ID, PLUGIN, PLUGIN_HASH, ProofRequest, PutPlugin, Register, REQUEST_MAX_BYTES, SCOPE, SyncRequest } from "../src/core/sync/items";
 import { s3Blobs, type BlobStore } from "./blobs";
 import {
-  addBlob, authenticate, cleanup, deviceProof, deleteBubble, deletePlugin, findBlob, listBubbles, listDevices, listPluginDeletions, listPlugins, migrate, pluginFiles, putPlugin, register, revokeDevice, syncBubble, type Db, type Device,
+  addBlob, authenticate, cleanup, deviceProof, deleteBubbleNow, deletePlugin, findBlob, listBubbles, listDevices, listPluginDeletions, listPlugins, migrate, pluginFiles, putPlugin, register, revokeDevice, syncBubble, type Db, type Device,
 } from "./db";
 import { clientAddress, limiter, readBounded, UNIX_PEER, type Limiter } from "./limits";
 
@@ -70,14 +70,14 @@ const syncRoute: Route = async (ctx, { req, device, id, parts }) => {
   if (!SCOPE.test(id) || parts[3] !== "sync") return problem(404, "no such route");
   const input = await body(req, SyncRequest, REQUEST_MAX_BYTES);
   if (!input.ok) return input.error;
-  const done = await syncBubble(ctx.sql, id, device, input.data.cursor, input.data.changes);
+  const done = await syncBubble(ctx.sql, id, device, input.data.cursor, input.data.changes, input.data.restores);
   return done.ok ? json(done.data) : problem(410, `${id} was deleted`);
 };
 
-const deleteRoute: Route = async (ctx, { id }) => {
+const deleteRoute: Route = async (ctx, { device, id }) => {
   if (!SCOPE.test(id)) return problem(400, "invalid bubble id");
   if (id === MISC_ID) return problem(400, "misc is shared by every device and the MCP connector and cannot be deleted");
-  await deleteBubble(ctx.sql, id);
+  await deleteBubbleNow(ctx.sql, id, device);
   return json({ ok: true });
 };
 

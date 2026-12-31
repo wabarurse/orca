@@ -3,20 +3,19 @@ import { readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, loadConfig, ok, paths, type Result } from "../../config";
-import { withStorageLock } from "../lock";
 import type { Repo } from "../host/manifest";
 import { pluginHash } from "../plugins/loader";
 import { type BundleFile, type PluginDeletion, PluginRow, PutPluginReply, bundleHash } from "./items";
 import { cloneRepos } from "./repos";
-import { silent, type Progress } from "./events";
-import { localCopyFate, pushDeletions, readDeletions, removalOf, removePlugin, sendDeletion, type PendingRemoval, type ServerDeletions } from "./plugin-deletions";
-import { changeKnown, pluginsFolder, readKnown, saveKnown, synced, type KnownPlugin, type KnownPlugins, type PluginsFolder } from "./plugin-state";
+import type { Progress } from "./events";
+import { localCopyFate, readDeletions, removeDeleted, syncDeletions, type RemovedPlugin, type ServerDeletions } from "./plugin-deletions";
+import { changeKnown, pluginNames, readKnown, saveKnown, synced, type KnownPlugin, type KnownPlugins } from "./plugin-state";
 import { LIST_MS, STALL_MS, TRANSFER_MS, countedStream, inPool, manifestRepos, meter, stageBundle, type Meter } from "./stage";
-import { call, readParsed, request, stallWatch, stamps, syncDir, syncLock, writeJson, type Problem, type Settings } from "./transport";
+import { call, readParsed, request, stallWatch, stamps, syncDir, writeJson, type Problem, type Settings } from "./transport";
 
 export { manifestRepos, stagingDir } from "./stage";
 export type PendingPlugin = { name: string; hash: string; stamp: string; from: string; isNew: boolean; folder: string; size: number; repos: Repo[]; files: string[] };
-export type PluginOutcome = { plugins: PendingPlugin[]; uploaded: string[]; removals: PendingRemoval[]; deleted: string[]; waiting: string[]; warnings: string[] };
+export type PluginOutcome = { plugins: PendingPlugin[]; uploaded: string[]; removed: RemovedPlugin[]; deleted: string[]; warnings: string[] };
 type Outcome = PluginOutcome;
 type Bundle = { files: BundleFile[]; local: Map<string, string>; editedMs: number };
 
@@ -102,7 +101,7 @@ async function upload(up: Upload): Promise<Result<"stored" | "older", Problem>> 
 }
 
 type Round = {
-  settings: Settings; rows: PluginRow[]; known: KnownPlugins; server: ServerDeletions; out: Outcome; approved: string[]; overtaken: Set<string>; progress: Progress;
+  settings: Settings; rows: PluginRow[]; known: KnownPlugins; server: ServerDeletions; out: Outcome; approved: string[]; overtaken: Set<string>; absent: Set<string>; startedMs: number; progress: Progress;
 };
 type Local = { name: string; dir: string; hash: string; bundle: Bundle };
 
@@ -122,11 +121,11 @@ async function pushOne(round: Round, local: Local, revives: string | null): Prom
 const isApproved = async (round: Round, local: Local): Promise<boolean> => round.approved.includes(`${local.name}@${await pluginHash(local.dir)}`);
 
 async function pushDeletedElsewhere(round: Round, local: Local, deletion: PluginDeletion): Promise<Problem | null> {
-  const entry = round.known[local.name], copy = { name: local.name, hash: local.hash, editedMs: local.bundle.editedMs, approved: await isApproved(round, local) };
-  switch (localCopyFate(copy, entry, deletion)) {
-    case "skip": return null;
+  const copy = { name: local.name, hash: local.hash, editedMs: local.bundle.editedMs, approved: await isApproved(round, local) };
+  switch (localCopyFate(copy, round.known[local.name], deletion)) {
+    case "leave": return null;
     case "push": return pushOne(round, local, deletion.stamp);
-    case "remove": round.out.removals.push(removalOf(copy, entry, deletion)); return null;
+    case "remove": await removeDeleted(round, local.name, deletion); return null;
   }
 }
 
@@ -136,14 +135,18 @@ async function pushLocal(round: Round, local: Local): Promise<Problem | null> {
   const deletion = row === undefined && round.server.state === "read" ? round.server.list.find(d => d.name === name) : undefined;
   if (deletion !== undefined) return pushDeletedElsewhere(round, local, deletion);
   const entry = round.known[name];
-  if (entry !== undefined && entry.missingSince !== null) round.known[name] = { ...entry, missingSince: null };
-  if (entry !== undefined && entry.state !== "gone" && entry.hash === hash) return null;
+  if (entry?.state === "synced" && entry.hash === hash) return null;
   return await isApproved(round, local) ? pushOne(round, local, null) : null;
 }
 
-async function pushInstalled(round: Round, folder: PluginsFolder | null): Promise<Result<Map<string, string>, Problem>> {
+function noteSeen(round: Round, name: string): void {
+  const entry = round.known[name], row = round.rows.find(r => r.name === name);
+  if (entry?.state === "synced") round.known[name] = { ...entry, seenAt: round.startedMs, seenStamp: row?.stamp ?? entry.seenStamp };
+}
+
+async function pushInstalled(round: Round): Promise<Result<Map<string, string>, Problem>> {
   const installed = new Map<string, string>();
-  for (const name of [...folder?.names ?? []].filter(n => !round.settings.pluginsOff.includes(n))) {
+  for (const name of (await pluginNames() ?? []).filter(n => !round.settings.pluginsOff.includes(n))) {
     const dir = join(paths.plugins, name);
     if (!(await stat(dir).then(s => s.isDirectory(), () => false))) continue;
     round.progress({ kind: "step", text: `reading plugin ${name}` });
@@ -152,40 +155,42 @@ async function pushInstalled(round: Round, folder: PluginsFolder | null): Promis
     const hash = bundleHash(bundle.files);
     installed.set(name, hash);
     const stopped = await pushLocal(round, { name, dir, hash, bundle });
+    noteSeen(round, name);
     if (stopped !== null) return fail(stopped);
   }
   return ok(installed);
 }
 
 const nothingNew = (entry: KnownPlugin, row: PluginRow): boolean =>
-  entry.missingSince !== null || row.stamp <= entry.stamp || (entry.state === "synced" && entry.hash === row.hash);
+  row.stamp <= entry.stamp || (entry.state === "synced" && entry.hash === row.hash);
 
 async function pullOne(round: Round, row: PluginRow, here: string | null): Promise<void> {
   const entry = round.known[row.name];
-  if (row.hash === here || round.overtaken.has(row.name) || (entry !== undefined && nothingNew(entry, row))) return;
+  if (row.hash === here || round.overtaken.has(row.name) || round.absent.has(row.name) || (entry !== undefined && nothingNew(entry, row))) return;
   const staged = await stageBundle(round.settings, row, round.progress);
   if (!staged.ok) { round.out.warnings.push(staged.error); return; }
   round.out.plugins.push({ name: row.name, hash: row.hash, stamp: row.stamp, from: row.from, isNew: here === null, folder: staged.data.folder, size: row.size, repos: staged.data.repos, files: staged.data.files });
 }
 
 async function syncRound(round: Round, auto: boolean): Promise<Problem | null> {
-  const folder = await pluginsFolder(), installed = await pushInstalled(round, folder);
+  const installed = await pushInstalled(round);
   if (!installed.ok) return installed.error;
-  const stopped = await pushDeletions(round, folder, auto);
+  const stopped = await syncDeletions(round, auto);
   if (stopped !== null) return stopped;
   for (const row of round.rows.filter(r => !round.settings.pluginsOff.includes(r.name))) await pullOne(round, row, installed.data.get(row.name) ?? null);
   return null;
 }
 
 async function openRound(settings: Settings, timeoutMs: number, progress: Progress): Promise<Result<Round, Problem>> {
+  const startedMs = Date.now();
   progress({ kind: "step", text: `listing plugins on ${settings.server}` });
   const listed = await call(settings, settings.server, "GET", "/v1/plugins", null, z.array(PluginRow), timeoutMs);
   if (!listed.ok) return fail({ ...listed.error, message: `listing plugins on ${settings.server}: ${listed.error.message}` });
   const read = await readDeletions(settings, timeoutMs), deletions = read.state === "read" ? read.list : [];
   const rows = listed.data.filter(row => !deletions.some(d => d.name === row.name && d.stamp > row.stamp));
   const server: ServerDeletions = read.state === "read" ? { state: "read", list: deletions.filter(d => !rows.some(row => row.name === d.name)) } : read;
-  const out: Outcome = { plugins: [], uploaded: [], removals: [], deleted: [], waiting: [], warnings: [] };
-  return ok({ settings, rows, server, known: await readKnown(), out, approved: (await loadConfig()).approved, overtaken: new Set(), progress });
+  const out: Outcome = { plugins: [], uploaded: [], removed: [], deleted: [], warnings: [] };
+  return ok({ settings, rows, server, known: await readKnown(), out, approved: (await loadConfig()).approved, overtaken: new Set(), absent: new Set(), startedMs, progress });
 }
 
 export async function syncPlugins(settings: Settings, timeoutMs: number, progress: Progress, auto: boolean): Promise<Result<PluginOutcome, Problem>> {
@@ -195,20 +200,6 @@ export async function syncPlugins(settings: Settings, timeoutMs: number, progres
     const stopped = await syncRound(round.data, auto);
     return stopped === null ? ok(round.data.out) : fail(stopped);
   } finally { await saveKnown(round.data.known); }
-}
-
-export async function confirmDeletions(settings: Settings, names: readonly string[], timeoutMs: number): Promise<Result<PluginOutcome, Problem>> {
-  return withStorageLock(syncLock("plugins"), async (): Promise<Result<PluginOutcome, Problem>> => {
-    const round = await openRound(settings, timeoutMs, silent);
-    if (!round.ok) return round;
-    try {
-      for (const name of names) {
-        const stopped = await sendDeletion(round.data, name);
-        if (stopped !== null) return fail(stopped);
-      }
-      return ok(round.data.out);
-    } finally { await saveKnown(round.data.known); }
-  });
 }
 
 export async function cloneStaged(plugin: PendingPlugin, progress: Progress): Promise<Result<Repo[]>> {
@@ -222,18 +213,14 @@ export async function markInstalled(plugin: PendingPlugin): Promise<void> {
   });
 }
 
-export const removeDeleted = (item: PendingRemoval): Promise<Result<string>> =>
-  removePlugin(item, async () => bundleHash((await bundleFiles(join(paths.plugins, item.name))).files));
-
 export async function syncPluginsOnly(settings: Settings, timeoutMs: number, progress: Progress): Promise<Result<string[], Problem>> {
   const done = await syncPlugins(settings, timeoutMs, progress, true);
   if (!done.ok) return done;
-  const { plugins, removals, waiting, deleted, warnings } = done.data;
+  const { plugins, removed, deleted, warnings } = done.data;
   return ok([
     ...(plugins.length === 0 ? [] : [`plugins staged, waiting for orca sync to approve: ${plugins.map(p => `${p.name}@${p.hash}`).join(", ")}`]),
-    ...(removals.length === 0 ? [] : [`plugins deleted on another device, waiting for orca sync to ask before removing them here: ${removals.map(r => r.name).join(", ")}`]),
-    ...(waiting.length === 0 ? [] : [`plugins gone from this device, waiting for orca sync to ask before deleting them everywhere: ${waiting.join(", ")}`]),
-    ...(deleted.length === 0 ? [] : [`plugins deleted on the server: ${deleted.join(", ")}`]),
+    ...deleted.map(name => `plugin ${name}: deleted on the server`),
+    ...removed.map(({ name, backup }) => `plugin ${name}: deleted on another device and removed here; a copy is in ${backup}`),
     ...warnings,
   ]);
 }

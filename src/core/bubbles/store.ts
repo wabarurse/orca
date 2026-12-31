@@ -194,7 +194,7 @@ export async function createBubble(conversation: string, name: string): Promise<
   const bubble: Bubble = { id: `bubble-${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`, name: trimmed, directory: current.directory, createdAt: new Date().toISOString(), plugins: { on: [], off: [] }, mergedInto: null };
   await writeBubble(bubble);
   const moved = await moveChat(conversation, bubble.id);
-  if (!moved.ok) { await removeBubble(bubble.id); return moved; }
+  if (!moved.ok) { await rm(bubbleDir(bubble.id), { recursive: true, force: true }); return moved; }
   await ensureDataDirs(conversation);
   return ok(bubble);
 }
@@ -294,15 +294,4 @@ export async function adoptBubble(id: string, name: string): Promise<Result<Bubb
     await writeBubble(bubble);
     return ok(bubble);
   });
-}
-
-export async function removeBubble(id: string): Promise<void> {
-  await rm(bubbleDir(id), { recursive: true, force: true });
-}
-
-export async function removeBubbleShared(id: string): Promise<string | null> {
-  const root = bubbleDir(id);
-  const names = await readdir(root).catch((): string[] => []);
-  for (const name of names.filter(entry => entry !== "data")) await rm(join(root, name), { recursive: true, force: true });
-  return names.includes("data") ? paths.bubbleData(id) : null;
 }

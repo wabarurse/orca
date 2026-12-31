@@ -22,7 +22,7 @@ Common tasks and their command. Run it with bash as written; nothing else to loo
 | List conversations, bubbles, accounts | `orca list`, `orca bubbles`, `orca accounts` |
 | MCP servers | `orca mcp` (`orca mcp test [name]`) |
 | Leftover storage | `orca clean --preview` |
-| Sync bubbles with the server (when asked) | `orca sync` (`--yes` only to approve plugins); `orca sync off <bubble>`, `orca bubble join <name|id>` |
+| Sync bubbles with the server (when asked) | `orca sync` (`--yes` only to approve pulled plugins); `orca sync off <bubble>`, `orca bubble join <name|id>` |
 | Message another chat (when asked) | `orca msg "text" --conversation <id>` |
 | Anything else, or a command's exact flags | `orca skill`: the full guide of the installed version (if it fails: `orca help`, `orca plugin help`) |
 
@@ -52,12 +52,12 @@ Rules:
   prefix), `trigger` (0.05-0.9) and optional `account` (`<provider>:<name>`, while selected). Low values wait for ~16k
   message tokens; high ones can block the chat on small windows. One bad entry disables all, with a notice.
 - Bubbles: `orca bubble rename <name|id> <new name>`, `orca bubble merge` and `orca bubble <name|id> --dir <folder>`
-  change them, only when the user asks; `orca bubble remove` only on an explicit request (with sync on also on
-  the server and other devices; `--here`: this device only).
+  change them, only when the user asks; `orca bubble remove` only on an explicit request (the next sync
+  deletes it on the other devices too; `--here`: only here).
 - Sync: `orca sync` pushes and pulls every bubble and `~/.orca/system-prompt.md` with the user's sync server and lists
   only bubbles that changed; pulled plugin code is installed only after the user confirms (the prompt lists each
   plugin and any git repos it pins; nothing is fetched before that, and without `--yes` a non-interactive run never
-  clones). Deletions sync too. Run `orca sync`, `orca sync off|on <bubble|user>`, `orca sync plugins off|on <name>` or
+  clones). Run `orca sync`, `orca sync off|on <bubble|user>`, `orca sync plugins off|on <name>` or
   `orca bubble join <name|id>` (link a chat to a pulled bubble) only when the user asks; never `orca sync setup` or
   `logout`. The server is `server/` in the orca repo (`server/README.md`).
 - Your system prompt is orca's built-in prompt, then the user's `~/.orca/system-prompt.md` (orca creates it with one

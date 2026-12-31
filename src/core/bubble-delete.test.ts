@@ -12,7 +12,8 @@ import { claimLaunch } from "./guard/registry";
 import { realClock, type Clock } from "./guard/pace";
 import { defineBackground, definePlugin, noHooks, registerBuiltins } from "./plugins";
 import { newRun, writeRun } from "./runner/runs";
-import { readSettings, saveSettings } from "./sync/client";
+import { readSettings, recordedRemovals, saveSettings } from "./sync/client";
+import { saveManifest } from "./sync/manifest";
 
 type Made = { id: string; chats: Conversation[] };
 
@@ -210,23 +211,19 @@ describe("deleting a bubble with its chats", () => {
     });
   }, 30_000);
 
-  test("with sync on, the server gets the delete; a bubble with sync off stays there; an unreachable server is reported with the retry", async () => {
-    const deleted: string[] = [];
-    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => { deleted.push(`${req.method} ${new URL(req.url).pathname}`); return Response.json({}); } });
-    const url = `http://127.0.0.1:${server.port}`;
-    const settings = { server: url, device: "d-0000000a", name: "test", token: "t", off: [], pluginsOff: [] };
-    const synced = await bubble("synced", ["s1"]), local = await bubble("local", ["s2"]), offline = await bubble("offline", ["s3"]);
-    await saveSettings({ ...settings, off: [local.id] });
+  test("a delete never contacts the server: a synced bubble is recorded for the next sync, one with sync off is not", async () => {
+    const asked: string[] = [];
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => { asked.push(`${req.method} ${new URL(req.url).pathname}`); return Response.json({}); } });
+    const synced = await bubble("synced", ["s1"]), local = await bubble("local", ["s2"]), never = await bubble("never synced", ["s3"]);
+    await saveSettings({ server: `http://127.0.0.1:${server.port}`, device: "d-0000000a", name: "test", token: "t", off: [local.id], pluginsOff: [] });
+    for (const { id } of [synced, local]) await saveManifest(id, { cursor: 3, items: {}, pending: {}, syncedAt: 1, checkedAt: 1 });
     const reach = async (id: string): Promise<string | null> => { const found = await previewBubbleDelete(id); return found.ok ? found.data.sync : null; };
     expect([await reach(synced.id), await reach(local.id)]).toEqual(["everywhere", "off"]);
 
-    expect(await confirm(synced.id, ids(synced))).toMatchObject({ ok: true, data: { warning: null } });
-    expect(await confirm(local.id, ids(local))).toMatchObject({ ok: true, data: { warning: null } });
-    expect(deleted).toEqual([`DELETE /v1/bubbles/${synced.id}`]);
+    for (const made of [synced, local, never]) expect(await confirm(made.id, ids(made))).toMatchObject({ ok: true, data: { warning: null } });
     await server.stop(true);
-    const alone = await confirm(offline.id, ids(offline));
-    expect(alone.ok ? alone.data.warning : "").toContain(`retry with: orca bubble remove ${offline.id} --everywhere`);
-    expect([synced, local, offline].map(b => existsSync(paths.bubble(b.id)))).toEqual([false, false, false]);
+    expect([asked, Object.keys(await recordedRemovals())]).toEqual([[], [synced.id]]);
+    expect([synced, local, never].map(b => existsSync(paths.bubble(b.id)))).toEqual([false, false, false]);
     expect((await readSettings())?.off).toEqual([local.id]);
   });
 });

@@ -59,7 +59,7 @@ function syncLines(found: DeletePreview): string[] {
   switch (found.sync) {
     case "none": return [];
     case "off": return ["sync is off for this bubble: a copy on the server or other devices stays"];
-    case "everywhere": return ["also deleted on the sync server; other devices drop it at their next sync, unless chats there still use it"];
+    case "everywhere": return ["the next sync also deletes it on your other devices, unless chats there still use it"];
   }
 }
 
@@ -72,6 +72,7 @@ export function deletePanel(found: DeletePreview, changed: boolean): Section[] {
     `shared: ${plural(found.nodes, "memory node")}, ${plural(found.pages, "notebook page")}, ${plural(found.behavior, "behavior line")}, plugin data`,
     ...treeLines(found),
     ...syncLines(found),
+    "a copy of the shared part is kept until orca clean drops it after 30 days",
     ...(found.backups.length === 0 ? [] : [`kept, and shown here again: ${named(found.backups)}`]),
   ] }];
 }

@@ -4,7 +4,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { fail, ok, type Result } from "../src/config/result";
-import { BATCH_BYTES, BundleFile, ITEM_MAX_BYTES, MAX_CHANGES, SKEW_MS, TOMBSTONE_DAYS, bundleHash, bundleProblem, stampMs, tokenProof, type BubbleRow, type Item, type PluginDeletion, type SyncResponse } from "../src/core/sync/items";
+import { BATCH_BYTES, BUBBLE_DELETED, BundleFile, ITEM_MAX_BYTES, MAX_CHANGES, MISC_ID, SKEW_MS, TOMBSTONE_DAYS, USER_SCOPE, bundleHash, bundleProblem, editStamp, stampMs, tokenProof, type BubbleRow, type Item, type PluginDeletion, type SyncResponse } from "../src/core/sync/items";
 import type { BlobStore } from "./blobs";
 
 export type Db = SQL;
@@ -77,12 +77,25 @@ export async function revokeDevice(sql: Db, name: string): Promise<boolean> {
 }
 
 export async function listBubbles(sql: Db): Promise<BubbleRow[]> {
-  return rows(z.object({ id: z.string(), name: z.string(), rev: num, deleted: z.boolean() }),
-    sql`select id, name, rev, deleted_at is not null as deleted from bubbles order by id limit ${LIST_LIMIT}`);
+  return rows(z.object({ id: z.string(), name: z.string(), rev: num, deleted: z.boolean(), stamp: z.string().nullable() }),
+    sql`select id, name, rev, deleted_at is not null as deleted, deleted_stamp as stamp from bubbles order by id limit ${LIST_LIMIT}`);
 }
 
-export async function deleteBubble(sql: Db, id: string): Promise<void> {
-  await sql`insert into bubbles (id, rev, deleted_at) values (${id}, 1, now()) on conflict (id) do update set deleted_at = coalesce(bubbles.deleted_at, now()), rev = bubbles.rev + 1`;
+async function latestEdit(tx: Tx, id: string): Promise<string | null> {
+  const [found] = await rows(z.object({ latest: z.string().nullable() }), tx`select max(stamp) as latest from items where bubble_id = ${id}`);
+  return found?.latest ?? null;
+}
+
+const markDeleted = async (tx: Tx, id: string, stamp: string): Promise<void> => {
+  await tx`update bubbles set deleted_at = now(), deleted_stamp = greatest(deleted_stamp, ${stamp}), rev = rev + 1 where id = ${id}`;
+};
+
+export async function deleteBubbleNow(sql: Db, id: string, device: Device): Promise<void> {
+  await sql.begin(async tx => {
+    await tx`insert into bubbles (id) values (${id}) on conflict (id) do nothing`;
+    await tx`select id from bubbles where id = ${id} for update`;
+    await markDeleted(tx, id, editStamp(Date.now(), device.id, await latestEdit(tx, id)));
+  });
 }
 
 const ItemRow = z.object({ key: z.string(), stamp: z.string(), deleted: z.boolean(), hash: z.string(), body: z.string().nullable(), rev: num, size: num });
@@ -99,14 +112,15 @@ async function store(tx: Tx, bubble: string, device: Device, change: Item, rev: 
   return stored.length > 0;
 }
 
-const refused = (change: Item, device: Device): boolean => stampMs(change.stamp) > Date.now() + SKEW_MS || bodySize(change) > ITEM_MAX_BYTES || !change.stamp.endsWith(device.id);
+const tooFarAhead = (stamp: string): boolean => stampMs(stamp) > Date.now() + SKEW_MS;
+const refused = (change: Item, device: Device, anyDevice: boolean): boolean => tooFarAhead(change.stamp) || bodySize(change) > ITEM_MAX_BYTES || !(anyDevice || change.stamp.endsWith(device.id));
 
 export type Written = { rev: number; name: string; accepted: string[]; rejected: string[] };
 
-export async function writeChanges(tx: Tx, bubble: string, device: Device, head: { name: string; rev: number }, changes: readonly Item[]): Promise<Written> {
+export async function writeChanges(tx: Tx, bubble: string, device: Device, head: { name: string; rev: number }, changes: readonly Item[], anyDevice = false): Promise<Written> {
   const out: Written = { rev: head.rev, name: head.name, accepted: [], rejected: [] };
   for (const change of changes) {
-    if (refused(change, device)) { out.rejected.push(change.key); continue; }
+    if (refused(change, device, anyDevice)) { out.rejected.push(change.key); continue; }
     if (!await store(tx, bubble, device, change, out.rev + 1)) continue;
     out.rev += 1;
     out.accepted.push(change.key);
@@ -131,14 +145,25 @@ async function pageOfChanges(tx: Tx, bubble: string, device: Device, cursor: num
   return { changes, last: chosen.at(-1)?.rev ?? cursor, more: chosen.length < meta.length };
 }
 
-export async function syncBubble(sql: Db, bubble: string, device: Device, cursor: number, changes: Item[]): Promise<Result<SyncResponse, "gone">> {
+async function writeDeletion(tx: Tx, bubble: string, device: Device, rev: number, deletion: Item): Promise<SyncResponse> {
+  const reply: SyncResponse = { rev, changes: [], accepted: [], rejected: [], more: false, full: false };
+  if (refused(deletion, device, false) || bubble === MISC_ID || bubble === USER_SCOPE) return { ...reply, rejected: [deletion.key] };
+  if ((await latestEdit(tx, bubble) ?? "") >= deletion.stamp) return reply;
+  await markDeleted(tx, bubble, deletion.stamp);
+  return { ...reply, rev: rev + 1, accepted: [deletion.key] };
+}
+
+export async function syncBubble(sql: Db, bubble: string, device: Device, cursor: number, changes: Item[], restores: string | null = null): Promise<Result<SyncResponse, "gone">> {
   return sql.begin(async tx => {
     await tx`insert into bubbles (id) values (${bubble}) on conflict (id) do nothing`;
-    const [head] = await rows(z.object({ name: z.string(), rev: num, purged_rev: num, deleted: z.boolean() }),
-      tx`select name, rev, purged_rev, deleted_at is not null as deleted from bubbles where id = ${bubble} for update`);
-    if (head === undefined || head.deleted) return fail<"gone">("gone");
-    const written = await writeChanges(tx, bubble, device, head, changes);
-    await tx`update bubbles set rev = ${written.rev}, name = ${written.name} where id = ${bubble}`;
+    const [head] = await rows(z.object({ name: z.string(), rev: num, purged_rev: num, deleted: z.string().nullable() }),
+      tx`select name, rev, purged_rev, case when deleted_at is null then null else coalesce(deleted_stamp, '') end as deleted from bubbles where id = ${bubble} for update`);
+    if (head === undefined) return fail<"gone">("gone");
+    const deletion = changes.find(change => change.key === BUBBLE_DELETED);
+    if (deletion !== undefined) return ok(await writeDeletion(tx, bubble, device, head.rev, deletion));
+    if (head.deleted !== null && (restores === null || restores <= head.deleted || tooFarAhead(restores))) return fail<"gone">("gone");
+    const written = await writeChanges(tx, bubble, device, head, changes, restores !== null);
+    await tx`update bubbles set rev = ${written.rev}, name = ${written.name}, deleted_at = null, deleted_stamp = null where id = ${bubble}`;
     const page = await pageOfChanges(tx, bubble, device, cursor, head.rev);
     const reply = page.more ? page.last : written.rev;
     await tx`insert into cursors (device_id, scope, rev) values (${device.id}, ${bubble}, ${reply})
@@ -176,7 +201,7 @@ export async function addBlob(sql: Db, sha256: string, object: string, size: num
 export type Put = { result: "stored" | "older" | "missing"; missing: string[] };
 
 const STAMP_REFUSED = "stamp refused (clock ahead or not this device's)";
-const badStamp = (stamp: string, device: Device): boolean => stampMs(stamp) > Date.now() + SKEW_MS || !stamp.endsWith(device.id);
+const badStamp = (stamp: string, device: Device): boolean => tooFarAhead(stamp) || !stamp.endsWith(device.id);
 const Stamped = z.object({ stamp: z.string() });
 const lockPlugins = async (tx: Tx): Promise<void> => { await tx`select pg_advisory_xact_lock(4209)`; };
 

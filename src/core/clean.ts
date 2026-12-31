@@ -2,13 +2,13 @@ import { lstatSync, type Stats } from "node:fs";
 import { lstat, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { errorMessage, loadConfig, paths } from "../config";
-import { ARCHIVE_DAYS, expiredPages, listBubbles, listPages, memoryNodes, purgeNotebook, removeBubble, withReadOnlyData, type Bubble } from "./bubbles";
+import { ARCHIVE_DAYS, expiredPages, listBubbles, listPages, memoryNodes, purgeNotebook, readBubble, withReadOnlyData, type Bubble } from "./bubbles";
 import { agentItems, forgetAgents, removeAgentTrees } from "./clean-agents";
 import { disposition, newPlan, type Plan, type PlanItem } from "./clean-plan";
 import { suggestChats } from "./clean-suggest";
+import { backedUpMs, backupDir, FOLDER_BACKUPS } from "./sync/backup";
 import { MISC_ID } from "./sync/items";
-import { syncLock } from "./sync/transport";
-import { withStorageLock } from "./lock";
+import { removeBubbleHere } from "./sync/bubble-deletions";
 import { base, changed, DAY_MS, failed, gitState, kept, LIMIT, mapLimit, readNames, removed, safeSegment, sizeMemo, stamped, stampOf, verdict, worktreeRoot, type Outcome, type Sizes, type Step, type Verdict } from "./clean-util";
 import { withPluginHashMemo } from "./plugins";
 import { enabledFrom } from "./plugins/enable";
@@ -24,6 +24,7 @@ export const quietProgress: CleanProgress = { step: () => {}, end: () => {} };
 export type { Outcome } from "./clean-util";
 export { mapLimit, sizeOf } from "./clean-util";
 export const OUTPUT_DAYS = 7;
+export const BACKUP_DAYS = 30;
 
 const scratchDir = (): string => join(paths.runtime, "app");
 const outputDir = (conversation: string): string => join(paths.conversation(conversation), "tool-outputs");
@@ -64,6 +65,7 @@ async function collect(seen: Seen[], orphans: string[], agents: PlanItem[], now:
     ...await withReadOnlyData(() => withPluginHashMemo(() => retentionItems(seen, bubbles, now, step))),
     ...await bubbleItems(seen, bubbles, now, step),
     ...await scratchItems(),
+    ...await oldBackups(now),
   ];
   return measure(items, step, sizes);
 }
@@ -156,7 +158,7 @@ async function scratchItems(): Promise<PlanItem[]> {
 }
 
 async function measure(items: PlanItem[], step: Step, sizes: Sizes): Promise<PlanItem[]> {
-  const sized = items.filter(entry => ["folder", "worktree", "agent-tree", "purge", "bubble", "page"].includes(entry.action));
+  const sized = items.filter(entry => ["folder", "worktree", "agent-tree", "purge", "bubble", "page", "backup"].includes(entry.action));
   const bytes = new Map(await mapLimit(sized, LIMIT.sizes, async (entry): Promise<[PlanItem, number]> => [entry, await sizes(entry.path)], finished => { step("sizes", finished, sized.length); }));
   return items.map(entry => ({ ...entry, bytes: bytes.get(entry) ?? entry.bytes }));
 }
@@ -174,6 +176,7 @@ const isArchive = (entry: PlanItem): entry is Of<"archive"> => entry.action === 
 const isPurge = (entry: PlanItem): entry is Of<"purge"> => entry.action === "purge";
 const isBubble = (entry: PlanItem): entry is Of<"bubble"> => entry.action === "bubble";
 const isPage = (entry: PlanItem): entry is Of<"page"> => entry.action === "page";
+const isBackup = (entry: PlanItem): entry is Of<"backup"> => entry.action === "backup";
 const isScratch = (entry: PlanItem): entry is Of<"scratch"> => entry.action === "scratch";
 
 export async function applyPlan(plan: Plan, progress: CleanProgress = quietProgress): Promise<Outcome[]> {
@@ -194,6 +197,7 @@ export async function applyPlan(plan: Plan, progress: CleanProgress = quietProgr
     record(await removeBubbles(plan.items.filter(isBubble)));
     record(await removePages(plan.items.filter(isPage)));
     record(await mapLimit(plan.items.filter(isScratch), 1, removeScratch));
+    record(await mapLimit(plan.items.filter(isBackup), LIMIT.removals, removeBackup));
   } finally { progress.end(); }
   const place = new Map(plan.items.map((entry, index) => [entry, index]));
   return verdicts.sort((a, b) => (place.get(a.item) ?? 0) - (place.get(b.item) ?? 0)).map(entry => entry.result);
@@ -214,6 +218,22 @@ async function removeOutput(entry: Of<"output">): Promise<Verdict> {
   const info = await lstat(file).catch(() => null);
   if (info === null || !info.isFile() || stamped(info) !== entry.stamp) return verdict(entry, changed(entry, "the file changed"));
   await rm(file, { force: true });
+  return verdict(entry, removed(entry));
+}
+
+async function oldBackups(now: number): Promise<PlanItem[]> {
+  const out: PlanItem[] = [];
+  for (const kind of FOLDER_BACKUPS) for (const name of readNames(join(backupDir(), kind))) {
+    const at = backedUpMs(name), path = join(backupDir(), kind, name);
+    if (at !== null && now - at > BACKUP_DAYS * DAY_MS) out.push({ action: "backup", ...base(path, `copy of a deleted ${kind === "plugins" ? "plugin" : "bubble"} older than ${BACKUP_DAYS} days`, await stampOf(path), 0), kind, name });
+  }
+  return out;
+}
+
+async function removeBackup(entry: Of<"backup">): Promise<Verdict> {
+  const path = join(backupDir(), entry.kind, entry.name);
+  if (!safeSegment(entry.name) || backedUpMs(entry.name) === null || entry.stamp === "" || await stampOf(path) !== entry.stamp) return verdict(entry, changed(entry, "the copy changed"));
+  await rm(path, { recursive: true, force: true });
   return verdict(entry, removed(entry));
 }
 
@@ -298,8 +318,10 @@ async function removeOneBubble(entry: Of<"bubble">, attached: Set<string>): Prom
   try {
     const empty = (await memoryNodes(entry.bubble)).length === 0 && (await listPages(entry.bubble)).length === 0;
     if (attached.has(entry.bubble) || !empty) return verdict(entry, changed(entry, "the bubble is in use now"));
-    await withStorageLock(syncLock(entry.bubble), () => removeBubble(entry.bubble));
-    return verdict(entry, removed(entry));
+    const bubble = await readBubble(entry.bubble);
+    if (bubble === null) return verdict(entry, changed(entry, "it is gone already"));
+    const gone = await removeBubbleHere(bubble, "here");
+    return verdict(entry, gone.ok ? removed(entry) : failed(entry, gone.error));
   } catch (error) { return verdict(entry, failed(entry, `inspection failed (${errorMessage(error)})`)); }
 }
 

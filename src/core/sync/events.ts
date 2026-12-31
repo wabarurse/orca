@@ -4,6 +4,9 @@ export type ScopeResult = {
   pushed: Counts; pulled: Counts; warnings: string[]; error: string | null;
 };
 
+export const blank = (scope: string, name: string): ScopeResult => ({ scope, name, outcome: "unchanged", pushed: {}, pulled: {}, warnings: [], error: null });
+export const failed = (result: ScopeResult, error: string): ScopeResult => ({ ...result, outcome: "failed", error });
+
 export type Direction = "up" | "down";
 
 export type SyncEvent =

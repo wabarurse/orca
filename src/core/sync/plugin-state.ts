@@ -1,16 +1,15 @@
-import { lstat, readdir, stat } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { loadConfig, paths, saveConfig } from "../../config";
-import { listBubbles, setBubblePlugin } from "../bubbles";
 import { withStorageLock } from "../lock";
 import { PLUGIN } from "./items";
 import { readParsed, syncDir, syncLock, writeJson } from "./transport";
 
 const KnownPlugin = z.object({
   hash: z.string(), stamp: z.string(),
-  state: z.enum(["synced", "gone", "kept"]).default("synced"),
-  missingSince: z.string().nullable().default(null),
+  state: z.enum(["synced", "gone"]).default("synced"),
+  seenAt: z.number().default(0), seenStamp: z.string().nullable().default(null),
 });
 export type KnownPlugin = z.infer<typeof KnownPlugin>;
 const KnownPlugins = z.record(z.string(), KnownPlugin);
@@ -19,9 +18,8 @@ export type KnownPlugins = z.infer<typeof KnownPlugins>;
 const pluginsFile = (): string => join(syncDir(), "plugins.json");
 export const readKnown = async (): Promise<KnownPlugins> => await readParsed(pluginsFile(), KnownPlugins) ?? {};
 export const saveKnown = (known: KnownPlugins): Promise<void> => writeJson(pluginsFile(), known);
-export const synced = (hash: string, stamp: string): KnownPlugin => ({ hash, stamp, state: "synced", missingSince: null });
-export const gone = (hash: string, stamp: string): KnownPlugin => ({ hash, stamp, state: "gone", missingSince: null });
-export const kept = (hash: string, stamp: string): KnownPlugin => ({ hash, stamp, state: "kept", missingSince: null });
+export const synced = (hash: string, stamp: string): KnownPlugin => ({ hash, stamp, state: "synced", seenAt: 0, seenStamp: null });
+export const gone = (hash: string, stamp: string): KnownPlugin => ({ ...synced(hash, stamp), state: "gone" });
 
 export async function changeKnown(change: (known: KnownPlugins) => Promise<void> | void): Promise<void> {
   await withStorageLock(syncLock("plugins"), async () => {
@@ -31,14 +29,12 @@ export async function changeKnown(change: (known: KnownPlugins) => Promise<void>
   });
 }
 
-export type PluginsFolder = { names: ReadonlySet<string>; changedMs: number };
-
-export async function pluginsFolder(): Promise<PluginsFolder | null> {
-  try { return { names: new Set((await readdir(paths.plugins)).filter(name => PLUGIN.test(name))), changedMs: (await stat(paths.plugins)).mtimeMs }; }
-  catch { return null; }
-}
-
 const exists = (path: string): Promise<boolean> => lstat(path).then(() => true, () => false);
+
+export async function pluginNames(): Promise<string[] | null> {
+  const names = await readdir(paths.plugins).catch(() => null);
+  return names === null ? null : names.filter(name => PLUGIN.test(name));
+}
 
 export async function pluginMissing(name: string): Promise<boolean> {
   const entries = await readdir(paths.plugins).catch(() => null);
@@ -47,21 +43,14 @@ export async function pluginMissing(name: string): Promise<boolean> {
   return await exists(paths.plugins) && !await exists(join(paths.plugins, name));
 }
 
-export async function forgetPlugin(name: string): Promise<void> {
-  const config = await loadConfig();
-  const approved = config.approved.filter(pin => !pin.startsWith(`${name}@`)), plugins = config.plugins.filter(entry => entry !== name);
-  const runner = config.runner === name ? "plain" : config.runner;
-  if (approved.length !== config.approved.length || plugins.length !== config.plugins.length || runner !== config.runner) await saveConfig({ approved, plugins, runner });
-  for (const bubble of await listBubbles()) {
-    if (bubble.plugins.on.includes(name) || bubble.plugins.off.includes(name)) await setBubblePlugin(bubble.id, name, null);
-  }
+export const deletedPlugins = async (): Promise<string[]> => Object.entries(await readKnown()).filter(([, entry]) => entry.state === "gone").map(([name]) => name);
+
+export async function forgetPlugin(name: string): Promise<string[]> {
+  const config = await loadConfig(), approved = config.approved.filter(pin => !pin.startsWith(`${name}@`)), ran = config.runner === name;
+  if (approved.length !== config.approved.length || ran) await saveConfig({ approved, runner: ran ? "plain" : config.runner });
+  return ran ? [`${name} was the runner here; agents now start with the plain runner (/mux picks another)`] : [];
 }
 
-export async function syncSwitched(name: string, on: boolean): Promise<void> {
-  await changeKnown(async known => {
-    const entry = known[name];
-    if (entry === undefined) return;
-    if (!on || await pluginMissing(name)) delete known[name];
-    else if (entry.state === "kept") known[name] = { ...entry, state: "gone" };
-  });
+export async function syncSwitched(name: string): Promise<void> {
+  await changeKnown(async known => { if (await pluginMissing(name)) delete known[name]; });
 }

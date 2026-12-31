@@ -87,16 +87,19 @@ waited.
 
 ## 🧹 Deleting things
 
-| you | what happens |
-|---|---|
-| delete a plugin's folder in `~/.orca/plugins` | next `orca sync` deletes it on the server. more than 3 at once (or all of them) asks first |
-| have a plugin another device deleted | `orca sync` asks before removing it. a copy lands in `~/.orca/sync/backups/plugins` |
-| say no to that | it stays on this device only and you're not asked again. `orca sync plugins on <name>` shares it again |
-| reinstall a deleted plugin | it comes back everywhere |
-| delete a bubble (`d` on the page, or `orca bubble remove`) | gone from the server and other devices, unless chats there still use it. offline is fine, the next sync finishes it |
-| `orca bubble remove <name> --here` | gone from this device only |
+You only ever delete on your own device. The next sync carries it, and the last write wins.
 
-`orca sync --yes` answers yes to all of it. Automatic syncs never remove a plugin.
+| you do | what happens |
+|---|---|
+| delete a plugin's folder in `~/.orca/plugins` | the next sync deletes it on the server, then on your other devices |
+| delete a bubble (`d` on the page, or `orca bubble remove <name>`) | same. a device whose chats use it keeps it |
+| edit it, or reinstall the plugin, after the deletion | it comes back everywhere |
+| `orca bubble remove <name> --here` | only this device drops it |
+
+Sync doesn't ask about deletions. Every device keeps a copy of what it removes in `~/.orca/sync/backups`, and
+`orca clean` drops those after 30 days. Automatic syncs wait an hour before they believe a folder is really gone.
+
+To get a bubble back, move its copy to `~/.orca/bubbles/<id>` after `orca sync off <id>`.
 
 ---
 
