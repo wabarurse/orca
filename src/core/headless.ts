@@ -9,6 +9,7 @@ import { lockPath } from "./daemon/channel";
 import { hostRegistry } from "./host/remote";
 import { pending, put } from "./inbox";
 import { tryStorageLock } from "./lock";
+import { missingAccount, missingAccountText } from "./missing-account";
 import type { RollingCompactor } from "./loop/rolling";
 import { runtimeFor } from "./runner/runtime";
 import { listRuns, live, updateRun } from "./runner/runs";
@@ -55,14 +56,28 @@ async function warmStart(conversation: Conversation, options: HeadlessOptions): 
   await Promise.all([hostRegistry(conversation.id), connect]);
 }
 
+async function withoutAccount(conversation: Conversation, options: HeadlessOptions): Promise<boolean> {
+  const missing = options.resolve === null ? await missingAccount(conversation.id, options.model) : null;
+  if (missing === null) return false;
+  const error = missingAccountText(missing, "shell");
+  if (options.json) options.out(JSON.stringify({ kind: "end", status: "failed", error, text: "", conversation: conversation.id, ms: 0 }) + "\n");
+  else process.stderr.write(`orca: ${error}\n`);
+  return true;
+}
+
 export async function runHeadless(options: HeadlessOptions): Promise<number> {
   const chat = await headlessChat(options);
   if (!chat.ok) { options.out(chat.error.text); return chat.error.code; }
-  const conversation = chat.data;
+  const warm = warmStart(chat.data, options).catch((): void => undefined);
+  if (!await withoutAccount(chat.data, options)) return runChat(chat.data, options);
+  await warm;
+  return 1;
+}
+
+async function runChat(conversation: Conversation, options: HeadlessOptions): Promise<number> {
   await mkdir(paths.daemon(conversation.id), { recursive: true });
   const release = await tryStorageLock(lockPath(conversation.id), conversation.id);
   if (release === null) { options.out(`conversation ${conversation.id} is held by a running daemon\n`); return 70; }
-  void warmStart(conversation, options).catch((): void => undefined);
   const unguard = startGuard(conversation.id, text => { process.stderr.write(text); });
   const abort = new AbortController();
   const stop = (): void => { abort.abort(new Error("interrupted")); };

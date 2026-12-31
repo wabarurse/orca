@@ -103,7 +103,7 @@ export type Host<C extends Contract> = {
 
 export type ProviderModel = { id: string; context: number | null; efforts: string[] | null; fast: boolean | null; detail: string | null; preferred: boolean };
 export type ProviderLogin = { profile: string; kind: "key" | "oauth" | "url"; url: string | null; key: string | null; settings: Record<string, string> };
-export type LoginUi = { say: (text: string) => void; browse: (url: string) => Promise<void>; signal: AbortSignal };
+export type LoginUi = { say: (text: string) => void; browse: (url: string) => Promise<boolean>; signal: AbortSignal };
 export type ProviderSearch = Omit<SearchRequest, "signal"> & { profile: string; signal: AbortSignal };
 export type ProviderHandlers = {
   models: (profile: string, signal: AbortSignal) => Promise<ProviderModel[]>;

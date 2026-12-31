@@ -2,7 +2,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { errorMessage, fail, ok, paths, type Result } from "../../config";
+import { errorMessage, fail, ok, type Result } from "../../config";
+import { browserPlace, thisMachine, UNKNOWN_LOGIN } from "./browser-place";
+import { loginLines, loginText, type LoginWay } from "./login-text";
+import { openInBrowser } from "./open-browser";
+
+const OPEN_WAIT_MS = 3000;
 
 export class CredentialError extends Error {
   constructor(readonly reason: "credentials-invalid" | "credential-lock" | "oauth-connection" | "oauth-http" | "oauth-response",
@@ -99,23 +104,17 @@ export async function withCredentialLock<T>(path: string, action: () => Promise<
 
 export type LoginOptions = {
   write: (text: string) => void;
-  openBrowser?: (url: string) => void | Promise<void>;
+  openBrowser?: (url: string) => void | boolean | Promise<void | boolean>;
   signal?: AbortSignal;
   port?: number;
   fetcher?: Fetch;
 };
 
-function openBrowser(url: string): void {
-  const command = process.platform === "darwin" ? ["open", url]
-    : process.platform === "win32" ? ["rundll32", "url.dll,FileProtocolHandler", url] : ["xdg-open", url];
-  try { Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref(); } catch { }
-}
-
 export type AuthorizeRequest = { challenge: string; state: string; redirectUri: string };
 
 export type OAuthLoginConfig = {
   label: string;
-  prompt: string;
+  prompt?: string;
   authorizeURL: string;
   query: (request: AuthorizeRequest) => Record<string, string>;
   denialOmitsState: boolean;
@@ -123,8 +122,6 @@ export type OAuthLoginConfig = {
   callbackPath: string;
   exchange: (body: Record<string, string>, fetcher: Fetch, signal: AbortSignal) => Promise<Result<null>>;
 };
-
-export const subscriptionPrompt = (label: string): string => `sign in with your ${label} subscription in your browser:`;
 
 export function standardQuery(clientId: string, scope: string, extraParams: Record<string, string>): OAuthLoginConfig["query"] {
   return ({ challenge, state, redirectUri }) => ({
@@ -137,27 +134,19 @@ function isShortLink(request: Request, url: URL, nonce: string): boolean {
   return request.method === "GET" && url.pathname === `/login/${nonce}`;
 }
 
-async function writeLoginUrlFile(path: string, url: string): Promise<boolean> {
-  try {
-    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    await rm(path, { force: true });
-    const file = await open(path, "wx", 0o600);
-    try { await file.writeFile(url + "\n"); } finally { await file.close(); }
-    return true;
-  } catch {
-    await rm(path, { force: true }).catch(() => {});
-    return false;
-  }
+async function openedBrowser(url: string, options: LoginOptions): Promise<boolean> {
+  const open = options.openBrowser ?? (async (target: string) => (await openInBrowser(target)).ok);
+  const opened = Promise.resolve().then(() => open(url)).then(answer => answer !== false, () => false);
+  return Promise.race([opened, Bun.sleep(OPEN_WAIT_MS).then(() => true)]);
 }
 
-const present = (value: string | undefined): boolean => value !== undefined && value !== "";
-
-function loginMessage(prompt: string, shortLink: string, port: number | undefined, urlFile?: string): string {
-  const lines = [prompt, shortLink];
-  if (present(process.env.SSH_CONNECTION) || present(process.env.SSH_TTY)) lines.push(`over ssh, first run: ssh -L ${port}:localhost:${port} <this-host>`);
-  if (urlFile !== undefined && urlFile !== "") lines.push(`if the link does not work, the full url is in ${urlFile}`);
-  lines.push("waiting for login…");
-  return lines.join("\n");
+async function loginWay(url: string, options: LoginOptions): Promise<LoginWay> {
+  const place = await browserPlace(thisMachine());
+  switch (place.kind) {
+    case "here": return { kind: await openedBrowser(url, options) ? "opened" : "open-it" };
+    case "no-browser": return { kind: "tunnel", ssh: { login: UNKNOWN_LOGIN, port: null }, detected: false };
+    case "elsewhere": return { kind: "tunnel", ssh: place.ssh, detected: true };
+  }
 }
 
 export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions): Promise<Result<null>> {
@@ -204,8 +193,6 @@ export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions
   url.search = new URLSearchParams(config.query({ challenge, state, redirectUri })).toString();
   authorizeURL = url.toString();
   const shortLink = `http://localhost:${server.port}/login/${nonce}`;
-  const urlFile = join(paths.runtime, "login-url.txt");
-  let urlFileAttempted = false;
   const abandon = (message: string): void => {
     cancellation.abort(new Error(message));
     result.resolve(fail(message));
@@ -216,16 +203,13 @@ export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions
   try {
     if (options.signal?.aborted === true) cancel();
     else {
-      urlFileAttempted = true;
-      const savedUrl = await writeLoginUrlFile(urlFile, authorizeURL);
-      options.write(loginMessage(config.prompt, shortLink, server.port, savedUrl ? urlFile : undefined));
-      void Promise.resolve().then(() => (options.openBrowser ?? openBrowser)(authorizeURL)).catch(() => {});
+      const way = await loginWay(authorizeURL, options);
+      options.write(loginText(loginLines(config.label, shortLink, way)));
     }
     return await result.promise;
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", cancel);
     await server.stop();
-    if (urlFileAttempted) await rm(urlFile, { force: true }).catch(() => {});
   }
 }

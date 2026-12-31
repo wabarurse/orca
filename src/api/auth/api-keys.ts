@@ -26,6 +26,11 @@ export function apiKeyProfiles(provider: string): string[] {
     .map((f) => f.slice(0, -5)).filter((p) => p !== "env").sort();
 }
 
+export function storedProviders(): string[] {
+  const root = join(paths.runtime, "auth", "api-keys");
+  return existsSync(root) ? readdirSync(root).filter(name => providerName(name).ok).sort() : [];
+}
+
 export async function readApiKey(provider: string, profile: string): Promise<string | null> {
   const named = parseProfile(profile);
   if (!named.ok || !providerName(provider).ok) return null;

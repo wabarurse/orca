@@ -20,12 +20,15 @@ export type ScreenHeader = {
 
 export type ScreenOverlay = { rows: string[]; top: number; left: number; width: number; cursor: { row: number; col: number } | null };
 
+export type ScreenNotice = { key: string; rows: string[]; max: number | null };
+
 export type ChatScreen = {
   kind: "chat";
   header: ScreenHeader | null;
   items: ScreenItem[];
   tail: string[];
   welcome: string[];
+  notices: ScreenNotice[];
   footer: string[];
   cursor: { row: number; col: number } | null;
   overlay: ScreenOverlay | null;

@@ -9,3 +9,7 @@ delete process.env.ORCA_LAUNCH;
 delete process.env.ORCA_SCRIPTED;
 delete process.env.ORCA_SELF;
 delete process.env.ORCA_LAUNCH_CHAIN;
+delete process.env.SSH_CONNECTION;
+delete process.env.SSH_TTY;
+delete process.env.TMUX;
+process.env.DISPLAY ??= ":0";

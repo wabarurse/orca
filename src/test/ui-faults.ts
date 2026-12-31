@@ -66,7 +66,7 @@ if (!opened.ok) throw new Error(opened.error);
 const terminal = opened.data;
 const app = new App({ terminal, directory: conversation.directory, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "none" }),
   copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "none" }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
-  stopAgents: async () => [], exit: () => {}, conversation: conversation.id, newTab: async () => ({ ok: false, error: "no" }), tab: null });
+  stopAgents: async () => [], exit: () => {}, conversation: conversation.id, newTab: async () => ({ ok: false, error: "no" }), tab: null, missingAccount: async () => null });
 await app.start();
 const launched = await terminal.launched;
 if (!launched.ok) throw new Error(launched.error);

@@ -2,10 +2,10 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { appendFile, mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { markSeen, saveViewer, viewerHere } from "../core/viewer";
-import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
+import { errorMessage, fail, loadConfig, ok, paths, type Config, type Result } from "../config";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { configuredProfile, DEFAULT_PROFILE } from "../api/auth";
-import { contextWindow } from "../api/model";
+import { contextWindow, modelNameProblem, UNROUTED } from "../api/model";
 import { providerOf } from "../core/providers";
 import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
 import { createConversation, deleting, listConversations, markDeleting, readConversation, type Conversation } from "../core/conversations";
@@ -14,6 +14,8 @@ import { beginBubbleDelete, previewBubbleDelete, type DeletePreview, type Remova
 import { removeConversation, renameConversation, renameNamedBubble } from "../core/lifecycle";
 import { ensureDaemon, say, unsay } from "../core/daemon/client";
 import { readLive } from "../core/daemon/live";
+import { openInBrowser } from "../api/auth/open-browser";
+import { missingAccount, missingAccountText, neverSignedIn, onGoogleOnly, type MissingAccount } from "../core/missing-account";
 import { saveImage } from "../core/images";
 import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type CommandContext, type CoreCommand, type Run } from "../core/commands";
 import { readInputHistory, recordInput, remember } from "../core/input-history";
@@ -32,7 +34,7 @@ import { wasRefused } from "../core/runner/refusal";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
-import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, redactKeyLog, OPENABLE, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, deletePanel, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
@@ -42,7 +44,8 @@ import { loadUis, type BoundUi, type ToolViews } from "./plugins";
 import { ChatComponents, type UserTools } from "./plugin-ui/components";
 import type { UiActions } from "./plugin-ui/api";
 import type { MountedTab } from "./plugin-ui/mount";
-import { blocks, composerRows, earlierItem, ItemCache, noBlockView, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
+import { LoginScreen } from "./login-screen";
+import { blocks, composerRows, earlierItem, errorText, ItemCache, noBlockView, noticeHeight, signInRows, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab, type WorkView } from "./work";
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
@@ -136,6 +139,7 @@ export type AppDeps = {
   open: (path: string) => Promise<void>;
   stopAgents: (conversation: string) => Promise<string[]>;
   exit: (code: number) => void;
+  missingAccount: (conversation: string) => Promise<MissingAccount | null>;
   conversation: string | null;
   newTab: (argv: string[], directory: string) => Promise<Result<string>>;
   tab: TabName | null;
@@ -146,8 +150,13 @@ export type TabName = Pick<Holder, "hold" | "pause" | "resume">;
 const POLL_MS = 250;
 const FRAME_MS = 40;
 const NOTE_ROWS = 4;
-const SIGN_IN_ROWS = 8;
-const errorText = (line: string): string => noColour() ? line : `\x1b[${pastel.red}m${line}\x1b[0m`;
+const NOT_SIGNED_IN = "not signed in";
+const QUESTION_ROWS = 6;
+type Unsent = { text: string; images: string[] };
+const joined = (first: Unsent, then: Unsent): Unsent => ({
+  text: [first.text, then.text].filter(text => text.trim().length > 0).join("\n\n"),
+  images: [...new Set([...first.images, ...then.images])],
+});
 const SLOW_MS = 2000;
 const WAKE_AGAIN_MS = 30_000;
 const PLUGIN_WAIT_MS = 1000;
@@ -158,6 +167,25 @@ const TAIL_BLOCKS = 60;
 const KEPT_CHATS = 8;
 const appendLog = (file: string, line: string): void => { mkdir(dirname(file), { recursive: true }).then(() => appendFile(file, line)).catch(() => undefined); };
 const EDITING_CHORDS = new Set(["d", "e", "j", "u", "w", "y", "z"]);
+
+async function chatToOpen({ conversation, directory }: Pick<AppDeps, "conversation" | "directory">): Promise<Conversation | null> {
+  const asked = conversation === null || await deleting(conversation) ? null : await readConversation(conversation);
+  return asked ?? (await listConversations()).find(c => c.directory === directory) ?? null;
+}
+
+async function newChat(directory: string): Promise<Conversation> {
+  const chat = await createConversation(directory, null);
+  return onGoogleOnly(chat).catch(() => chat);
+}
+
+export async function enter(app: App, deps: AppDeps): Promise<void> {
+  const signedOut = await neverSignedIn().then(ok, (error: unknown) => fail(errorMessage(error)));
+  if (!signedOut.ok || !signedOut.data) { await app.start(false, signedOut.ok ? null : signedOut.error); return; }
+  const login = await new LoginScreen(deps, await chatToOpen(deps)).run();
+  if (login.kind === "in") { await app.start(login.created, null); return; }
+  app.stop();
+  deps.exit(0);
+}
 
 export class App {
   private current: { conversation: Conversation; chat: Opened } | null = null;
@@ -184,6 +212,11 @@ export class App {
   private confirms: Confirm[] = [];
   private note = "";
   private noteError = false;
+  private copied = "";
+  private missing: MissingAccount | null = null;
+  private asked = 0;
+  private answered = 0;
+  private readonly held = new Map<TextInput, Unsent>();
   private signing: { controller: AbortController; text: string } | null = null;
   private shownError: string | null = null;
   private open = new Set<string>();
@@ -273,11 +306,10 @@ export class App {
 
   private failed(error: unknown): void { this.flash(errorMessage(error), true); }
 
-  async start(): Promise<void> {
-    const asked = this.deps.conversation === null || await deleting(this.deps.conversation) ? null : await readConversation(this.deps.conversation);
-    const existing = asked ?? (await listConversations()).find(c => c.directory === this.deps.directory);
-    this.switchTo(existing ?? await createConversation(this.deps.directory, null), "close");
-    const fresh = existing === undefined;
+  async start(created = false, problem: string | null = null): Promise<void> {
+    const existing = await chatToOpen(this.deps);
+    this.switchTo(existing ?? await newChat(this.deps.directory), "close");
+    const fresh = created || existing === null;
     this.deps.terminal.onKey(key => { this.key(key).catch((error: unknown) => { this.failed(error); }); });
     this.deps.terminal.onResize(() => { this.draw(); });
     this.deps.terminal.onAction(action => { this.action(action); });
@@ -287,6 +319,7 @@ export class App {
     this.frame = setInterval(() => { if (this.animating()) this.draw(); }, FRAME_MS);
     await this.poll();
     await this.settling;
+    if (problem !== null) this.flash(problem, true);
     if (fresh) this.offerBubble().catch((error: unknown) => { this.failed(error); });
   }
 
@@ -692,7 +725,9 @@ export class App {
     const subscription = meta?.antigravity ?? null;
     const profiles = subscription === null ? null : await readAntigravityProfiles();
     const viewClear = await readViewClear(id);
+    await this.askMissing(id);
     if (this.conversation.id !== id) return;
+    this.giveBackHeld();
     if (viewClear !== null && viewClear.at > (this.viewClears.get(id) ?? this.openedAt)) {
       this.viewClears.set(id, viewClear.at);
       this.cleared.set(id, viewClear.head);
@@ -708,13 +743,33 @@ export class App {
     this.settings = subscription === null ? settingsLabel(meta) : "";
     this.bubbleName = bubbleName;
     this.noBubble = meta?.noBubble === true;
-    if (subscription === null || profiles === null) {
-      const name = await providerOf(this.conversation.id, this.model), profile = configuredProfile(config, name);
-      this.account = `${name}:${profile.length > 0 ? profile : "default"}`;
-    } else {
+    this.account = await this.accountLabel(config, subscription, profiles);
+  }
+
+  private accountLine(): string | null {
+    if (this.missing?.kind === "none") return NOT_SIGNED_IN;
+    if (this.account.length === 0) return null;
+    const context = this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : "";
+    return `${this.account} · ${this.model}${this.settings}${context}`;
+  }
+
+  private async accountLabel(config: Config, subscription: Conversation["antigravity"], profiles: Awaited<ReturnType<typeof readAntigravityProfiles>> | null): Promise<string> {
+    if (subscription !== null && profiles !== null) {
       const status = profiles.selected === subscription.profile ? "" : profiles.profiles.includes(subscription.profile) ? " (inactive)" : " (signed out)";
-      this.account = `gemini:${subscription.profile}${status}`;
+      return `gemini:${subscription.profile}${status}`;
     }
+    const name = await providerOf(this.conversation.id, this.model), profile = configuredProfile(config, name);
+    if (!await neverSignedIn().then(() => true, () => false)) return "accounts unreadable";
+    if (name === UNROUTED || modelNameProblem(this.model) !== null) return "no provider";
+    return this.missing === null ? `${name}:${profile.length > 0 ? profile : "default"}` : NOT_SIGNED_IN;
+  }
+
+  private async askMissing(id: string): Promise<MissingAccount | null> {
+    const turn = this.asked += 1;
+    const missing = await this.deps.missingAccount(id);
+    if (this.conversation.id !== id) return missing;
+    if (turn > this.answered) { this.answered = turn; this.missing = missing; }
+    return this.missing;
   }
 
   private async answerConfirms(): Promise<void> {
@@ -785,7 +840,19 @@ export class App {
     learnModel(this.conversation.id, model).then(learned => { if (learned) this.draw(); }, () => undefined);
   }
 
-  private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.draw(); }
+  private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.copied = ""; this.draw(); }
+
+  private async copySelection(text: string): Promise<void> {
+    const done = await this.copyText(text);
+    if (done.ok) this.noteCopied(`copied ${text.length} character${text.length === 1 ? "" : "s"}`);
+    else this.flash(`copy failed: ${done.error}`, true);
+  }
+
+  private noteCopied(text: string): void {
+    if (this.page !== null || this.palette !== null) { this.flash(text); return; }
+    this.copied = text;
+    this.draw();
+  }
 
   private async escape(): Promise<void> {
     if (this.signing !== null) this.signing.controller.abort();
@@ -798,6 +865,7 @@ export class App {
     if (key.ctrl === true && key.name === "c") { await this.interrupt(); return; }
     if (await this.layerKey(key)) return;
     this.note = "";
+    this.copied = "";
     this.focusComposer();
     if (key.ctrl === true && await this.chord(key)) { this.draw(); return; }
     const handled = await this.input.key(key);
@@ -927,12 +995,41 @@ export class App {
     if (text.length > 0) await this.remember(text);
     else this.history = browsing(this.history.entries);
     if (text.startsWith("/")) { await this.command(text); return; }
-    try { await say(this.conversation.id, text, this.images, delivery); }
-    catch (error) { this.input.setValue(text); this.failed(error); return; }
+    const id = this.conversation.id, input = this.input, images = this.images;
     this.images = [];
+    try {
+      if (await this.holdWithoutAccount(id, input, { text, images })) return;
+      await say(id, text, images, delivery);
+    } catch (error) { this.putBack(input, { text, images }); this.failed(error); return; }
     this.deps.terminal.scroll("end");
-    await this.startDaemon(this.conversation.id);
+    await this.startDaemon(id);
     await this.poll();
+  }
+
+  private async holdWithoutAccount(id: string, input: TextInput, message: Unsent): Promise<boolean> {
+    if (await this.askMissing(id) === null) return false;
+    this.hold(input, message);
+    this.draw();
+    return true;
+  }
+
+  private hold(input: TextInput, message: Unsent): void {
+    const held = this.held.get(input);
+    this.held.set(input, held === undefined ? message : joined(held, message));
+  }
+
+  private giveBackHeld(): void {
+    const held = this.held.get(this.input);
+    if (held === undefined || this.missing !== null) return;
+    this.held.delete(this.input);
+    this.putBack(this.input, held);
+  }
+
+  private putBack(input: TextInput, message: Unsent): void {
+    if (input !== this.input) { this.hold(input, message); return; }
+    const draft = joined(message, { text: input.value, images: this.images });
+    input.setValue(draft.text);
+    this.images = draft.images;
   }
 
   private async takeBack(): Promise<void> {
@@ -1050,7 +1147,7 @@ export class App {
   private async newConversation(bubble: string | null = null): Promise<void> {
     const choice = bubble !== null ? { kind: "join" as const, id: bubble } : await this.chooseBubble("bubble for the new chat");
     if (choice === null) return;
-    const created = await createConversation(this.folder(), null);
+    const created = await newChat(this.folder());
     const applied = await this.applyBubble(created.id, choice);
     if (!applied) return;
     this.page = null;
@@ -1161,7 +1258,7 @@ export class App {
 
   private async leave(gone: Conversation, progress: { text: string; error: boolean }): Promise<void> {
     const other = await this.nextOrc(gone);
-    this.switchTo(other ?? await createConversation(gone.directory, null), "keep");
+    this.switchTo(other ?? await newChat(gone.directory), "keep");
     await this.loading;
     this.flash(progress.text, progress.error);
   }
@@ -1236,7 +1333,7 @@ export class App {
       ensureDaemon: conversation => this.ensureDaemon(conversation),
       stopAgents: conversation => this.deps.stopAgents(conversation),
       write,
-      openBrowser: async url => { await this.deps.openUrl(url); },
+      openBrowser: async url => (await this.deps.openUrl(url)).ok,
       handOver: async argv => ok(await this.handingOver(() => this.deps.terminal.handOver(argv, fallback.directory))),
       secret: async prompt => {
         const typed = await this.ask({ kind: "input", prompt, initial: "", secret: true });
@@ -1373,9 +1470,7 @@ export class App {
     } else if (action.kind === "wheel") {
       this.inputWheel(action.dir, action.row);
     } else if (action.kind === "copy") {
-      const text = action.text;
-      this.copyText(text).then(done => { this.flash(done.ok ? `copied ${text.length} character${text.length === 1 ? "" : "s"}` : `copy failed: ${done.error}`, !done.ok); },
-        (error: unknown) => { this.failed(error); });
+      this.copySelection(action.text).catch((error: unknown) => { this.failed(error); });
     } else if (action.kind === "hover") {
       this.current?.chat.components.hover(action.url);
     } else {
@@ -1644,18 +1739,8 @@ export class App {
     if (this.page !== null) { this.drawPage(this.page); return; }
     const cols = t.cols;
     const footer: string[] = [];
-    if (this.signing !== null) for (const line of this.signing.text.split("\n").flatMap(row => wordWrap(row, cols)).slice(0, SIGN_IN_ROWS)) footer.push(dim(line));
-    if (this.note.length > 0) for (const line of wordWrap(this.note, cols).slice(0, NOTE_ROWS)) footer.push(this.noteError ? errorText(line) : dim(line));
-    const waiting = this.busy ? this.queued : [];
-    for (const m of waiting.slice(-4)) footer.push(dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols)));
-    if (this.images.length > 0) footer.push(dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached · ctrl+x remove`));
-    const others = waitingLine(this.orcs, this.conversation.id, cols);
-    if (others !== null) footer.push(others);
     let cursor: { row: number; col: number } | null = null;
-    if (this.modal !== null && this.modal.kind !== "input") {
-      footer.push(fit(this.modalLine(this.modal), cols));
-      if (this.modal.kind === "pick") footer.push(...pickRows(this.modal.state, cols, PICK_ROWS + 1));
-    }
+    if (this.modal?.kind === "pick") footer.push(fit(this.modalLine(this.modal), cols), ...pickRows(this.modal.state, cols, PICK_ROWS + 1));
     const composing = this.modal?.kind === "input" ? { prompt: this.modal.prompt, input: this.modal.input }
       : this.modal?.kind === "pick" && this.modal.search !== null ? { prompt: "/ ", input: this.modal.search } : { prompt: "› ", input: this.input };
     const chat = this.opened;
@@ -1665,10 +1750,35 @@ export class App {
     cursor = box.cursor ? { row: footer.length + box.row, col: box.col } : null;
     footer.push(...box.rows);
     const header: screens.ScreenHeader = { name: this.conversation.name, directory: shortFolder(this.conversation.directory), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
-      account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null };
+      account: this.accountLine() };
+    const notices = this.notices(cols, t.rows - headerHeight(header, cols) - footer.length - 1);
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
     t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy, chat.components.links),
-      welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length), footer, cursor, overlay: this.overlay() });
+      welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length - notices.reduce((sum, notice) => sum + noticeHeight(notice, cols), 0)), notices, footer, cursor, overlay: this.overlay() });
+  }
+
+  private accountRows(): string[] {
+    if (this.missing === null || this.signing !== null) return [];
+    const needed = dim(missingAccountText(this.missing, "tui"));
+    return this.held.has(this.input) ? [needed, errorText("your message was not sent. it comes back here once that's done.")] : [needed];
+  }
+
+  private notices(cols: number, room: number): screens.ScreenNotice[] {
+    const waiting = this.busy ? this.queued.slice(-4) : [];
+    const others = waitingLine(this.orcs, this.conversation.id, cols);
+    const shown = (key: string, rows: string[], max: number | null = null): screens.ScreenNotice => ({ key, rows, max });
+    const list = [
+      shown("account", this.accountRows()),
+      shown("note", this.note.length === 0 ? [] : [this.noteError ? errorText(this.note) : dim(this.note)], NOTE_ROWS),
+      shown("copied", this.copied.length === 0 ? [] : [dim(this.copied)], 1),
+      shown("queued", waiting.map(m => dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols))), 4),
+      shown("images", this.images.length === 0 ? [] : [dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached · ctrl+x remove`)], 1),
+      shown("others", others === null ? [] : [others], 1),
+      shown("question", this.modal?.kind === "confirm" ? [this.modalLine(this.modal)] : [], QUESTION_ROWS),
+    ].filter(notice => notice.rows.length > 0);
+    if (this.signing === null) return list;
+    const left = room - list.filter(notice => notice.key !== "copied").reduce((sum, notice) => sum + noticeHeight(notice, cols), 0);
+    return [shown("signing", signInRows(this.signing.text, cols, left)), ...list];
   }
 
   private overlay(): screens.ScreenOverlay | null {
@@ -1711,16 +1821,6 @@ export function contextLine(used: number | null, model: string): string {
   return ` · ctx ${used === null ? "-" : tokens(used)}/${window.estimated ? "~" : ""}${tokens(window.limit)}`;
 }
 
-async function openUrl(url: string): Promise<Result<null>> {
-  if (process.env.SSH_CONNECTION !== undefined) return fail("over ssh, open it yourself");
-  const opener = process.platform === "darwin" ? "/usr/bin/open" : process.platform === "linux" ? Bun.which("xdg-open") : null;
-  if (opener === null) return fail("no browser opener (xdg-open) found");
-  try {
-    const exited = await Bun.spawn([opener, url], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exited;
-    return exited === 0 ? ok(null) : fail(`${opener} exited ${exited}`);
-  } catch (error) { return fail(errorMessage(error)); }
-}
-
 export async function startTui(directory: string, conversation: string | null): Promise<number> {
   const { openTuiTerminal } = await import("./otui");
   const opened = openTuiTerminal();
@@ -1730,21 +1830,23 @@ export async function startTui(directory: string, conversation: string | null): 
   return new Promise<number>(resolve => {
     const stop = (): void => { app.suspend().catch(() => undefined); };
     const done = (code: number): void => { process.off("SIGTSTP", stop); holder?.release(); resolve(code); };
-    const app = new App({ terminal, directory, now: () => Date.now(),
+    const deps: AppDeps = { terminal, directory, now: () => Date.now(),
       ensureDaemon: conversation => ensureDaemon(conversation, null),
       clipboard: async () => { const image = await readClipboardImage(); return image.ok ? ok(image.data.bytes) : image; },
       copy: text => writeClipboardText(text),
       pasteText: () => readClipboardText(),
-      openUrl,
+      openUrl: openInBrowser,
       stopAgents,
+      missingAccount: id => missingAccount(id, null),
       conversation,
       newTab: (argv, folder) => openInNewTab(argv, folder),
       tab: holder,
       open: async path => { await Bun.spawn(process.platform === "darwin" ? ["open", path] : ["xdg-open", path], { stdout: "ignore", stderr: "ignore" }).exited; },
-      exit: code => { terminal.released.then(() => { done(code); }, () => { done(code); }); } });
+      exit: code => { terminal.released.then(() => { done(code); }, () => { done(code); }); } };
+    const app = new App(deps);
     const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); done(1); };
     if (holder !== null) process.on("SIGTSTP", stop);
     terminal.launched.then(launched => { if (!launched.ok) abandon(launched.error); }, (error: unknown) => { abandon(errorMessage(error)); });
-    app.start().catch((error: unknown) => { abandon(errorMessage(error)); });
+    enter(app, deps).catch((error: unknown) => { abandon(errorMessage(error)); });
   });
 }
