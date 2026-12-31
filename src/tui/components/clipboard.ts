@@ -1,5 +1,6 @@
 import { MAX_IMAGE_BYTES, validateImage } from "../../api";
 import { fail, ok, type Result } from "../../config";
+import { inRex } from "./notify";
 export type ClipboardImage = { bytes: Uint8Array; mime: string };
 export type ClipboardAdapter = {
   platform: string;
@@ -30,7 +31,8 @@ function run() {
   return ObjC.unwrap(data.base64EncodedStringWithOptions(0));
 }`;
 const present = (value: string | undefined): boolean => value !== undefined && value !== "";
-const overSsh = (env: Record<string, string | undefined>): boolean => present(env.SSH_CONNECTION) || present(env.SSH_TTY);
+export const overSsh = (env: Record<string, string | undefined>): boolean => present(env.SSH_CONNECTION) || present(env.SSH_TTY);
+const USE_CMD_V = "ctrl+v can't reach your clipboard from here. in rex, use cmd+v.";
 const toolFor = (adapter: { env: Record<string, string | undefined>; which(name: string): string | null }, display: string, name: string): string | null =>
   present(adapter.env[display]) ? adapter.which(name) : null;
 
@@ -70,7 +72,7 @@ async function linuxImage(adapter: ClipboardAdapter): Promise<Result<Uint8Array>
   const wl = toolFor(adapter, "WAYLAND_DISPLAY", "wl-paste");
   const xclip = toolFor(adapter, "DISPLAY", "xclip");
   const tool = wl ?? xclip;
-  if (tool === null) return fail("no local image clipboard available. use an existing wl-paste (wayland) or xclip (x11) in a desktop session; nothing was installed.");
+  if (tool === null) return fail(inRex(adapter.env) ? USE_CMD_V : "no local image clipboard available. use an existing wl-paste (wayland) or xclip (x11) in a desktop session; nothing was installed.");
   const listed = await adapter.run(wl !== null ? [tool, "--list-types"] : [tool, "-selection", "clipboard", "-t", "TARGETS", "-o"], 16384);
   if (!listed.ok) return listed;
   const types = Buffer.from(listed.data).toString().split(/\s+/).filter(t => t !== "");
@@ -79,7 +81,7 @@ async function linuxImage(adapter: ClipboardAdapter): Promise<Result<Uint8Array>
 }
 
 export async function readClipboardImage(adapter: ClipboardAdapter = native): Promise<Result<ClipboardImage>> {
-  if (overSsh(adapter.env)) return fail("image clipboard is unavailable over ssh. run orca in the local desktop session; terminal text paste still works.");
+  if (overSsh(adapter.env)) return fail(inRex(adapter.env) ? USE_CMD_V : "ctrl+v can't reach your clipboard over ssh. copy the file to this machine and paste its path.");
   const bytes = adapter.platform === "darwin" ? await macImage(adapter) : adapter.platform === "linux" ? await linuxImage(adapter) : fail("image clipboard is supported only on local macos or linux desktops.");
   return bytes.ok ? checkedImage(bytes.data) : bytes;
 }

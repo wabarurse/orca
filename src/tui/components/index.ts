@@ -1,4 +1,4 @@
-export { readClipboardImage, readClipboardText, writeClipboardText, type ClipboardImage } from "./clipboard";
+export { overSsh, readClipboardImage, readClipboardText, writeClipboardText, type ClipboardImage } from "./clipboard";
 export { cleanPaste, type Key } from "./keys";
 export { keyLog, keyLogPath, keyLogRedacted, KEYLOG_ENV, redactKeyLog } from "./keylog";
 export { bold, cells, dim, expandTabs, fit, inlineLinkOpen, LINK_CLOSE, linkOpen, plainText, RESET, sanitize, visibleLength, wordWrap, wrap } from "./text";

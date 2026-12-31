@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { main } from "../cli/main";
 import { loadConfig, paths, saveConfig, type Result } from "../config";
 import { drainEvents } from "../core/events";
@@ -23,14 +24,16 @@ import { openTranscript } from "../core/transcript";
 import { setTrust } from "../core/trust";
 import { markSeen, readSeen } from "../core/viewer";
 import { tempHome } from "../test/home";
+import { png } from "../test/image-fixture";
 import { fakeExternal, installExampleHost } from "../test/external";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
 import type { NewEntry } from "../core/types";
 import { agentRows, type AgentRun, type Clock } from "./agents";
 import { App, type AppDeps } from "./app";
+import { ELSEWHERE } from "./pasted-images";
 import { groupHeading, isHeading } from "./archive";
 import { toolLabel } from "../core/toolview";
-import { keyLogRedacted, type Key, type screens, selectionMarks, tabTitle, directoryReport, type Terminal } from "./components";
+import { keyLogRedacted, readClipboardImage, type Key, type screens, selectionMarks, tabTitle, directoryReport, type Terminal } from "./components";
 import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
 import { paletteSelected } from "./orcs";
@@ -186,6 +189,116 @@ for await (const line of console) {
       expect(t.text()).toContain("› hi");
       expect((await pending(id, "orchestrator")).map(item => item.message.text)).toEqual([]);
       t.app.stop();
+    });
+
+    describe("pasting the path of an image", () => {
+      const NARROW = "\u202f";
+      const setUp = async () => {
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), "orca-tui-paste-")));
+        const file = (name: string, bytes: Uint8Array | string): string => { const path = join(dir, name); writeFileSync(path, bytes); return path; };
+        const one = file("one.png", png(1)), two = file("two.PNG", png(2));
+        const spaced = file(`Screen Shot (1) at 3.04${NARROW}PM.png`, png(3)), quote = file("it's.png", png(4));
+        const gif = Buffer.alloc(14);
+        gif.write("GIF89a", 0, "latin1"); gif.writeUInt16LE(1, 6); gif.writeUInt16LE(1, 8);
+        const t = await app(dir);
+        const paste = async (text: string): Promise<{ images: number; text: string }> => {
+          t.app["images"] = [];
+          t.app["input"].setValue("");
+          await t.press({ name: "paste", text });
+          await t.app["attaching"];
+          return { images: t.app["images"].length, text: t.app["composer"].text };
+        };
+        return { ...t, dir, file, one, two, spaced, quote, gif: file("three.gif", gif), paste };
+      };
+
+      test("a paste of only image paths attaches them, however the terminal wrote them", async () => {
+        const t = await setUp();
+        const escaped = (path: string): string => path.replace(/[ ()']/g, "\\$&");
+        const cases: [string, number][] = [
+          [t.one, 1], [`${t.one} `, 1], [`${t.one}\n`, 1], [t.two, 1], [t.gif, 1],
+          [escaped(t.spaced), 1], [t.spaced, 1], [`'${t.spaced}'`, 1], [`"${t.spaced}"`, 1], [`${pathToFileURL(t.spaced).href}\n`, 1],
+          [escaped(t.quote), 1], [t.quote, 1], [`'${t.quote.replace("'", "'\\''")}'`, 1], [`file://localhost${t.one}`, 1],
+          [`${t.one} ${escaped(t.spaced)} '${t.two}' `, 3], [`${t.one}\n${t.spaced}\n`, 2], [`${pathToFileURL(t.one).href}\n${pathToFileURL(t.spaced).href}`, 2],
+        ];
+        for (const [text, images] of cases) expect({ pasted: text, ...await t.paste(text) }).toEqual({ pasted: text, images, text: "" });
+        expect(t.text()).toContain("image attached (2)");
+        t.app.stop();
+      });
+
+      test("any other paste stays the text it was, and so do typed paths and pastes outside the composer", async () => {
+        const t = await setUp();
+        const link = join(t.dir, "link.png"), folder = join(t.dir, "folder.png");
+        symlinkSync(t.one, link);
+        mkdirSync(folder);
+        const unchanged = ["hello", `look at ${t.one}`, `${t.one} what is this`, `${t.one} and ${t.two}`, "one.png", "./one.png", t.file("notes.txt", "hi"), join(t.dir, "gone.png"), `${t.one} ${join(t.dir, "gone.png")}`,
+          link, folder, `"${t.one}`, `https://example.com${t.one}`, `file://elsewhere${t.one}`, Array.from({ length: 21 }, () => t.one).join(" ")];
+        for (const text of unchanged) {
+          expect({ pasted: text, ...await t.paste(text) }).toEqual({ pasted: text, images: 0, text });
+          expect(t.app["note"]).toBe("");
+        }
+        const refused: [string, string][] = [[t.file("fake.png", "not an image"), "not a png"], [t.file("wide.png", png(4097)), "dimensions exceed"]];
+        for (const [text, reason] of refused) {
+          expect(await t.paste(text)).toEqual({ images: 0, text });
+          expect(t.app["note"]).toContain(reason);
+        }
+        t.app["input"].setValue("");
+        for (const char of t.one) await t.press({ name: "char", text: char });
+        expect(t.app["composer"].text).toBe(t.one);
+        expect(t.app["images"]).toEqual([]);
+        await t.press({ name: "k", ctrl: true });
+        await t.press({ name: "paste", text: t.one });
+        expect(t.app["palette"]?.input.value).toBe(t.one);
+        expect(t.app["images"]).toEqual([]);
+        t.app.stop();
+      });
+
+      test("keys that arrive while the image is read keep their order: Enter sends the image, and one pasted after Enter waits for the next message", async () => {
+        const t = await setUp();
+        const id = t.app.conversationId();
+        const gone = join(t.dir, "gone.png");
+        const burst = async (...keys: Key[]): Promise<void> => {
+          await Promise.all(keys.map(key => t.app["key"](key)));
+        };
+        await burst({ name: "char", text: "a" }, { name: "paste", text: t.one }, { name: "char", text: "b" }, { name: "paste", text: gone }, { name: "char", text: "c" }, { name: "enter" }, { name: "paste", text: t.two });
+        const [first] = await pending(id, "orchestrator");
+        expect(first?.message.text).toBe(`ab${gone}c`);
+        expect(first?.message.images.length).toBe(1);
+        expect(t.app["images"].length).toBe(1);
+        expect(t.app["images"]).not.toEqual(first?.message.images ?? []);
+        await burst({ name: "enter" });
+        expect((await pending(id, "orchestrator")).map(item => [item.message.text, item.message.images.length])).toEqual([[`ab${gone}c`, 1], ["", 1]]);
+        t.app.stop();
+      });
+
+      test("over ssh, a missing image from another computer stays text with a hint; nothing else gets one", async () => {
+        const t = await setUp();
+        const rex = "/var/folders/zz/orca-none/T/rex-clipboard-4D8F1173.png";
+        const foreign = [rex, `${rex} `, "/Users/orca-nobody/Desktop/Screen Shot.png", "/home/orca-nobody/a.jpg", "/tmp/orca-none/a.png", "file:///private/var/folders/zz/orca-none/T/a.png"];
+        const quiet = ["hello", `see ${rex}`, "/opt/orca-none/a.png", "/var/folders/zz/orca-none/T/notes.txt", join(homedir(), "orca-none.png")];
+        const noted = async (text: string): Promise<boolean> => {
+          expect(await t.paste(text)).toEqual({ images: 0, text });
+          return t.app["note"] === ELSEWHERE;
+        };
+        expect(await noted(rex)).toBe(false);
+        process.env.SSH_CONNECTION = "1.2.3.4 5 6.7.8.9 22";
+        try {
+          for (const text of foreign) expect([text, await noted(text)]).toEqual([text, true]);
+          for (const text of quiet) expect([text, await noted(text)]).toEqual([text, false]);
+          expect((await t.paste(t.one)).images).toBe(1);
+        } finally { delete process.env.SSH_CONNECTION; }
+        t.app.stop();
+      });
+
+      test("Ctrl+V without a reachable clipboard says what to do instead", async () => {
+        const ssh = { SSH_TTY: "/dev/pts/1" };
+        const cases: [string, Record<string, string>, string][] = [
+          ["darwin", { ...ssh, TERM_PROGRAM: "rex" }, "ctrl+v can't reach your clipboard from here. in rex, use cmd+v."],
+          ["linux", { REX_SESSION: "session:1" }, "ctrl+v can't reach your clipboard from here. in rex, use cmd+v."],
+          ["linux", ssh, "ctrl+v can't reach your clipboard over ssh. copy the file to this machine and paste its path."],
+        ];
+        for (const [platform, env, error] of cases)
+          expect(await readClipboardImage({ platform, env, which: () => null, run: async () => ({ ok: false, error: "ran" }) })).toEqual({ ok: false, error });
+      });
     });
 
     test("when the daemon's plugin set changes (orca reload after a plugin update), the open TUI reloads that plugin's commands and tabs by itself", async () => {

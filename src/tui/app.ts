@@ -45,6 +45,7 @@ import type { MountedTab } from "./plugin-ui/mount";
 import { blocks, composerRows, earlierItem, ItemCache, noBlockView, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab, type WorkView } from "./work";
+import { pastedPaths, readPasted } from "./pasted-images";
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { learnModel, type Choice } from "../core/settings";
 import { Alerts, gistOf, type Notice } from "./alerts";
@@ -180,6 +181,7 @@ export class App {
   private viewClears = new Map<string, number>();
   private readonly openedAt = Date.now();
   private images: string[] = [];
+  private attaching: Promise<void> | null = null;
   private queued: Message[] = [];
   private confirms: Confirm[] = [];
   private note = "";
@@ -796,6 +798,8 @@ export class App {
   private async key(key: Key): Promise<void> {
     keyLog(`app ${keyLogRedacted() ? JSON.stringify({ name: key.name }) : JSON.stringify(key)} modal=${this.modal?.kind ?? "none"} page=${String(this.page !== null)}`);
     if (key.ctrl === true && key.name === "c") { await this.interrupt(); return; }
+    while (this.attaching !== null) await this.attaching;
+    if (key.name === "paste" && await this.pasteFiles(key)) return;
     if (await this.layerKey(key)) return;
     this.note = "";
     this.focusComposer();
@@ -924,12 +928,13 @@ export class App {
     const known = coreCommand(name);
     if (known !== null && rejectsArguments(known, rest)) { this.flash(`/${name} takes no arguments`, true); return; }
     this.input.setValue("");
+    const images = this.images;
+    if (!text.startsWith("/")) this.images = [];
     if (text.length > 0) await this.remember(text);
     else this.history = browsing(this.history.entries);
     if (text.startsWith("/")) { await this.command(text); return; }
-    try { await say(this.conversation.id, text, this.images, delivery); }
-    catch (error) { this.input.setValue(text); this.failed(error); return; }
-    this.images = [];
+    try { await say(this.conversation.id, text, images, delivery); }
+    catch (error) { this.input.setValue(text); this.images = [...images, ...this.images]; this.failed(error); return; }
     this.deps.terminal.scroll("end");
     await this.startDaemon(this.conversation.id);
     await this.poll();
@@ -972,6 +977,26 @@ export class App {
       this.images.push(saved.data);
       this.flash(`image attached (${this.images.length})`);
     } catch (error) { this.flash(`paste failed: ${errorMessage(error)}`, true); }
+  }
+
+  private async pasteFiles(key: Key): Promise<boolean> {
+    const readings = this.modal === null && this.palette === null && this.page === null ? pastedPaths(key.text ?? "") : [];
+    if (readings.length === 0) return false;
+    this.attaching = this.attachOrInsert(key, readings).finally(() => { this.attaching = null; });
+    await this.attaching;
+    return true;
+  }
+
+  private async attachOrInsert(key: Key, readings: string[][]): Promise<void> {
+    const pasted = await readPasted(this.conversation.id, readings, process.env);
+    if (pasted.kind === "images") {
+      this.images.push(...pasted.ids);
+      this.flash(`image attached (${this.images.length})`);
+      return;
+    }
+    this.focusComposer();
+    await this.input.key(key);
+    this.flash(pasted.note ?? "");
   }
 
   private async openPalette(): Promise<void> {

@@ -300,6 +300,8 @@ What the core is:
   command. An orc waits on you when it has pending confirms or its transcript changed after `seen.json`, which the TUI
   showing it rewrites (`markSeen`, `src/core/viewer.ts`).
 - The composer is one `TextInput` (`src/tui/components/text-input.ts`; pure model `editor.ts`, `undo.ts`).
+  A bracketed paste of only absolute image paths attaches the images (`src/tui/pasted-images.ts`); keys wait for the
+  read, and anything it cannot attach is inserted as the text it was.
   `ORCA_KEYLOG=/tmp/orca-keys.log bun run dev` logs what each key delivers. Terminal notifications (OSC 9/99/777,
   7501 tab status, 9;4 progress) are written only by the visible TUI through OpenTUI's `NativeSession.write`.
 
