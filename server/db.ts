@@ -265,10 +265,11 @@ async function takeSnapshot(tx: Tx, payload: object): Promise<number> {
 export async function cleanup(sql: Db, blobs: BlobStore): Promise<Cleaned> {
   const days = `${TOMBSTONE_DAYS} days`, keep = `${SNAPSHOT_DAYS + 1} days`;
   const done = await sql.begin(async tx => {
+    await lockPlugins(tx);
     const items = await rows(Purged, tx`select bubble_id, key, stamp, deleted, hash, body, rev, size from items
       where deleted and updated_at < now() - ${days}::interval and bubble_id in (select id from bubbles where deleted_at is null)`);
     const bubbles = await rows(z.object({ id: z.string(), name: z.string() }), tx`select id, name from bubbles b where deleted_at < now() - ${days}::interval
-      and exists (select 1 from items i where i.bubble_id = b.id)`);
+      and exists (select 1 from items i where i.bubble_id = b.id) order by id for update of b`);
     const bubbleItems = bubbles.length === 0 ? [] : await rows(Purged, tx`select bubble_id, key, stamp, deleted, hash, body, rev, size from items where bubble_id in ${tx(bubbles.map(b => b.id))}`);
     const versions = await rows(SnapshotVersion, tx`select name, hash, size, device_id, stamp, files from plugin_versions where replaced_at < now() - ${days}::interval`);
     for (const version of versions) await tx`delete from plugin_versions where name = ${version.name} and hash = ${version.hash}`;

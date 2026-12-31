@@ -524,7 +524,7 @@ describe("a bubble deleted here goes from the server and the other devices with 
     vm.use();
     await talk(id, "y", "written after the deletion");
     await vm.sync(true);
-    expect(await bubblesOn()).toEqual([id]);
+    expect([await bubblesOn(), (await cleanup(sql, blobs)).bubbles, await entriesOn(id)]).toEqual([[id], 0, 4]);
     await away.sync(true);
     for (const home of [vm, away]) {
       home.use();

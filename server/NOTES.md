@@ -41,6 +41,10 @@ device). Neither is ever purged; a deleted plugin's versions count as replaced a
   without it (an older client, or one that has not seen the deletion) an old copy would win; it answers `older`.
 - `DELETE /v1/bubbles/<id>` stays for older clients and the misc migration; the server stamps it on arrival.
 
+Locks: every write to a bubble's items first takes its `bubbles` row `for update`, one bubble per transaction. The
+cleanup takes the plugin lock, then the rows of the long-deleted bubbles, so a bubble revived meanwhile is left out and
+a revive that comes later waits until the purge is done.
+
 ## Migrations
 
 At startup the server applies the plain SQL files in `server/migrations/` (`0001_init.sql`, ...) in filename order,
