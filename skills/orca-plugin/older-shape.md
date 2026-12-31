@@ -27,7 +27,9 @@ Part of the `orca-plugin` skill. This file covers the folder and `index.ts`; `ui
 A plugin imports orca only through `orca/plugin`, which orca provides when it loads the plugin: `definePlugin`,
 `defineUi`, `defineBackground`, the types, `ok`/`fail`/`parseJson`/`errorMessage`, `paths`, `z` (zod), and the helpers `writeAtomic(file, text)` (whole-file write), `withStorageLock(path, fn)` (one writer at a time across
 processes), `exec(argv)` and `which(name)` (run a CLI from orca's home; a program on the current PATH) and
-`launchCommand(launch)` (the agent launch command every runner uses). Prefer what the contexts give. It never
+`launchCommand(launch)` (the agent launch command every runner uses). Start an agent's command with `agentEnv(conversation, agent, data)`,
+once per command and with `detached: true`: the guard finds its processes by that env. It throws while commands are held because the machine is
+short of memory, unless the tool's `command` input only reads or stops things; let the error reach the agent. Prefer what the contexts give. It never
 imports another plugin or orca's source files directly. What two plugins would share belongs in the core, exported
 from `src/core/plugins/api.ts`.
 

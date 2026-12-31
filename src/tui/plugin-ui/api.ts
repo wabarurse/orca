@@ -47,7 +47,12 @@ export type TabView = {
 };
 export type TabComponent = (props: TabProps) => TabView;
 
+export type InlineProps = { label: string; target: string; url: string; theme: Theme; plugin: UiPlugin };
+export type InlineView = { spans: (string | TextChunk)[]; onClick: ((actions: UiActions) => void) | null; onHover: ((note: (text: string) => void) => void) | null };
+export type InlineComponent = (props: InlineProps) => InlineView;
+
 export type Components<C extends Contract> = {
   boxes: { [K in keyof C["sends"] & string]?: BoxComponent<C["sends"][K]["payload"]> };
   tabs: { [K in keyof C["tabs"] & string]?: TabComponent };
+  inline?: Record<string, InlineComponent>;
 };

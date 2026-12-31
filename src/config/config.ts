@@ -13,6 +13,13 @@ export type Config = {
   anthropicPromptCache: boolean;
   smallSummaries: boolean;
   toolConcurrency: number;
+  maxLaunchDepth: number;
+  maxProcesses: number;
+  maxStartsPerMinute: number;
+  maxCommandProcesses: number;
+  maxTreeProcesses: number;
+  memoryGuard: boolean;
+  memoryFloorPercent: number;
   maxToolResultBytes: number;
   maxToolOutputBytes: number;
   plugins: string[];
@@ -31,6 +38,13 @@ export const defaults: Config = {
   anthropicPromptCache: true,
   smallSummaries: true,
   toolConcurrency: 4,
+  maxLaunchDepth: 8,
+  maxProcesses: 0,
+  maxStartsPerMinute: 60,
+  maxCommandProcesses: 1000,
+  maxTreeProcesses: 200,
+  memoryGuard: true,
+  memoryFloorPercent: 2,
   maxToolResultBytes: 16 * 1024,
   maxToolOutputBytes: 64 * 1024 * 1024,
   plugins: [],
@@ -74,6 +88,13 @@ export function parseConfig(raw: Record<string, unknown>): Config {
     anthropicPromptCache: flag(raw.anthropicPromptCache, defaults.anthropicPromptCache),
     smallSummaries: flag(raw.smallSummaries, defaults.smallSummaries),
     toolConcurrency: integer(raw.toolConcurrency, 1, 32, defaults.toolConcurrency),
+    maxLaunchDepth: integer(raw.maxLaunchDepth, 3, 64, defaults.maxLaunchDepth),
+    maxProcesses: integer(raw.maxProcesses, 0, 2000, defaults.maxProcesses),
+    maxStartsPerMinute: integer(raw.maxStartsPerMinute, 4, 2000, defaults.maxStartsPerMinute),
+    maxCommandProcesses: integer(raw.maxCommandProcesses, 50, 20_000, defaults.maxCommandProcesses),
+    maxTreeProcesses: integer(raw.maxTreeProcesses, 50, 20_000, defaults.maxTreeProcesses),
+    memoryGuard: flag(raw.memoryGuard, defaults.memoryGuard),
+    memoryFloorPercent: integer(raw.memoryFloorPercent, 1, 20, defaults.memoryFloorPercent),
     maxToolResultBytes: integer(raw.maxToolResultBytes, 512, 65536, defaults.maxToolResultBytes),
     maxToolOutputBytes: integer(raw.maxToolOutputBytes, 1024, 256 * 1024 * 1024, defaults.maxToolOutputBytes),
     plugins: strings(raw.plugins, defaults.plugins),

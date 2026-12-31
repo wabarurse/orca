@@ -4,11 +4,13 @@ import {
   behavior, clearDeletion, isMisc, leavingChats, markDeletingIn, listBubbles, listPages, memoryNodes, readBubble, readDeletion, removeUnusedBubble, writeDeletion, type Bubble,
 } from "./bubbles";
 import { regenerable } from "./clean-agents";
+import { outlastRefusal, pacer, realClock, type Clock } from "./guard/pace";
 import { gitState, mapLimit, LIMIT, readNames } from "./clean-util";
 import { conversationRemains, listConversations, readConversation, type Conversation } from "./conversations";
 import { daemonPid, readStatus } from "./daemon/channel";
 import { removeConversation } from "./lifecycle";
 import { lockHeld, tryStorageLock } from "./lock";
+import { wasRefused } from "./runner/refusal";
 import { listRuns, live } from "./runner/runs";
 import { deleteEverywhere, LOCK_WAIT_MS, readSettings, silent, underSyncLock } from "./sync/client";
 
@@ -70,7 +72,7 @@ export async function previewBubbleDelete(id: string): Promise<Result<DeletePrev
     worktrees: trees.length, trees: checked, backups: bubbles.filter(b => b.mergedInto === id).map(b => b.name), sync });
 }
 
-export async function beginBubbleDelete(id: string, confirmed: readonly string[]): Promise<Result<Begun>> {
+export async function beginBubbleDelete(id: string, confirmed: readonly string[], clock: Clock = realClock): Promise<Result<Begun>> {
   const found = await deletable(id);
   if (!found.ok) return found;
   const release = await tryStorageLock(lockOf(id), null);
@@ -79,7 +81,7 @@ export async function beginBubbleDelete(id: string, confirmed: readonly string[]
     const begun = await markAll(found.data, confirmed);
     if (!begun.ok || begun.data === null) { await release(); return begun.ok ? ok({ kind: "changed" }) : begun; }
     const { chats, left } = begun.data;
-    return ok({ kind: "started", chats, finish: () => finish(found.data, chats, left).finally(release) });
+    return ok({ kind: "started", chats, finish: () => finish(found.data, chats, left, clock).finally(release) });
   } catch (error) { await release(); return fail(`${found.data.name} was not deleted: ${errorMessage(error)}`); }
 }
 
@@ -103,20 +105,32 @@ async function markAll(bubble: Bubble, confirmed: readonly string[]): Promise<Re
   return ok({ chats, left: await Promise.all(left.map(async chat => (await readConversation(chat))?.name ?? chat)) });
 }
 
-async function removeChat(id: string, notes: string[]): Promise<string | null> {
+type Removing = { clock: Clock; notes: string[]; refusedUntil: number | null };
+
+async function removeChat(id: string, removing: Removing): Promise<string | null> {
   const name = (await readConversation(id))?.name ?? id;
-  const removed = await removeConversation(id, text => { notes.push(text.trim()); }).catch((error: unknown) => fail(errorMessage(error)));
-  if (removed.ok || (await conversationRemains(id)).length === 0) return null;
+  let notes: string[] = [];
+  const removed = await outlastRefusal(() => { notes = []; return removeConversation(id, text => { notes.push(text.trim()); }, "keep chat"); }, removing.clock, removing.refusedUntil ?? undefined);
+  if (removed.ok || (await conversationRemains(id)).length === 0) { removing.notes.push(...notes); return null; }
+  if (wasRefused(removed.error)) removing.refusedUntil = removing.clock.now();
   return `${name}: ${removed.error}`;
 }
 
-async function finish(bubble: Bubble, chats: readonly string[], left: string[]): Promise<Result<Removal>> {
-  const notes: string[] = [];
-  const problems = (await mapLimit(chats, LIMIT.removals, chat => removeChat(chat, notes))).filter(problem => problem !== null);
-  if (problems.length > 0) return fail(`${problems.length} of ${chats.length} chats failed, so the bubble stays (d on it tries again): ${problems.join("; ")}`);
+const PROBLEMS_SHOWN = 3;
+
+function unfinished(problems: readonly string[], chats: number): string {
+  const more = problems.length - PROBLEMS_SHOWN;
+  return `${problems.length} of ${chats} chats failed, so the bubble stays (d on it tries again): ${problems.slice(0, PROBLEMS_SHOWN).join("; ")}${more > 0 ? `; and ${more} more` : ""}`;
+}
+
+async function finish(bubble: Bubble, chats: readonly string[], left: string[], clock: Clock): Promise<Result<Removal>> {
+  const removing: Removing = { clock, notes: [], refusedUntil: null }, pace = pacer(clock);
+  const turns = chats.map(id => ({ id, ready: pace() }));
+  const problems = (await mapLimit(turns, LIMIT.removals, async turn => { await turn.ready; return removeChat(turn.id, removing); })).filter(problem => problem !== null);
+  if (problems.length > 0) return fail(unfinished(problems, chats.length));
   const reach = await syncReach(bubble.id);
   const removed = reach === "everywhere" ? await removeSynced(bubble) : await removeHere(bubble);
-  return removed.ok ? ok({ chats: chats.length, left, notes, warning: removed.data }) : removed;
+  return removed.ok ? ok({ chats: chats.length, left, notes: removing.notes, warning: removed.data }) : removed;
 }
 
 async function removeHere(bubble: Bubble): Promise<Result<string | null>> {

@@ -2,10 +2,13 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { loadConfig, paths } from "../../../config";
 import { DATA_SENTENCE } from "../../bubbles";
+import { commandEnv, currentCommand, heldText, HOLD_MS, waitWhileHeld } from "../../guard/gate";
+import { commandStarted, heldBack, stopReason } from "../../guard/registry";
 import { ToolRefusal, type Tool } from "../registry";
 import { refusal } from "./guard";
 import { artifactsPath } from "../path";
 import { hint } from "./hints";
+import { alwaysRuns } from "./cleanup";
 import { readOnly } from "./readonly";
 import { pathWithRipgrep } from "./ripgrep";
 
@@ -37,6 +40,23 @@ export function agentEnv(conversation: string, agent: string, data: string): Rec
   return { ...env, PATH: pathWithRipgrep(env.PATH ?? ""), ORCA_DATA: data, ORCA_CONVERSATION: conversation, ORCA_AGENT: agent, ORCA_ARTIFACTS: artifactsPath(conversation, agent) };
 }
 
+async function untilReleased(command: string, signal: AbortSignal): Promise<void> {
+  const held = alwaysRuns(command) ? null : await waitWhileHeld(signal, HOLD_MS);
+  if (held !== null) throw new ToolRefusal("memory-guard", heldText(`this command (it waited ${String(HOLD_MS / 1000)} s)`, held));
+}
+
+function stopNotes(id: string): string[] {
+  const why = stopReason(id);
+  return why === null ? [] : [`[stopped by orca's guard: ${why}. Do not run it again as it was; find out why and do less at once]`];
+}
+
+export function pluginAgentEnv(conversation: string, agent: string, data: string): Record<string, string> {
+  const command = currentCommand();
+  const held = command !== null && alwaysRuns(command) ? null : heldBack();
+  if (held !== null) throw new Error(heldText("this command", held));
+  return { ...agentEnv(conversation, agent, data), ...commandEnv({ conversation, agent, label: command ?? "started by a plugin tool", tool: "plugin" }).env };
+}
+
 export const bash: Tool = {
   parallel: input => typeof input.command === "string" && readOnly(input.command),
   spec: {
@@ -54,9 +74,12 @@ export const bash: Tool = {
     if (refused !== null) throw new ToolRefusal(refused.id, refused.text);
     const timeoutMs = typeof input.timeout_ms === "number" && input.timeout_ms > 0 ? Math.min(MAX_TIMEOUT_MS, Math.floor(input.timeout_ms)) : MAX_TIMEOUT_MS;
     const config = await loadConfig();
-    const env = agentEnv(ctx.conversation, ctx.agent, ctx.data);
+    await untilReleased(command, ctx.signal);
+    const tracked = commandEnv({ conversation: ctx.conversation, agent: ctx.agent, label: command, tool: "bash" });
+    const env = { ...agentEnv(ctx.conversation, ctx.agent, ctx.data), ...tracked.env };
     await mkdir(env.ORCA_ARTIFACTS ?? ctx.cwd, { recursive: true });
     const proc = Bun.spawn(["bash", "-c", `exec 2>&1\n${command}`], { cwd: ctx.cwd, env, stdout: "pipe", stdin: "ignore", detached: true });
+    commandStarted(tracked.id, proc.pid);
     let limited = false;
     const deadline = { passed: false };
     const timer = setTimeout(() => { deadline.passed = true; killGroup(proc.pid); }, timeoutMs);
@@ -79,7 +102,7 @@ export const bash: Tool = {
     }
     ctx.signal.throwIfAborted();
     const output = Buffer.concat(chunks).toString("utf8");
-    const notes: string[] = [];
+    const notes = stopNotes(tracked.id);
     const nudge = hint(command);
     if (nudge !== undefined) notes.push(nudge);
     if (limited) notes.push("[output limit reached; command terminated; saved output is incomplete]");

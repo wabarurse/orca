@@ -1,3 +1,4 @@
+import { startGuard } from "./guard/guard";
 import { mkdir } from "node:fs/promises";
 import { warmProvider } from "../api";
 import { modelNameProblem } from "../api/model";
@@ -62,6 +63,7 @@ export async function runHeadless(options: HeadlessOptions): Promise<number> {
   const release = await tryStorageLock(lockPath(conversation.id), conversation.id);
   if (release === null) { options.out(`conversation ${conversation.id} is held by a running daemon\n`); return 70; }
   void warmStart(conversation, options).catch((): void => undefined);
+  const unguard = startGuard(conversation.id, text => { process.stderr.write(text); });
   const abort = new AbortController();
   const stop = (): void => { abort.abort(new Error("interrupted")); };
   process.on("SIGINT", stop);
@@ -113,6 +115,7 @@ export async function runHeadless(options: HeadlessOptions): Promise<number> {
     status = abort.signal.aborted ? "cancelled" : "failed";
     error = errorMessage(cause);
   } finally {
+    unguard();
     idle.close();
     await flushSpans();
     rolling?.dispose();

@@ -1,14 +1,16 @@
 import { join } from "node:path";
-import { BUILD_ID, paths } from "../../config";
+import { BUILD_ID, paths, type Result } from "../../config";
 import { listConversations } from "../conversations";
 import { daemonPid, readStatus, request } from "../daemon/channel";
 import { ensureDaemon } from "../daemon/client";
+import { outlastRefusal, pacer } from "../guard/pace";
+import { CHAIN_ENV } from "../runner/chain";
 import { pidAlive, tryStorageLock } from "../lock";
 
 export type ReloadOptions = {
   build: string;
   conversations: () => Promise<string[]>;
-  start: (conversation: string) => Promise<unknown>;
+  start: (conversation: string) => Promise<Result<number>>;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   waitMs: number;
@@ -29,31 +31,37 @@ const defaults = (): ReloadOptions => ({
 
 export async function reloadRunningDaemons(options: Partial<ReloadOptions> = {}): Promise<void> {
   const o = { ...defaults(), ...options };
+  Reflect.deleteProperty(process.env, CHAIN_ENV);
   const lock = join(paths.runtime, "update-lock");
   let release = await tryStorageLock(lock, null);
   if (release === null) o.write("another update handoff is running; queued behind it");
   while (release === null) { await o.sleep(1000); release = await tryStorageLock(lock, null); }
+  const pace = pacer(o);
   try {
     await Promise.all((await o.conversations()).map(async conversation => {
-      const failure = await reloadOne(conversation, o);
+      const failure = await reloadOne(conversation, o, pace);
       if (failure !== null) o.write(`${conversation}: update not applied: ${failure}`);
     }));
     o.write("update handoffs finished. Running workers finish on their loaded builds; newly started agents use the installed binary. Reopen open TUIs to update the interface.");
   } finally { await release(); }
 }
 
-async function reloadOne(conversation: string, o: ReloadOptions): Promise<string | null> {
+async function reloadOne(conversation: string, o: ReloadOptions, pace: () => Promise<void>): Promise<string | null> {
   const pid = await daemonPid(conversation);
   const old = await readStatus(conversation);
   if (pid === null || old === null || old.state === "stopped" || old.build === o.build) return null;
   o.write(`${conversation}: ${old.build} → ${o.build}; waiting for the current turn to finish`);
+  await pace();
   await request(conversation, "stop");
   const deadline = o.now() + o.waitMs;
   while (pidAlive(pid)) {
     if (o.now() >= deadline) return "still running after the update wait; no process was killed. Run orca pull again after it finishes";
     await o.sleep(250);
   }
-  if (await daemonPid(conversation) === null) await o.start(conversation);
+  if (await daemonPid(conversation) === null) {
+    const started = await outlastRefusal(() => o.start(conversation), o);
+    if (!started.ok) return `its daemon stopped and did not start again: ${started.error}. Open the chat or run orca pull again to start it`;
+  }
   const startedBy = o.now() + o.startWaitMs;
   let running = await readStatus(conversation);
   while ((running === null || running.state === "stopped" || running.run === old.run) && o.now() < startedBy) { await o.sleep(100); running = await readStatus(conversation); }

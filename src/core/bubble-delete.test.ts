@@ -1,13 +1,16 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { paths, type Result } from "../config";
+import { paths, saveConfig, type Result } from "../config";
 import { tempHome } from "../test/home";
 import { bubbleEntries, deletePanel } from "../tui/bubbles";
 import { beginBubbleDelete, previewBubbleDelete, type Removal, type TreeCheck } from "./bubble-delete";
 import { bubblesFor, createBubble, isMisc, joinBubble, membershipLock, miscBubble, readBubble, readDeletion, removeUnusedBubble } from "./bubbles";
 import { createConversation, listConversations, markDeleting, readConversation, type Conversation } from "./conversations";
 import { tryStorageLock } from "./lock";
+import { claimLaunch } from "./guard/registry";
+import { realClock, type Clock } from "./guard/pace";
+import { defineBackground, definePlugin, noHooks, registerBuiltins } from "./plugins";
 import { newRun, writeRun } from "./runner/runs";
 import { readSettings, saveSettings } from "./sync/client";
 
@@ -32,8 +35,8 @@ describe("deleting a bubble with its chats", () => {
   const ids = (made: Made): string[] => made.chats.map(c => c.id);
   const onPage = async (id: string) => (await bubbleEntries(home.path())).entries.find(e => e.bubble.id === id) ?? null;
 
-  async function confirm(id: string, chats: string[]): Promise<Result<Removal>> {
-    const begun = await beginBubbleDelete(id, chats);
+  async function confirm(id: string, chats: string[], clock: Clock = realClock): Promise<Result<Removal>> {
+    const begun = await beginBubbleDelete(id, chats, clock);
     if (!begun.ok) return begun;
     if (begun.data.kind === "changed") throw new Error("the list changed");
     return begun.data.finish();
@@ -152,6 +155,60 @@ describe("deleting a bubble with its chats", () => {
     expect(trees({ dirty: [], unchecked: 0, ignored: 0 })).toBe("3 worktrees: none has uncommitted changes (git branches stay)");
     expect(trees({ dirty: [], unchecked: 3, ignored: 0 })).toBe("3 worktrees: could not check 3 for uncommitted changes (git branches stay)");
   });
+
+  async function withCleanup(remove: () => Promise<void>, run: () => Promise<void>): Promise<void> {
+    registerBuiltins([{ name: "cleaner", dir: join(paths.root, "cleaner"), ui: null,
+      index: async () => ({ default: definePlugin({ name: "cleaner", description: "cleaner", tools: [], prompt: [], skills: [], storage: [], hooks: noHooks(), bundles: [], guard: [], retention: [],
+        provides: [], uses: [], emits: [], on: [], ui: null, background: "./background.ts" }) }),
+      background: async () => ({ default: defineBackground({ watchers: [], memory: null, runner: null, stop: null, remove }) }) }]);
+    await saveConfig({ plugins: ["cleaner"] });
+    try { await run(); } finally { await saveConfig({ plugins: [] }); registerBuiltins([]); }
+  }
+
+  test("many chats start their plugin hosts paced like orca pull and at most four at once, and every chat's plugin cleanup runs", async () => {
+    let running = 0, most = 0, cleaned = 0;
+    await withCleanup(async () => { most = Math.max(most, ++running); await Bun.sleep(20); running--; cleaned++; }, async () => {
+      const made = await bubble("many", Array.from({ length: 13 }, (_, n) => `many ${String(n)}`)), waits: number[] = [];
+      expect((await confirm(made.id, ids(made), { now: Date.now, sleep: async ms => { waits.push(ms); } })).ok).toBe(true);
+      expect({ waits, cleaned, most }).toEqual({ waits: [3000, 6000, 9000], cleaned: 13, most: 4 });
+    });
+  }, 30_000);
+
+  test("at the start limit no host is spawned and no chat is lost: the bubble is half deleted, and finishes with every plugin cleanup once starts are allowed again", async () => {
+    let cleaned = 0;
+    await withCleanup(async () => { cleaned++; }, async () => {
+      const made = await bubble("refused", Array.from({ length: 6 }, (_, n) => `refused ${String(n)}`));
+      process.env.ORCA_SELF = JSON.stringify(["/opt/orca"]);
+      process.env.ORCA_HOST = "process";
+      for (let n = 0; n < 60; n++) claimLaunch("agent", { maxProcesses: 1000, maxStartsPerMinute: 1000 }, Date.now());
+      const spawned = spyOn(Bun, "spawn").mockImplementation(() => { throw new Error("must not start"); });
+      const allow = (): void => { delete process.env.ORCA_SELF; delete process.env.ORCA_HOST; };
+      let time = 0;
+      try {
+        const failed = await confirm(made.id, ids(made), { now: () => time, sleep: async ms => { time += ms; } });
+        expect(failed.ok ? "" : failed.error).toMatch(/^6 of 6 chats failed, so the bubble stays .*orca started 60 processes on this machine in the last minute.*; and 3 more$/);
+        expect(time).toBeLessThan(200_000);
+        expect(spawned).not.toHaveBeenCalled();
+      } finally { spawned.mockRestore(); allow(); }
+      expect([cleaned, ids(made).filter(id => existsSync(paths.meta(id))).length]).toEqual([0, 6]);
+      expect((await onPage(made.id))?.unfinished?.length).toBe(6);
+
+      expect(await confirm(made.id, [])).toMatchObject({ ok: true, data: { chats: 6, notes: [] } });
+      expect([cleaned, existsSync(paths.bubble(made.id))]).toEqual([6, false]);
+    });
+  }, 30_000);
+
+  test("a refusal that clears while the delete runs is waited out", async () => {
+    let cleaned = 0;
+    await withCleanup(async () => { cleaned++; }, async () => {
+      const made = await bubble("waited", ["w1", "w2"]);
+      process.env.ORCA_SELF = "broken";
+      process.env.ORCA_HOST = "process";
+      const allow = async (): Promise<void> => { delete process.env.ORCA_SELF; delete process.env.ORCA_HOST; };
+      try { expect(await confirm(made.id, ids(made), { now: Date.now, sleep: allow })).toMatchObject({ ok: true, data: { chats: 2, notes: [] } }); } finally { await allow(); }
+      expect(cleaned).toBe(2);
+    });
+  }, 30_000);
 
   test("with sync on, the server gets the delete; a bubble with sync off stays there; an unreachable server is reported with the retry", async () => {
     const deleted: string[] = [];

@@ -26,8 +26,9 @@ Rules:
   approved hash the host loaded, bundled with `Bun.build` from the hashed bytes into `.runtime/ui/<name>-<hash>-<build>.js` with a `.sha256` checked on
   every use; imports outside the folder or from node_modules are refused; bundles unused for 7 days go on the next build), through `orca/ui` (`src/tui/plugin-ui/api.ts`, OpenTUI renderables re-exported from
   the TUI's own copy, registered by `src/tui/plugin-ui/modules.ts`; `orca/ui/testing` for plugin tests). It exports
-  `components: { boxes, tabs }`; a box whose component is missing, failing or slow falls back to its saved parts, a tab
-  to its `host.tab` rows; a throw that escapes it (traced by the plugin callback it came from through an AsyncLocalStorage,
+  `components: { boxes, tabs, inline }`; a box whose component is missing, failing or slow falls back to its saved parts, a tab
+  to its `host.tab` rows, an inline link (a markdown link in a reply whose scheme the plugin claims in plugin.json
+  `schemes`, drawn by `src/tui/plugin-ui/inline.ts` while the markdown renders) to its label; a throw that escapes it (traced by the plugin callback it came from through an AsyncLocalStorage,
   the renderable a mouse handler sits on, or the stack; `src/tui/plugin-ui/faults.ts`) is logged instead of ending
   the TUI, and one of no known plugin goes to `.runtime/tui.log` as orca's. Known gaps (Bun/OpenTUI, no crash either way): Bun drops
   the context in `queueMicrotask`, so a throw there is logged as orca's; OpenTUI timers that bypass the renderer's
@@ -117,7 +118,9 @@ What the core is:
   ones the user confirmed (a difference deletes nothing and asks again) and marks them all `deleting`. Marking
   (`markDeletingIn`) and every bubble change of a chat (`moveChat`) hold `.runtime/bubble-locks/chat-<id>`: a chat that
   has left is skipped and reported, a marked one can no longer move. Its `finish` runs
-  `removeConversation` per chat, then `removeUnusedBubble`, then `deleteEverywhere` when the bubble syncs. A failed chat
+  `removeConversation` per chat (four at once, starts paced by `guard/pace.ts` like a pull handoff: ten, then one every
+  3 s; a refused plugin host start is waited out for 120 s and then keeps the chat, since its plugins' cleanup has not
+  run; a single chat's delete skips that cleanup with a note instead), then `removeUnusedBubble`, then `deleteEverywhere` when the bubble syncs. A failed chat
   keeps the bubble, shown as "half deleted"; `d` again finishes it. Misc is refused.
 - A merged source has `mergedInto` in its `bubble.json` (local, not synced) and is left out of the Bubbles page, the
   picker and `orca bubbles` (`--all` lists it) until a chat joins it or its target is gone (`mergedAway`). One merged before that field existed is recognised
@@ -154,6 +157,30 @@ What the core is:
   and commands); a host that answers nothing for 30 s while a call waits is killed and the next call starts a new
   one; a host of another build is stopped only by a client that started after it; hooks other than `tool.after`
   and reads are asked again when the host restarted mid-call; the host exits when its `meta.json` is gone.
+- Starting orca from orca (`src/core/runner/self.ts`, `chain.ts`): only the compiled binary, `src/cli/main.ts` or an
+  explicit `ORCA_SELF` is ever started as a daemon, plugin host or agent; a script that imports orca gets an error
+  instead of being run again. Each of those starts adds its time to `ORCA_LAUNCH_CHAIN`, which everything below inherits;
+  a chain ends at `maxLaunchDepth` (config.toml, 8) starts within 5 minutes. The daemons an `orca pull` handoff restarts
+  begin a fresh chain: it replaces running daemons of another build one for one, so a loop cannot grow through it.
+- The guard (`src/core/guard/`) is shared by every chat through one SQLite file, `.runtime/guard/guard.sqlite`; its folder
+  is handed down as `ORCA_GUARD_DIR`, so a child with another `ORCA_HOME` still counts, while tests get their own.
+  Starting a daemon, host or agent claims a slot in one transaction (`claimLaunch`): `maxProcesses` live ones (0 = 3 per GB
+  of memory, 24 to 120) and `maxStartsPerMinute` (60); a row counts only while its pid still has the start time it was
+  recorded with, a start that never came up for 120 s. A refusal (`runner/refusal.ts`) is not retried for 30 s by the
+  TUI's wake or by host calls; a pull handoff paces its restarts and waits a refusal out.
+  Commands of agents (`bash`, and plugins through `agentEnv`) carry their id in `ORCA_COMMAND`; `trees.ts` finds a
+  command's processes by parent, process group and that mark, never daemons, hosts, agents, apps or anything that holds a
+  terminal the command was not started in. One daemon, host, agent or `-p` run holds the lease and samples memory twice a
+  second (`darwin.ts` through libSystem, `linux.ts` through /proc; no child processes).
+  Two triggers stop a command's tree, each pid's start time checked first: processes (`crowd.ts`: over
+  `maxTreeProcesses`, 200, for 10 s, or 60 and more after climbing steadily by 30 in a minute, counted live so short
+  commands do not add up), and critical memory (`level.ts`), but only a tree that caused a real part of the fall or a
+  dominant one while the system itself is critical. The memory level comes from the time left at the current fall, the
+  system's pressure level and a last floor (`memoryFloorPercent`, 2); a low but steady amount is fine. Warning, or
+  `maxCommandProcesses` (1000), holds new agents and commands (`heldBack`); commands that read or stop things
+  (`tools/bash/cleanup.ts`) and the user's own daemon and host still start. `agentEnv` throws in a plugin tool while held,
+  unless the tool's `command` input is such a command. A failed reading or a state older than 10 s holds nothing.
+  `memoryGuard = false` turns the memory part off.
 - Accounts (`src/api/auth/`): a named account is `<provider>:<name>`. Only Claude and OpenAI are built in:
   subscriptions (Claude, Codex OAuth) and API keys (`orca login openai|anthropic <name> --key`; `src/api/auth/api-keys.ts`,
   stored 0600 under `.runtime/auth/api-keys/<provider>/`, checked once on save). Anthropic keys use the native Messages

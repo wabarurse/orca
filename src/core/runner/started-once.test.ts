@@ -174,6 +174,7 @@ describe("a daemon is started once", () => {
   });
 
   async function slowRunner(name: string) {
+    process.env.ORCA_SELF = JSON.stringify([process.execPath, main]);
     const c = await createConversation(home.path(), name);
     const seen = { starts: 0 };
     const gate = Promise.withResolvers<null>();

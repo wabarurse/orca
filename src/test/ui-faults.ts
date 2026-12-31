@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 import { paths, saveConfig } from "../config";
 import { createConversation } from "../core/conversations";
+import { openTranscript } from "../core/transcript";
 import { stopHost } from "../core/host/client";
 import { runPluginCommand } from "../core/host/remote";
 import { pluginHash } from "../core/plugins/loader";
@@ -29,7 +30,11 @@ export const components = { boxes: {}, tabs: { board: ({ ctx, width, height }) =
       if (key.text === "n") { void Promise.reject(7); return true; }
       return false;
     } };
-} } };
+} }, inline: { note: ({ label }) => ({ spans: ["◆", label], onHover: null, onClick: () => {
+  if (globalThis.ORCA_UI_FAULT === "link-sync") throw new Error("link sync boom");
+  if (globalThis.ORCA_UI_FAULT === "link-timer") { setTimeout(() => { throw new Error("link timer boom"); }, 1); return; }
+  return Promise.reject("link async boom");
+} }) } };
 `;
 
 const dest = join(paths.plugins, "example-host");
@@ -39,6 +44,7 @@ writeFileSync(join(dest, "ui.ts"), UI);
 await saveConfig({ plugins: ["example-host"], approved: [`example-host@${await pluginHash(dest)}`] });
 const conversation = await createConversation(mkdtempSync(join(tmpdir(), "orca-ui-faults-")), "faults");
 await runPluginCommand(conversation.id, "example-host", "add", "buy milk", async () => null);
+if (mode.startsWith("link")) await openTranscript(paths.transcript(conversation.id, "orchestrator")).append({ type: "message", inbox: [], message: { role: "assistant", content: "see [press](note:n1) now" } });
 
 const piped: Proc = {
   on: (event, listener) => process.on(event, reason => { if (lostTerminal(reason)) { if (process.env.DEBUG_UI === "1") process.stderr.write(`IGNORED ${String(reason)}\n`); } else listener(reason); }),
@@ -73,6 +79,22 @@ const until = async (wanted: string): Promise<string> => {
   return shown;
 };
 const press = async (name: string, ctrl: boolean): Promise<void> => { setup.mockInput.pressKey(name, { ctrl }); await Bun.sleep(40); };
+const read = (file: string): string => { try { return readFileSync(file, "utf8"); } catch { return ""; } };
+const uiLog = (): string => read(join(paths.logs(conversation.id), "ui.log"));
+if (mode.startsWith("link")) {
+  const drawn = await until("see ◆press now");
+  const lines = drawn.split("\n"), row = lines.findIndex(line => line.includes("see ◆press"));
+  await setup.mockMouse.click((lines[row] ?? "").indexOf("press"), row);
+  for (let i = 0; i < 200 && !uiLog().includes("boom"); i++) await Bun.sleep(20);
+  await app.refresh();
+  const label = (await until(mode === "link-sync" ? "see ◆press now" : "see press now")).includes("see press now");
+  await setup.mockInput.typeText("still here");
+  const alive = await until("still here");
+  process.stdout.write(`${JSON.stringify({ board: drawn.includes("see ◆press now"), fallback: label, log: uiLog(), global: read(paths.tuiLog), flash: alive.includes("still here") })}\n`);
+  app.stop();
+  await stopHost(conversation.id);
+  process.exit(0);
+}
 await press("a", true);
 await until("[Agents]");
 await press("4", false);
@@ -86,8 +108,7 @@ if (mode === "mouse" || mode === "mouse-string") {
 else await press(KEYS[mode] ?? "x", false);
 const after = await until(mode === "orca" ? "orca: core boom" : "buy milk");
 await Bun.sleep(100);
-const read = (file: string): string => { try { return readFileSync(file, "utf8"); } catch { return ""; } };
-const log = read(join(paths.logs(conversation.id), "ui.log"));
+const log = uiLog();
 const global = read(paths.tuiLog);
 process.stdout.write(`${JSON.stringify({ shown: process.env.DEBUG_UI === "1" ? [board, after] : [], board: board.includes("faulty board"), fallback: after.includes("buy milk") && !after.includes("faulty board"), log, global, flash: after.includes("orca: core boom") })}\n`);
 app.stop();
