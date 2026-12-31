@@ -1,3 +1,4 @@
+import { openInBrowser } from "../api/auth/open-browser";
 import { fail, ok, type Result } from "../config";
 import { rejectsArguments, type Ask, type CoreCommand, type CommandContext } from "../core/commands";
 import { listConversations, readConversation, type Conversation } from "../core/conversations";
@@ -23,7 +24,7 @@ export function cliContext(given: string | null, cwd: string, out: Out): Command
     ensureDaemon: conversation => ensureDaemon(conversation, null),
     stopAgents,
     write: text => { out(`${text}\n`); },
-    openBrowser: async url => { Bun.spawn(process.platform === "darwin" ? ["open", url] : ["xdg-open", url], { stdout: "ignore", stderr: "ignore" }); },
+    openBrowser: async url => (await openInBrowser(url)).ok,
     handOver: async argv => {
       if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) return fail("Gemini needs an interactive terminal; run this command from your terminal");
       const target = given ?? process.env.ORCA_CONVERSATION ?? null;

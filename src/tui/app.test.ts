@@ -6,6 +6,9 @@ import { main } from "../cli/main";
 import { loadConfig, paths, saveConfig, type Result } from "../config";
 import { drainEvents } from "../core/events";
 import { createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin } from "../core/bubbles";
+import { writeStored } from "../api/auth/api-keys";
+import { saveClaudeTokens } from "../api/auth/claude";
+import { missingAccount } from "../core/missing-account";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
 import { createConversation, markDeleting, readConversation } from "../core/conversations";
@@ -35,7 +38,7 @@ import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, search
 import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
 import { paletteSelected } from "./orcs";
 
-const NO_TAB: Pick<AppDeps, "conversation" | "newTab" | "tab"> = { conversation: null, newTab: async () => ({ ok: false, error: "no tab here" }), tab: null };
+const NO_TAB: Pick<AppDeps, "conversation" | "newTab" | "tab" | "missingAccount"> = { conversation: null, newTab: async () => ({ ok: false, error: "no tab here" }), tab: null, missingAccount: async () => null };
 
 describe("the app", () => {
   const home = tempHome("tui");
@@ -84,7 +87,7 @@ for await (const line of console) {
       const s = state.screen;
       if (s === null) return "";
       const plain = (rows: string[]): string => Bun.stripANSI(rows.join("\n"));
-      return s.kind === "page" ? plain(s.rows) : plain([...s.items.flatMap(i => i.kind === "fold" ? [i.title, ...i.rows] : i.rows), ...s.tail, ...s.footer, ...(s.overlay?.rows ?? [])]);
+      return s.kind === "page" ? plain(s.rows) : plain([...s.items.flatMap(i => i.kind === "fold" ? [i.title, ...i.rows] : i.rows), ...s.tail, ...s.notices.flatMap(n => n.rows), ...s.footer, ...(s.overlay?.rows ?? [])]);
     };
     const shows = async (wanted: string, ms = 1000): Promise<string> => {
       for (let waited = 0; waited < ms && !text().includes(wanted); waited += 20) await Bun.sleep(20);
@@ -97,16 +100,32 @@ for await (const line of console) {
     return { terminal, press, type, text, shows, act, dismiss, header, command, titles, directories, screen: (): screens.Screen | null => state.screen };
   }
 
-  async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab, tab: AppDeps["tab"] = null) {
+  function pickerOf(a: App): (t: { shows: (wanted: string, ms: number) => Promise<string>; press: (...keys: Key[]) => Promise<void> }) => Promise<void> {
+    const offer = a["offerBubble"].bind(a);
+    let offered: Promise<void> | null = null;
+    a["offerBubble"] = () => { offered = offer(); return offered; };
+    return async t => {
+      if (offered === null) return;
+      if ((await t.shows("bubble for this chat", 5000)).includes("bubble for this chat")) await t.press({ name: "escape" });
+      await offered;
+    };
+  }
+
+  async function eventually(ready: () => boolean | Promise<boolean>, ms = 5000): Promise<void> {
+    for (let waited = 0; waited < ms && !await ready(); waited += 20) await Bun.sleep(20);
+  }
+
+  async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab, tab: AppDeps["tab"] = null, missing: AppDeps["missingAccount"] = NO_TAB.missingAccount) {
     const t = fakeTerminal();
     const started: string[] = [];
     const stopped: string[] = [];
     const exits: number[] = [];
     const copied: string[] = [];
     const a = new App({ terminal: t.terminal, directory: dir, now: () => now, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; }, pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
-      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab, tab });
+      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab, tab, missingAccount: missing });
+    const leavePicker = pickerOf(a);
     await a.start();
-    await t.dismiss();
+    await leavePicker(t);
     return { ...t, app: a, started, stopped, exits, copied };
   }
 
@@ -416,6 +435,181 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.type("/accounts");
       await t.press({ name: "enter" });
       expect(await t.shows("no accounts")).toContain("/accounts: no accounts; login signs in");
+    });
+
+    test("over ssh /login shows the steps with the command and the link on their own lines, and pasting into the input still works", async () => {
+      process.env.SSH_CONNECTION = "192.168.1.5 50000 192.168.1.9 22";
+      const t = await app(home.path());
+      try {
+        await t.command("/login anthropic work");
+        await t.shows("waiting for login");
+        const screen = t.screen();
+        const lines = screen?.kind === "chat" ? screen.notices.find(n => n.key === "signing")?.rows.map(row => Bun.stripANSI(row)) ?? [] : [];
+        expect(lines).toHaveLength(16);
+        expect(lines[4]).toMatch(/^     ssh -NL 53692:localhost:53692 \S+@192\.168\.1\.9$/);
+        expect(lines[8]).toMatch(/^     http:\/\/localhost:53692\/login\/[\w-]+$/);
+        expect(lines.at(-1)).toBe("waiting for login…   esc cancels");
+        await t.press({ name: "paste", text: "pasted while waiting" });
+        await t.act({ kind: "copy", text: "abc" });
+        const after = await t.shows("copied 3 characters");
+        expect(after).toContain("pasted while waiting");
+        expect(after).toContain("waiting for login…");
+        expect(t.copied).toEqual(["abc"]);
+        await t.press({ name: "escape" });
+        await t.shows("login cancelled");
+      } finally { delete process.env.SSH_CONNECTION; t.app.stop(); }
+    });
+
+    test("copying from a note leaves the note on the screen", async () => {
+      const t = await app(home.path());
+      await t.command("/nonsense");
+      expect(await t.shows("unknown command /nonsense")).toContain("unknown command /nonsense");
+      await t.act({ kind: "copy", text: "nonsense" });
+      expect(await t.shows("copied 8 characters")).toContain("unknown command /nonsense");
+      t.app.stop();
+    });
+
+    test("without any account the TUI says to run /login, keeps the message, and gives it back after signing in", async () => {
+      const previous = process.env.ORCA_HOME;
+      process.env.ORCA_HOME = mkdtempSync(join(home.path(), "no-account-"));
+      const t = await app(home.path(), 0, NO_TAB.newTab, null, id => missingAccount(id, null));
+      try {
+        const id = t.app.conversationId();
+        await eventually(async () => { await t.app.refresh(); return t.text().includes("no account is signed in yet"); });
+        expect(t.text()).toContain("no account is signed in yet. run /login first.");
+        await t.command("fix the build");
+        const refused = await t.shows("was not sent");
+        expect(refused).toContain("your message was not sent. it comes back here once that's done.");
+        expect(refused).not.toContain("› fix the build");
+        expect(await pending(id, "orchestrator")).toEqual([]);
+
+        await saveClaudeTokens("default", { accessToken: "test-access", refreshToken: "test-refresh", expiresAt: Date.now() + 3_600_000 });
+        await t.app.refresh();
+        expect(t.text()).toContain("› fix the build");
+        expect(t.text()).not.toContain("no account");
+        await t.press({ name: "enter" });
+        await eventually(async () => (await pending(id, "orchestrator")).length > 0);
+        expect((await pending(id, "orchestrator")).map(item => item.message.text)).toEqual(["fix the build"]);
+
+        await saveConfig({ model: "gpt-5.5" });
+        await t.app.refresh();
+        expect(t.text()).toContain("gpt-5.5 runs on openai, and no openai account is signed in. run /login openai, or pick another model with /model (signed in: anthropic:default).");
+        await saveConfig({ model: "claude-opus-5-5", account: "work" });
+        await t.app.refresh();
+        expect(t.text()).toContain("anthropic:work is not signed in. run /login anthropic work, or switch with /accounts (signed in: anthropic:default).");
+      } finally { t.app.stop(); if (previous !== undefined) process.env.ORCA_HOME = previous; }
+    });
+
+    const accountGate = (blocked: { on: boolean }): AppDeps["missingAccount"] => async () => blocked.on ? { kind: "none" } : null;
+
+    test("every message sent without an account comes back, joined with the draft typed meanwhile and with all images", async () => {
+      const blocked = { on: true };
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-held-")), 0, NO_TAB.newTab, null, accountGate(blocked));
+      const id = t.app.conversationId();
+      t.app["images"] = ["/tmp/one.png"];
+      await t.command("first");
+      await t.shows("was not sent");
+      t.app["images"] = ["/tmp/two.png"];
+      await t.command("second");
+      await t.press({ name: "paste", text: "still typing" });
+      t.app["images"] = ["/tmp/three.png"];
+      blocked.on = false;
+      await t.app.refresh();
+      expect(t.app["input"].value).toBe("first\n\nsecond\n\nstill typing");
+      expect(t.text()).toContain("3 images attached");
+      expect(await pending(id, "orchestrator")).toEqual([]);
+      await t.press({ name: "enter" });
+      await Bun.sleep(100);
+      expect((await pending(id, "orchestrator")).map(item => [item.message.text, item.message.images]))
+        .toEqual([["first\n\nsecond\n\nstill typing", ["/tmp/one.png", "/tmp/two.png", "/tmp/three.png"]]]);
+      t.app.stop();
+    });
+
+    test("an account check that answers after a newer one changes nothing: the message goes out and no notice comes back", async () => {
+      const older = Promise.withResolvers<{ kind: "none" }>();
+      const checks = { slow: false };
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-older-")), 0, NO_TAB.newTab, null, async () => checks.slow ? older.promise : null);
+      checks.slow = true;
+      await t.command("send me");
+      checks.slow = false;
+      await t.app.refresh();
+      older.resolve({ kind: "none" });
+      await eventually(async () => (await pending(t.app.conversationId(), "orchestrator")).length > 0, 1000);
+      expect((await pending(t.app.conversationId(), "orchestrator")).map(item => item.message.text)).toEqual(["send me"]);
+      expect(t.text()).not.toContain("no account is signed in");
+      expect(t.header()).toContain("anthropic:default");
+      t.app.stop();
+    });
+
+    test("a held message stays with its chat", async () => {
+      const blocked = { on: true };
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-held-chat-"));
+      const other = await createConversation(dir, "other");
+      await Bun.sleep(5);
+      await createConversation(dir, "first");
+      const t = await app(dir, 0, NO_TAB.newTab, null, accountGate(blocked));
+      const first = t.app.conversationId();
+      await t.command("for the first chat");
+      await t.shows("was not sent");
+      await openOrc(t, t.app, other.id);
+      blocked.on = false;
+      await t.app.refresh();
+      expect(t.app["input"].value).toBe("");
+      await openOrc(t, t.app, first);
+      await t.app.refresh();
+      expect(t.app["input"].value).toBe("for the first chat");
+      t.app.stop();
+    });
+
+    test("a message that fails to send after a chat switch waits for its own chat, images included", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-switched-"));
+      const other = await createConversation(dir, "other");
+      await Bun.sleep(5);
+      await createConversation(dir, "first");
+      const gate = Promise.withResolvers<null>();
+      const checks = { held: false };
+      const t = await app(dir, 0, NO_TAB.newTab, null, async () => checks.held ? gate.promise : null);
+      const first = t.app.conversationId();
+      t.app["images"] = ["/tmp/first.png"];
+      checks.held = true;
+      await t.command("for the first chat");
+      checks.held = false;
+      await openOrc(t, t.app, other.id);
+      gate.reject(new Error("could not send"));
+      expect(await t.shows("could not send")).not.toContain("image attached");
+      expect(t.app["images"]).toEqual([]);
+      await openOrc(t, t.app, first);
+      await t.app.refresh();
+      expect(t.app["input"].value).toBe("for the first chat");
+      expect(t.app["images"]).toEqual(["/tmp/first.png"]);
+      t.app.stop();
+    });
+
+    test("a model from a plugin: no wrong claim about accounts, and a plugin host that hangs, fails or throws never stops a message", async () => {
+      const previous = process.env.ORCA_HOME;
+      process.env.ORCA_HOME = mkdtempSync(join(home.path(), "plugin-only-"));
+      const hosts: [string, (() => Promise<string>)][] = [
+        ["starting", () => new Promise<string>(() => {})],
+        ["failed", async () => "none"],
+        ["throwing", async () => { throw new Error("host is gone"); }],
+      ];
+      try {
+        await writeStored("openrouter", "default", { apiKey: "sk-or-test" }, null);
+        await saveConfig({ model: "vendor/model" });
+        for (const [name, routeOf] of hosts) {
+          const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-plugin-only-")), 0, NO_TAB.newTab, null, id => missingAccount(id, null, routeOf));
+          expect(t.text()).not.toContain("signed in");
+          await t.command(`hello ${name}`);
+          for (let waited = 0; waited < 3000 && (await pending(t.app.conversationId(), "orchestrator")).length === 0; waited += 50) await Bun.sleep(50);
+          expect((await pending(t.app.conversationId(), "orchestrator")).map(item => item.message.text)).toEqual([`hello ${name}`]);
+          t.app.stop();
+        }
+        const chat = await createConversation(home.path(), "native");
+        const missing = await missingAccount(chat.id, "claude-opus-5-5");
+        expect(missing).toEqual({ kind: "provider", model: "claude-opus-5-5", provider: "anthropic", others: ["openrouter:default"] });
+        expect(await missingAccount(chat.id, "vendor/model", async () => "openrouter")).toBeNull();
+        expect(await missingAccount(chat.id, "vendor/model")).toBeNull();
+      } finally { if (previous !== undefined) process.env.ORCA_HOME = previous; }
     });
 
     test("an API key is typed into a hidden field that the screen and the key log never show", async () => {
@@ -866,8 +1060,6 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       registerBuiltins([EXAMPLE]);
       await saveConfig({ plugins: ["example"] });
       const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-archive-")));
-      await Bun.sleep(50);
-      await t.press({ name: "escape" });
       for (const text of ["/pin first", "/pin second"]) { await t.type(text); await t.press({ name: "enter" }); }
       await t.press({ name: "a", ctrl: true }, { name: "char", text: "4" });
       expect(await t.shows("[Pins]")).toContain("second");
@@ -1002,9 +1194,9 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-code-")), now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }),
         clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; },
         pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
+      const leavePicker = pickerOf(a);
       await a.start();
-      await Bun.sleep(50);
-      await t.press({ name: "escape" });
+      await leavePicker(t);
       await t.press({ name: "o", ctrl: true });
       expect(await t.shows("no code block")).toContain("no code block in this chat to copy");
       const long = "rm -rf /Applications/Tourbillon.app && cp -R ~/Documents/github/tourbillon/build/Tourbillon.app /Applications/ && open /Applications/Tourbillon.app";
@@ -1027,12 +1219,15 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }),
         copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
+      const offer = a["offerBubble"].bind(a);
+      const offered = Promise.withResolvers<void>();
+      a["offerBubble"] = async () => { await offer(); offered.resolve(); };
       await a.start();
       expect(await t.shows("bubble for this chat")).toContain("misc (no project)");
       await t.press({ name: "down" }, { name: "enter" });
       expect(t.text()).toContain(`name the new bubble: ${basename(dir)}`);
       await t.press({ name: "enter" });
-      await Bun.sleep(50);
+      await offered.promise;
       const first = await readConversation(a.conversationId());
       const made = first === null || first.bubble === null ? null : await readBubble(first.bubble);
       expect(made?.name).toBe(basename(dir));
@@ -1043,8 +1238,9 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
 
       await t.press({ name: "n", ctrl: true });
       expect(await t.shows("bubble for the new chat")).toContain(basename(dir));
+      const beforeNone = a.conversationId();
       await t.press({ name: "enter" });
-      await Bun.sleep(50);
+      await eventually(() => a.conversationId() !== beforeNone);
       const none = await readConversation(a.conversationId());
       expect(none?.noBubble).toBe(false);
       const misc = none === null || none.bubble === null ? null : await readBubble(none.bubble);
@@ -1056,8 +1252,9 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
 
       await t.press({ name: "n", ctrl: true });
       expect(await t.shows("bubble for the new chat")).not.toContain("misc ·");
+      const beforeAgain = a.conversationId();
       await t.press({ name: "enter" });
-      await Bun.sleep(50);
+      await eventually(() => a.conversationId() !== beforeAgain);
       const again = await readConversation(a.conversationId());
       expect(again?.id).not.toBe(none?.id);
       expect(again?.bubble).toBe(misc?.id ?? "");
@@ -1199,7 +1396,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const t = await app(dir);
       expect(t.app.conversationId()).toBe(open.id);
       await t.app.refresh();
-      const footer = (): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.join("\n")) : ""; };
+      const footer = (): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI([...screen.notices.flatMap(n => n.rows), ...screen.footer].join("\n")) : ""; };
       expect(footer()).toContain("◆ asks-a-question is waiting on you · Ctrl+K");
       expect(footer()).not.toContain("quiet");
       expect(footer()).toContain("3 orcs · Ctrl+K");

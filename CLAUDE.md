@@ -206,6 +206,24 @@ What the core is:
   `{"provider": ...}` that the Anthropic client drops and `estimate` skips, images, retries and deadlines) and the
   storage helpers (`readStored`, `writeStored`, `serverAddress`, `loginOAuth`) are exported from `orca/plugin` for
   them.
+- Browser sign-ins share `loginOAuth` (`src/api/auth/oauth.ts`). `browserPlace` (`browser-place.ts`) decides whether the
+  link opens on this machine (orca opens it, `open-browser.ts`) or needs the ssh tunnel steps, where no browser is
+  opened: tmux's session environment first, then `SSH_CONNECTION` / `SSH_TTY`; Linux with neither ssh nor a display
+  gets the steps with a placeholder address. Other multiplexers keep the variables they started with, so those can be
+  stale. The words are in `login-text.ts`: `loginLines` builds typed lines (title, step, code, note, wait, blank),
+  `loginText` is what `write` and a plugin's `ui.say` carry, `readLoginText` gets the lines back for drawing
+  (`signInRows`, `src/tui/view.ts`). A plugin's login runs it in the plugin host, with that process's
+  environment. `missingAccount` (`src/core/missing-account.ts`) is the one check for "no account for this model": it
+  reads saved accounts from disk, asks the plugin host only for a plugin model's provider, and answers "nothing
+  missing" after 1 s, on an error or for an unknown provider. The TUI shows it and holds messages until it clears;
+  `orca -p` exits 1 with it.
+- First run: `enter` (`src/tui/app.ts`) shows `LoginScreen` (`src/tui/login-screen.ts`) before any chat is made or drawn
+  when `neverSignedIn` finds no stored account at all. It only looks at files (subscriptions, keys and addresses of any
+  provider, Google profiles), so a broken or expired login, or a plugin that is not loaded, never brings it up. "Other
+  ways" makes the chat early, because plugin providers need its host; going back or quitting removes it. After the login `modelForFirstLogin`
+  (`src/core/settings.ts`) moves the default model, and an opened chat's own model, to the account's first model when
+  their provider has no account. With only a Google account there is no such model, so `onGoogleOnly`
+  (`missing-account.ts`) puts chats made in the TUI on it instead.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% of the window by default (~50k verbatim tail). `[[compaction.overrides]]` in config.toml (`model` exact id,
   optional `account` `<provider>:<name>`, `trigger` 0.05–0.9; `src/config/compaction.ts`, resolved at every boundary by
@@ -311,6 +329,9 @@ What the core is:
   messages); Ctrl+O there opens `orca open <id>` in a new tmux or Rex window (`src/tui/new-tab.ts`) or copies that
   command. An orc waits on you when it has pending confirms or its transcript changed after `seen.json`, which the TUI
   showing it rewrites (`markSeen`, `src/core/viewer.ts`).
+- What shows above the composer (login steps, notes, queued messages) is `ChatScreen.notices`: whole logical lines that
+  wrap on screen, so a selection copies them unbroken; a notice is redrawn only when its rows change. `footer` (pick
+  lists, the composer) is not selectable: its mouse events go to the input.
 - The composer is one `TextInput` (`src/tui/components/text-input.ts`; pure model `editor.ts`, `undo.ts`).
   `ORCA_KEYLOG=/tmp/orca-keys.log bun run dev` logs what each key delivers. Terminal notifications (OSC 9/99/777,
   7501 tab status, 9;4 progress) are written only by the visible TUI through OpenTUI's `NativeSession.write`.

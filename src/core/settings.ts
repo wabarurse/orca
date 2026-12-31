@@ -2,11 +2,12 @@ import { antigravityModels } from "../api/antigravity-models";
 import { checkAntigravityProfile, readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import type { Provider } from "../api";
 import { accountPatch, configuredProfile, readApiKey, type Account, type ProviderName } from "../api/auth";
-import { isNative, UNROUTED, modelCapabilities, modelContextLimit, modelNameProblem, offersModel, providerFor, someOf } from "../api/model";
-import { errorMessage, loadConfig, ok, fail, paths, saveConfig, type Result } from "../config";
+import { builtInModels, isNative, UNROUTED, modelCapabilities, modelContextLimit, modelNameProblem, offersModel, providerFor, someOf } from "../api/model";
+import { defaults, errorMessage, loadConfig, ok, fail, paths, saveConfig, type Result } from "../config";
 import { busy } from "./daemon/client";
 import { readConversation, saveConversation, type Conversation } from "./conversations";
 import { withStorageLock } from "./lock";
+import { onGoogleOnly } from "./missing-account";
 import { learnCatalog } from "./session";
 import { allAccounts, listedModel, loadRoutes, modelProvider, pluginRoute, pluginRoutes, preferredModel, providerNamed, providerOf, providerWarning, unservedModel } from "./providers";
 
@@ -249,27 +250,60 @@ async function keyedAccount(conversation: string, account: Account): Promise<boo
   return true;
 }
 
+async function firstModel(conversation: string, account: Account, model: string): Promise<Result<string>> {
+  const loaded = await providerNamed(conversation, account.provider, account.profile);
+  if (!loaded.ok) return loaded;
+  const listing = await listModels(loaded.data);
+  if (!listing.ok && !isNative(account.provider)) return fail(`${listing.error} This chat keeps ${model}.`);
+  const offered = listing.ok ? listing.data : [];
+  const next = await keyedAccount(conversation, account) ? defaultModel(account.provider, offered) : offered.at(0);
+  return next === undefined ? fail(noModels(account, model)) : ok(next);
+}
+
+const builtInModel = (provider: ProviderName): string | null => [defaults.model, ...builtInModels()].find(id => providerFor(id) === provider) ?? null;
+
+async function modelsToMove(chat: Conversation | null, model: string, signedIn: Account[]): Promise<{ chat: boolean; config: boolean }> {
+  const unserved = async (id: string): Promise<boolean> => {
+    const provider = chat === null ? providerFor(id) : await providerOf(chat.id, id);
+    return !signedIn.some(account => account.provider === provider);
+  };
+  const own = chat?.antigravity === null ? chat.model : null;
+  return { chat: own !== null && await unserved(own), config: await unserved(model) };
+}
+
+export async function modelForFirstLogin(chat: Conversation | null): Promise<Result<string | null>> {
+  const { model } = await loadConfig();
+  const signedIn = (await allAccounts(chat?.id ?? null)).filter(account => account.ok);
+  const [first] = signedIn;
+  if (first === undefined) {
+    if (chat !== null) await onGoogleOnly(chat);
+    return ok(null);
+  }
+  const moves = await modelsToMove(chat, model, signedIn);
+  if (!moves.chat && !moves.config) return ok(null);
+  const found = await firstModel(chat?.id ?? "", first, model);
+  const next = found.ok ? found.data : builtInModel(first.provider);
+  if (next === null) return found.ok ? ok(null) : found;
+  if (chat !== null && moves.chat) await setModel(chat, next);
+  await saveConfig({ ...(moves.config ? { model: next } : {}), ...accountPatch(first.provider, first.profile) });
+  return ok(found.ok ? null : `couldn't load your models. you start on ${next}, /model changes it.`);
+}
+
 export async function useAccount(conversation: Conversation, account: Account): Promise<Result<{ conversation: Conversation; note: string }>> {
   const model = conversation.model ?? (await loadConfig()).model;
   if (conversation.antigravity !== null && await busy(conversation.id)) return fail("Wait for this chat’s current turn to finish before switching accounts.");
-  const plugin = !isNative(account.provider);
-  const keyed = await keyedAccount(conversation.id, account);
   if (await providerOf(conversation.id, model) === account.provider) {
     await saveConfig(accountPatch(account.provider, account.profile));
     const next = { ...conversation, antigravity: null };
     if (conversation.antigravity !== null) await saveConversation(next);
-    const listed = keyed ? await keyModels(conversation.id, account) : null;
+    const listed = await keyedAccount(conversation.id, account) ? await keyModels(conversation.id, account) : null;
     const missing = listed !== null && listed.length > 0 && !listed.includes(model);
     const where = missingWhere(account.provider);
     return ok({ conversation: next, note: `using ${account.id} from the next request${missing ? `; ${model} ${where}, pick one with /model` : ""}${missing ? "" : await contextNote(conversation.id, model)}` });
   }
-  const loaded = await providerNamed(conversation.id, account.provider, account.profile);
-  if (!loaded.ok) return loaded;
-  const listing = await loaded.data.models().then((ids): Result<string[]> => ok(ids), (error: unknown): Result<string[]> => fail(errorMessage(error)));
-  if (!listing.ok && plugin) return fail(`${listing.error} This chat keeps ${model}.`);
-  const offered = listing.ok ? listing.data : [];
-  const next = keyed ? defaultModel(account.provider, offered) : offered.at(0);
-  if (next === undefined) return fail(noModels(account, model));
+  const found = await firstModel(conversation.id, account, model);
+  if (!found.ok) return found;
+  const next = found.data;
   await saveConfig(accountPatch(account.provider, account.profile));
   const moved = await setModel({ ...conversation, antigravity: null }, next);
   if (!moved.ok) return moved;
