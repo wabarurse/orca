@@ -24,7 +24,8 @@ A bundle leaves out `node_modules`, `.venv`, `venv`, `__pycache__`, `dist`, `bui
 ## Deletions
 
 One rule for bubbles, plugins and items: the later stamp wins, deletion or edit. Migration 0008 adds
-`bubbles.deleted_stamp` (older deletions get their `deleted_at`) and `plugin_deletions` (name, last hash, stamp,
+`bubbles.deleted_stamp` (bubbles deleted before it get the migration's time, so only an edit made after the deploy
+revives one) and `plugin_deletions` (name, last hash, stamp,
 device). Neither is ever purged; a deleted plugin's versions count as replaced and go with the cleanup.
 
 - A bubble's deletion is a change with the key `bubble:deleted` in its normal sync call. It is accepted when its stamp

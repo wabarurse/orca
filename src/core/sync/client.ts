@@ -88,7 +88,7 @@ async function dropDeleted(scope: string, name: string, canRevive: boolean): Pro
   const result: ScopeResult = { ...blank(scope, name), outcome: "removed" };
   const chats = [...new Set([...(await listConversations()).filter(c => c.bubble === scope).map(c => c.id), ...await leavingChats(scope)])];
   if (chats.length > 0) {
-    const why = `${name} was deleted on another device, but chats here still use it (${chats.join(", ")}), so it stays here${canRevive ? "; a later edit to it brings it back everywhere" : ""}`;
+    const why = `${name} was deleted on another device, but chats here still use it (${chats.join(", ")}), so it stays here${canRevive ? "; the next edit to it here, chats saving memory included, brings it back everywhere" : ""}`;
     return { ...result, outcome: "kept", warnings: [why] };
   }
   const aside = await setBubbleAside(scope, "stay");

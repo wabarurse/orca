@@ -92,7 +92,7 @@ You only ever delete on your own device. The next sync carries it, and the last 
 | you do | what happens |
 |---|---|
 | delete a plugin's folder in `~/.orca/plugins` | the next sync deletes it on the server, then on your other devices |
-| delete a bubble (`d` on the page, or `orca bubble remove <name>`) | same. a device whose chats use it keeps it |
+| delete a bubble (`d` on the page, or `orca bubble remove <name>`) | same. a device whose chats use it keeps it, and the next edit there (its chats saving memory counts) brings it back everywhere |
 | edit it, or reinstall the plugin, after the deletion | it comes back everywhere |
 | `orca bubble remove <name> --here` | only this device drops it |
 

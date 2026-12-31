@@ -21,7 +21,7 @@ import { autoSync } from "../src/core/sync/auto";
 import { readManifest, readSettings, recordedRemovals, setup } from "../src/core/sync/client";
 import { BubbleRow, bundleHash, MISC_ID, PluginDeletion, PluginRow, PutPluginReply } from "../src/core/sync/items";
 import type { BlobStore } from "./blobs";
-import { migrate } from "./db";
+import { cleanup, listBubbles, migrate, register, syncBubble } from "./db";
 import { handler } from "./main";
 
 const SIX = ["tasks", "images", "tmux", "questions", "coding-rules", "claude-artifacts"];
@@ -480,6 +480,7 @@ describe("a bubble deleted here goes from the server and the other devices with 
     await mac.sync(true);
     const told = await vm.sync(true);
     expect(told.text).toContain("deleted on another device, but chats here still use it");
+    expect(told.text).toContain("brings it back everywhere");
     expect(told.text.split("chats here still use it").length).toBe(2);
     for (let n = 0; n < 2; n++) await vm.sync(true);
     expect([await bubblesOn(), (await readBubble(id))?.name]).toEqual([[], "work"]);
@@ -492,6 +493,43 @@ describe("a bubble deleted here goes from the server and the other devices with 
     expect((await memoryNodes(id)).flatMap(node => node.entries.map(entry => entry.text)).sort()).toEqual(["a fact", "written after the deletion"]);
     expect((await readBubble(id))?.name).toBe("work");
     for (const home of [vm, mac]) expect((await home.sync(true)).text).toMatch(/work +unchanged/);
+  });
+
+  test("a removal cut off right after bubble.json moved neither revives the bubble nor loses what is left", async () => {
+    const { mac, vm, id } = await sharedBubble();
+    await mac.bubble(id);
+    await mac.sync(true);
+    vm.use();
+    await rm(join(paths.bubble(id), "bubble.json"));
+    const left = await readdir(paths.bubble(id));
+    await vm.sync(true);
+    await vm.sync(true);
+    expect([await bubblesOn(), await readdir(paths.bubble(id)), left.length > 0]).toEqual([[], left, true]);
+  });
+
+  test("a device away while a deleted bubble was purged and revived drops what the revived copy no longer has", async () => {
+    const { mac, vm, id } = await sharedBubble();
+    vm.use();
+    await joinBubble((await createConversation(paths.root, "mine")).id, id);
+    const away = await device("away");
+    await away.sync(true);
+    await joinBubble((await createConversation(paths.root, "theirs")).id, id);
+    await talk(id, "z", "only seen by the away device");
+    await away.sync(true);
+    await mac.sync(true);
+    await mac.bubble(id);
+    await mac.sync(true);
+    await sql`update bubbles set deleted_at = now() - interval '40 days' where id = ${id}`;
+    expect((await cleanup(sql, blobs)).bubbles).toBe(1);
+    vm.use();
+    await talk(id, "y", "written after the deletion");
+    await vm.sync(true);
+    expect(await bubblesOn()).toEqual([id]);
+    await away.sync(true);
+    for (const home of [vm, away]) {
+      home.use();
+      expect((await memoryNodes(id)).map(node => node.id).sort()).toEqual(["decisions/x", "decisions/y"]);
+    }
   });
 
   test("the later write wins: an edit elsewhere after the removal brings the bubble back, one before it does not", async () => {
@@ -608,6 +646,30 @@ describe("a bubble deleted here goes from the server and the other devices with 
 });
 
 describe("old and new versions together", () => {
+  test("a bubble deleted before the migration stays deleted for edits from before it, and only a later edit revives it", async () => {
+    const folder = join(import.meta.dir, "migrations"), older = await mkdtemp(join(tmpdir(), "orca-migrations-"));
+    homes.push(older);
+    for (const file of (await readdir(folder)).filter(name => name < "0008")) await cp(join(folder, file), join(older, file));
+    const db = await PGlite.create(), port = new PGLiteSocketServer({ db, port: 0, host: "127.0.0.1" });
+    await port.start();
+    const old = new SQL({ url: `postgres://postgres@127.0.0.1:${Number(port.getServerConn().split(":").at(-1))}/postgres`, max: 1 });
+    try {
+      await migrate(old, older);
+      const { device: id, name } = await register(old, "laptop"), bubble = "bubble-0000abcd";
+      await old`insert into bubbles (id, name, rev, deleted_at) values (${bubble}, 'gone', 4, now() - interval '9 days'), ('bubble-0000abce', 'live', 4, null)`;
+      const before = Date.now() - 60_000;
+      expect(await migrate(old)).toEqual(["0008_deletions.sql"]);
+      const rows = z.array(BubbleRow).parse(await listBubbles(old));
+      expect(rows.map(row => typeof row.stamp)).toEqual(["string", "object"]);
+      const edit = async (ms: number): Promise<boolean> => {
+        const stamp = `${String(ms)}:000000:${id}`;
+        return (await syncBubble(old, bubble, { id, name }, 0, [{ key: "meta:name", stamp, deleted: false, hash: "h", body: '"gone"' }], stamp)).ok;
+      };
+      expect([await edit(before), await edit(Date.now() + 1000)]).toEqual([false, true]);
+      expect((await listBubbles(old)).every(row => !row.deleted)).toBe(true);
+    } finally { await old.close(); await port.stop(); await db.close(); }
+  });
+
   const asOldClient = async (home: Device, method: string, path: string, body: unknown): Promise<Response> => {
     home.use();
     const token = (await readSettings())?.token ?? "";

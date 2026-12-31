@@ -22,7 +22,7 @@ export async function setBubbleAside(id: string, pluginData: "move" | "stay"): P
     else {
       const names = (await readdir(root)).filter(name => name !== "data" && name !== "bubble.json");
       await mkdir(target, { mode: 0o700 });
-      await moveAll([...names, "bubble.json"].map(name => ({ from: join(root, name), to: join(target, name) })));
+      await moveAll(["bubble.json", ...names].map(name => ({ from: join(root, name), to: join(target, name) })));
     }
     await rm(join(target, "deleting"), { force: true });
     return ok(target);

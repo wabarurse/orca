@@ -280,7 +280,10 @@ export async function cleanup(sql: Db, blobs: BlobStore): Promise<Cleaned> {
       await tx`update bubbles set purged_rev = greatest(purged_rev, ${item.rev}) where id = ${item.bubble_id}`;
       await tx`delete from items where bubble_id = ${item.bubble_id} and key = ${item.key} and rev = ${item.rev}`;
     }
-    if (bubbles.length > 0) await tx`delete from items where bubble_id in ${tx(bubbles.map(b => b.id))}`;
+    if (bubbles.length > 0) {
+      await tx`delete from items where bubble_id in ${tx(bubbles.map(b => b.id))}`;
+      await tx`update bubbles set purged_rev = rev where id in ${tx(bubbles.map(b => b.id))}`;
+    }
     const expired = await rows(z.object({ object: z.string() }), tx`delete from blobs where unused_since < now() - ${keep}::interval and not exists
       (select 1 from plugin_versions v, jsonb_array_elements(v.files) f where f->>'sha256' = blobs.sha256) returning object`);
     await tx`delete from snapshots where taken_at < now() - ${`${SNAPSHOT_DAYS} days`}::interval`;
