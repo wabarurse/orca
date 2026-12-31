@@ -5,7 +5,7 @@ import { markSeen, saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { configuredProfile, DEFAULT_PROFILE } from "../api/auth";
-import { contextWindow } from "../api/model";
+import { contextWindow, modelNameProblem, UNROUTED } from "../api/model";
 import { providerOf } from "../core/providers";
 import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
 import { createConversation, deleting, listConversations, markDeleting, readConversation, type Conversation } from "../core/conversations";
@@ -14,7 +14,7 @@ import { beginBubbleDelete, previewBubbleDelete, type DeletePreview, type Remova
 import { removeConversation, renameConversation, renameNamedBubble } from "../core/lifecycle";
 import { ensureDaemon, say, unsay } from "../core/daemon/client";
 import { readLive } from "../core/daemon/live";
-import { missingAccount, missingAccountText, type MissingAccount } from "../core/missing-account";
+import { missingAccount, missingAccountText, neverSignedIn, type MissingAccount } from "../core/missing-account";
 import { saveImage } from "../core/images";
 import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type CommandContext, type CoreCommand, type Run } from "../core/commands";
 import { readInputHistory, recordInput, remember } from "../core/input-history";
@@ -33,7 +33,7 @@ import { wasRefused } from "../core/runner/refusal";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
-import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, LINK_CLOSE, linkOpen, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, redactKeyLog, OPENABLE, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, deletePanel, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
@@ -43,7 +43,8 @@ import { loadUis, type BoundUi, type ToolViews } from "./plugins";
 import { ChatComponents, type UserTools } from "./plugin-ui/components";
 import type { UiActions } from "./plugin-ui/api";
 import type { MountedTab } from "./plugin-ui/mount";
-import { blocks, composerRows, earlierItem, ItemCache, noBlockView, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
+import { LoginScreen } from "./login-screen";
+import { blocks, composerRows, earlierItem, errorText, ItemCache, noBlockView, noticeHeight, signInRow, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab, type WorkView } from "./work";
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
@@ -148,10 +149,7 @@ export type TabName = Pick<Holder, "hold" | "pause" | "resume">;
 const POLL_MS = 250;
 const FRAME_MS = 40;
 const NOTE_ROWS = 4;
-const errorText = (line: string): string => noColour() ? line : `\x1b[${pastel.red}m${line}\x1b[0m`;
-const signInRow = (line: string): string => /^https?:\/\/\S+$/.test(line) ? `${linkOpen(line)}${line}${LINK_CLOSE}` : line.startsWith("ssh ") ? line : dim(line);
-const noticeHeight = (notice: screens.ScreenNotice, cols: number): number =>
-  Math.min(notice.max ?? Number.MAX_SAFE_INTEGER, notice.rows.flatMap(row => wordWrap(row, cols)).length);
+const NOT_SIGNED_IN = "not signed in";
 const SLOW_MS = 2000;
 const WAKE_AGAIN_MS = 30_000;
 const PLUGIN_WAIT_MS = 1000;
@@ -162,6 +160,19 @@ const TAIL_BLOCKS = 60;
 const KEPT_CHATS = 8;
 const appendLog = (file: string, line: string): void => { mkdir(dirname(file), { recursive: true }).then(() => appendFile(file, line)).catch(() => undefined); };
 const EDITING_CHORDS = new Set(["d", "e", "j", "u", "w", "y", "z"]);
+
+async function chatToOpen({ conversation, directory }: Pick<AppDeps, "conversation" | "directory">): Promise<Conversation | null> {
+  const asked = conversation === null || await deleting(conversation) ? null : await readConversation(conversation);
+  return asked ?? (await listConversations()).find(c => c.directory === directory) ?? null;
+}
+
+export async function enter(app: App, deps: AppDeps): Promise<void> {
+  if (!await neverSignedIn().catch(() => false)) { await app.start(); return; }
+  const login = await new LoginScreen(deps, await chatToOpen(deps)).run();
+  if (login.kind === "in") { await app.start(login.created); return; }
+  app.stop();
+  deps.exit(0);
+}
 
 export class App {
   private current: { conversation: Conversation; chat: Opened } | null = null;
@@ -280,11 +291,10 @@ export class App {
 
   private failed(error: unknown): void { this.flash(errorMessage(error), true); }
 
-  async start(): Promise<void> {
-    const asked = this.deps.conversation === null || await deleting(this.deps.conversation) ? null : await readConversation(this.deps.conversation);
-    const existing = asked ?? (await listConversations()).find(c => c.directory === this.deps.directory);
+  async start(created = false): Promise<void> {
+    const existing = await chatToOpen(this.deps);
     this.switchTo(existing ?? await createConversation(this.deps.directory, null), "close");
-    const fresh = existing === undefined;
+    const fresh = created || existing === null;
     this.deps.terminal.onKey(key => { this.key(key).catch((error: unknown) => { this.failed(error); }); });
     this.deps.terminal.onResize(() => { this.draw(); });
     this.deps.terminal.onAction(action => { this.action(action); });
@@ -292,7 +302,7 @@ export class App {
     this.deps.terminal.open();
     this.timer = setInterval(() => { if (this.polling === null) this.poll().catch((error: unknown) => { this.failed(error); }); }, POLL_MS);
     this.frame = setInterval(() => { if (this.animating()) this.draw(); }, FRAME_MS);
-    await this.poll();
+    await this.poll().catch((error: unknown) => { this.failed(error); });
     await this.settling;
     if (fresh) this.offerBubble().catch((error: unknown) => { this.failed(error); });
   }
@@ -720,7 +730,8 @@ export class App {
     this.noBubble = meta?.noBubble === true;
     if (subscription === null || profiles === null) {
       const name = await providerOf(this.conversation.id, this.model), profile = configuredProfile(config, name);
-      this.account = `${name}:${profile.length > 0 ? profile : "default"}`;
+      this.account = name === UNROUTED || modelNameProblem(this.model) !== null ? "no provider"
+        : missing === null ? `${name}:${profile.length > 0 ? profile : "default"}` : NOT_SIGNED_IN;
     } else {
       const status = profiles.selected === subscription.profile ? "" : profiles.profiles.includes(subscription.profile) ? " (inactive)" : " (signed out)";
       this.account = `gemini:${subscription.profile}${status}`;
@@ -1690,7 +1701,7 @@ export class App {
     cursor = box.cursor ? { row: footer.length + box.row, col: box.col } : null;
     footer.push(...box.rows);
     const header: screens.ScreenHeader = { name: this.conversation.name, directory: shortFolder(this.conversation.directory), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
-      account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null };
+      account: this.missing?.kind === "none" ? NOT_SIGNED_IN : this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null };
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
     t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy, chat.components.links),
       welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length - notices.reduce((sum, notice) => sum + noticeHeight(notice, cols), 0)), notices, footer, cursor, overlay: this.overlay() });
@@ -1777,7 +1788,7 @@ export async function startTui(directory: string, conversation: string | null): 
   return new Promise<number>(resolve => {
     const stop = (): void => { app.suspend().catch(() => undefined); };
     const done = (code: number): void => { process.off("SIGTSTP", stop); holder?.release(); resolve(code); };
-    const app = new App({ terminal, directory, now: () => Date.now(),
+    const deps: AppDeps = { terminal, directory, now: () => Date.now(),
       ensureDaemon: conversation => ensureDaemon(conversation, null),
       clipboard: async () => { const image = await readClipboardImage(); return image.ok ? ok(image.data.bytes) : image; },
       copy: text => writeClipboardText(text),
@@ -1789,10 +1800,11 @@ export async function startTui(directory: string, conversation: string | null): 
       newTab: (argv, folder) => openInNewTab(argv, folder),
       tab: holder,
       open: async path => { await Bun.spawn(process.platform === "darwin" ? ["open", path] : ["xdg-open", path], { stdout: "ignore", stderr: "ignore" }).exited; },
-      exit: code => { terminal.released.then(() => { done(code); }, () => { done(code); }); } });
+      exit: code => { terminal.released.then(() => { done(code); }, () => { done(code); }); } };
+    const app = new App(deps);
     const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); done(1); };
     if (holder !== null) process.on("SIGTSTP", stop);
     terminal.launched.then(launched => { if (!launched.ok) abandon(launched.error); }, (error: unknown) => { abandon(errorMessage(error)); });
-    app.start().catch((error: unknown) => { abandon(errorMessage(error)); });
+    enter(app, deps).catch((error: unknown) => { abandon(errorMessage(error)); });
   });
 }

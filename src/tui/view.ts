@@ -252,6 +252,11 @@ export function tail(events: AgentEvent[], lastDurableText: string, cols: number
   return [...shown, ...calls, ...activity];
 }
 
+export const errorText = (line: string): string => noColour() ? line : `\x1b[${pastel.red}m${line}\x1b[0m`;
+export const signInRow = (line: string): string => /^https?:\/\/\S+$/.test(line) ? `${linkOpen(line)}${line}${LINK_CLOSE}` : line.startsWith("ssh ") ? line : dim(line);
+export const noticeHeight = (notice: screens.ScreenNotice, cols: number): number =>
+  Math.min(notice.max ?? Number.MAX_SAFE_INTEGER, notice.rows.flatMap(row => wordWrap(row, cols)).length);
+
 export type Composer = { prompt: string; input: TextInput };
 export type ComposerBox = { rows: string[]; row: number; col: number; cursor: boolean; bodyTop: number; bodyLeft: number; bodyRows: number };
 

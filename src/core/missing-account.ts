@@ -1,4 +1,4 @@
-import { accounts, configuredProfile, DEFAULT_PROFILE, type Account, type ProviderName } from "../api/auth";
+import { accounts, claudeProfiles, codexProfiles, configuredProfile, DEFAULT_PROFILE, storedProviders, type Account, type ProviderName } from "../api/auth";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { isNative, modelNameProblem, UNROUTED } from "../api/model";
 import { loadConfig } from "../config";
@@ -10,8 +10,15 @@ export type MissingAccount =
   | { kind: "provider"; model: string; provider: ProviderName; others: string[] }
   | { kind: "profile"; provider: ProviderName; profile: string; others: string[] };
 
+const scripted = (): boolean => (process.env.ORCA_SCRIPTED ?? "").length > 0;
+
+export async function neverSignedIn(): Promise<boolean> {
+  if (scripted() || [...claudeProfiles(), ...codexProfiles(), ...storedProviders()].length > 0) return false;
+  return (await readAntigravityProfiles()).profiles.length === 0;
+}
+
 export async function missingAccount(conversation: string, override: string | null): Promise<MissingAccount | null> {
-  if ((process.env.ORCA_SCRIPTED ?? "").length > 0) return null;
+  if (scripted()) return null;
   const chat = await readConversation(conversation);
   if ((chat?.antigravity ?? null) !== null) return null;
   const config = await loadConfig();

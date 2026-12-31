@@ -1,0 +1,288 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { createTestRenderer } from "@opentui/core/testing";
+import { saveClaudeTokens } from "../api/auth/claude";
+import { saveCodexTokens } from "../api/auth/codex";
+import { writeStored } from "../api/auth";
+import { loadConfig, ok, paths, saveConfig } from "../config";
+import { createConversation, readConversation, saveConversation } from "../core/conversations";
+import { missingAccount } from "../core/missing-account";
+import { fakeCodexTokens } from "../test/codex";
+import { tempHome } from "../test/home";
+import { App, enter, type AppDeps } from "./app";
+import type { screens } from "./components";
+import { openTuiTerminal, type Proc } from "./otui/terminal";
+
+const WELCOME = "welcome to orca. log in to get started.";
+const CLAUDE = { accessToken: "test-access", refreshToken: "test-refresh", expiresAt: Date.now() + 3_600_000 };
+const CLAUDE_PORT = 53692;
+
+describe("the first start", () => {
+  const home = tempHome("first-login");
+  const realFetch = globalThis.fetch;
+  const cleanups: (() => void)[] = [];
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    delete process.env.SSH_CONNECTION;
+    for (const cleanup of cleanups.splice(0)) cleanup();
+  });
+
+  function providers(refuse = false): void {
+    const fake = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost")) return realFetch(input, init);
+      if (url.includes("/oauth/token")) return refuse ? new Response("no", { status: 403 })
+        : Response.json({ access_token: url.includes("openai") ? fakeCodexTokens().accessToken : "test-access", refresh_token: "test-refresh", expires_in: 3600, token_type: "Bearer" });
+      if (url.includes("chatgpt.com")) return Response.json({ models: ["gpt-first", "gpt-second"].map((slug, priority) => ({ slug, priority, visibility: "list" })) });
+      if (url.includes("api.anthropic.com/v1/models")) return Response.json({ data: [], has_more: false });
+      return new Response("not found", { status: 404 });
+    };
+    globalThis.fetch = Object.assign(fake, { preconnect: () => undefined });
+  }
+
+  function freshHome(): string {
+    const previous = process.env.ORCA_HOME;
+    const root = mkdtempSync(join(home.path(), "h-"));
+    process.env.ORCA_HOME = root;
+    cleanups.push(() => { process.env.ORCA_HOME = previous; });
+    return join(root, "project");
+  }
+
+  async function begin(directory: string, conversation: string | null = null, size = { width: 80, height: 24 }) {
+    const setup = await createTestRenderer(size);
+    setup.renderer.setTerminalTitle = () => undefined;
+    const proc: Proc = { on: () => undefined, off: () => undefined, exit: () => undefined, stderr: { write: () => true }, quiet: () => undefined, stop: () => undefined };
+    const opened = openTuiTerminal(async () => ({ renderer: setup.renderer, raw: () => true }), { isTTY: true }, { write: () => true, columns: size.width, rows: size.height, isTTY: true }, proc);
+    if (!opened.ok) throw new Error(opened.error);
+    const terminal = opened.data;
+    const drawn: screens.Screen[] = [];
+    const paint = terminal.show.bind(terminal);
+    terminal.show = screen => { drawn.push(screen); paint(screen); };
+    const copied: string[] = [], started: string[] = [], exits: number[] = [];
+    const deps: AppDeps = { terminal, directory, conversation, now: () => Date.now(), clipboard: async () => ({ ok: false, error: "none" }), pasteText: async () => ({ ok: false, error: "none" }),
+      ensureDaemon: async id => { started.push(id); return ok(0); }, copy: async text => { copied.push(text); return ok(null); }, openUrl: async () => ok(null), open: async () => {}, stopAgents: async () => [],
+      exit: code => { exits.push(code); }, missingAccount: id => missingAccount(id, null), newTab: async () => ({ ok: false, error: "none" }), tab: null };
+    const app = new App(deps);
+    cleanups.push(() => { app.stop(); });
+    const entered = enter(app, deps);
+    await terminal.launched;
+    const frame = async (): Promise<string> => { await setup.renderOnce(); return setup.captureCharFrame(); };
+    const shows = async (wanted: string): Promise<string> => {
+      let text = await frame();
+      for (let waited = 0; waited < 6000 && !text.includes(wanted); waited += 30) { await Bun.sleep(30); text = await frame(); }
+      expect(text).toContain(wanted);
+      return text;
+    };
+    const press = async (key: "RETURN" | "ESCAPE" | "ARROW_DOWN"): Promise<void> => { setup.mockInput.pressKey(key); await Bun.sleep(80); };
+    const clickOn = async (text: string): Promise<void> => {
+      const lines = (await frame()).split("\n");
+      const row = lines.findIndex(line => line.includes(text));
+      await setup.mockMouse.click((lines[row] ?? "").indexOf(text) + 2, row);
+      await Bun.sleep(80);
+    };
+    return { app, entered, setup, drawn, copied, started, exits, frame, shows, press, clickOn };
+  }
+
+  async function finishInBrowser(frame: string, denied = false): Promise<void> {
+    const link = /http:\/\/localhost:\d+\/login\/[\w-]+/.exec(frame)?.[0] ?? "";
+    const redirect = await realFetch(link.replace("localhost", "127.0.0.1"), { redirect: "manual" });
+    const query = new URL(redirect.headers.get("location") ?? "").searchParams;
+    const callback = new URL((query.get("redirect_uri") ?? "").replace("localhost", "127.0.0.1"));
+    callback.search = new URLSearchParams({ state: query.get("state") ?? "", ...(denied ? { error: "access_denied" } : { code: "x" }) }).toString();
+    await realFetch(callback);
+  }
+
+  const chats = (): string[] => existsSync(paths.conversations) ? readdirSync(paths.conversations) : [];
+  const chatScreens = (drawn: screens.Screen[]): number => drawn.filter(screen => screen.kind === "page" || screen.header !== null).length;
+
+  test("shows only the login screen, creates nothing, and after chatgpt goes to the bubble picker and a chat on that account's first model", async () => {
+    providers();
+    const project = freshHome();
+    const t = await begin(project);
+    const first = await t.shows(WELCOME);
+    for (const row of ["log in with claude (anthropic)", "log in with chatgpt (openai)", "other ways to log in", "ctrl+c quits"]) expect(first).toContain(row);
+    const edges = first.split("\n").filter(line => line.includes(WELCOME)).map(line => [line.indexOf(WELCOME), line.length - line.trimEnd().length]);
+    expect(edges).toEqual([[20, 21]]);
+    expect(Math.min(...first.split("\n").filter(line => line.includes("##")).map(line => line.search(/\S/)))).toBe(20);
+    expect(first).not.toContain("ctx");
+    await t.press("ARROW_DOWN");
+    await t.press("RETURN");
+    await finishInBrowser(await t.shows("waiting for login…"));
+    await t.shows("press enter to continue");
+    expect({ chats: chats(), started: t.started, chatScreens: chatScreens(t.drawn) }).toEqual({ chats: [], started: [], chatScreens: 0 });
+    await t.press("RETURN");
+    await t.entered;
+    expect(await t.shows("bubble for this chat")).toContain("openai:default · gpt-first");
+    expect((await loadConfig()).model).toBe("gpt-first");
+    expect((await readConversation(t.app.conversationId()))?.directory).toBe(project);
+  });
+
+  test("a click starts the claude login; esc and a refused login lead back to the choice, which works again and keeps the default model", async () => {
+    providers();
+    const t = await begin(freshHome());
+    await t.shows(WELCOME);
+    await t.clickOn("log in with claude");
+    await t.shows("waiting for login…");
+    await t.press("ESCAPE");
+    expect(await t.shows(WELCOME)).not.toContain("cancelled");
+    await t.press("RETURN");
+    await finishInBrowser(await t.shows("waiting for login…"), true);
+    expect(await t.shows("cancelled or denied; try logging in again.")).toContain(WELCOME);
+    providers(true);
+    await t.press("RETURN");
+    await finishInBrowser(await t.shows("waiting for login…"));
+    expect(await t.shows("http 403")).toContain(WELCOME);
+    providers();
+    await t.press("RETURN");
+    await finishInBrowser(await t.shows("waiting for login…"));
+    await t.shows("press enter to continue");
+    await t.press("RETURN");
+    expect(await t.shows("bubble for this chat")).toContain("anthropic:default · claude-sonnet-5-5");
+  });
+
+  test("over ssh the steps fit at 80x24 and 40x24, and the command copies as one line", async () => {
+    providers();
+    process.env.SSH_CONNECTION = "100.70.1.1 50000 100.80.12.7 22";
+    for (const width of [80, 40]) {
+      const t = await begin(freshHome(), null, { width, height: 24 });
+      await t.press("RETURN");
+      const frame = await t.shows("waiting for login…");
+      for (const part of ["1. on your own computer", `ssh -L ${CLAUDE_PORT}`, "2. open this link", "3. come back here", "esc goes back"]) expect(frame).toContain(part);
+      const lines = frame.split("\n");
+      const top = lines.findIndex(line => line.startsWith("ssh -L")), end = lines.findIndex(line => line.includes("is a guess"));
+      await t.setup.mockMouse.drag(0, top, width - 1, end - 1);
+      await t.shows("copied");
+      expect(t.copied.at(-1)?.trimEnd()).toMatch(/^ssh -L 53692:localhost:53692 -N \S+@100\.80\.12\.7$/);
+      await t.press("ESCAPE");
+      await t.shows("log in to get started.");
+      t.app.stop();
+    }
+  });
+
+  test("narrow and wide: the logo shrinks and then goes, the choices stay", async () => {
+    for (const [width, height, logo] of [[130, 40, true], [40, 24, true], [30, 24, false], [80, 9, false]] as const) {
+      const t = await begin(freshHome(), null, { width, height });
+      const frame = await t.shows("log in with chatgpt");
+      for (const text of ["log in with claude", "other ways to log in", "ctrl+c quits"]) expect(frame).toContain(text);
+      expect(frame.includes("####")).toBe(logo);
+      t.app.stop();
+    }
+  });
+
+  test("other ways lists the /login choices, takes a hidden key, and quitting without an account leaves no chat behind", async () => {
+    const t = await begin(freshHome());
+    await t.shows(WELCOME);
+    await t.clickOn("other ways to log in");
+    const list = await t.shows("API key");
+    for (const text of ["gemini", "claude subscription", "esc goes back"]) expect(list).toContain(text);
+    await t.clickOn("anthropic   API key");
+    await t.shows("API key for anthropic:default");
+    await t.setup.mockInput.typeText("secret-key");
+    expect(await t.shows("••••••••••")).not.toContain("secret-key");
+    await t.press("ESCAPE");
+    await t.shows("other ways to log in");
+    await t.press("ESCAPE");
+    await t.shows(WELCOME);
+    t.setup.mockInput.pressCtrlC();
+    for (let waited = 0; waited < 5000 && t.exits.length === 0; waited += 50) await Bun.sleep(50);
+    expect(t.exits).toEqual([0]);
+    expect(chats()).toEqual([]);
+  });
+
+  test("an api key saved through other ways still leads to the bubble picker", async () => {
+    providers();
+    const t = await begin(freshHome());
+    await t.shows(WELCOME);
+    await t.clickOn("other ways to log in");
+    await t.shows("API key");
+    await t.clickOn("anthropic   API key");
+    await t.shows("API key for anthropic:default");
+    await t.setup.mockInput.typeText("test-key");
+    await t.press("RETURN");
+    await t.shows("press enter to continue");
+    await t.press("RETURN");
+    expect(await t.shows("bubble for this chat")).toContain("anthropic:default · claude-sonnet-5-5");
+    expect(chats()).toEqual([t.app.conversationId()]);
+  });
+
+  test("a login in another terminal moves the screen on, also while this one waits for the browser", async () => {
+    providers();
+    for (const waiting of [false, true]) {
+      const t = await begin(freshHome());
+      await t.shows(WELCOME);
+      if (waiting) { await t.press("RETURN"); await t.shows("waiting for login…"); }
+      await saveCodexTokens("work", fakeCodexTokens());
+      await saveConfig({ openaiAccount: "work" });
+      await t.shows("press enter to continue");
+      await t.press("RETURN");
+      expect(await t.shows("bubble for this chat")).toContain("openai:work · gpt-first");
+      t.app.stop();
+    }
+  }, 15_000);
+
+  test("a given chat opens after the login, moved off a model whose provider is not signed in", async () => {
+    providers();
+    const project = freshHome();
+    const wanted = await createConversation(join(project, "a"), "wanted");
+    await saveConversation({ ...wanted, model: "claude-opus-5-5" });
+    await createConversation(project, "newer");
+    const t = await begin(project, wanted.id);
+    await t.shows(WELCOME);
+    await saveCodexTokens("default", fakeCodexTokens());
+    await t.shows("press enter to continue");
+    await t.press("RETURN");
+    expect(await t.shows("wanted")).toContain("openai:default · gpt-first");
+    expect(t.app.conversationId()).toBe(wanted.id);
+  });
+
+  test("anyone with an account of any kind, even an expired or broken one, goes straight to the chat", async () => {
+    const accounts: [string, () => Promise<unknown>][] = [
+      ["an expired token", () => saveClaudeTokens("default", { ...CLAUDE, expiresAt: 1 })],
+      ["an api key", () => writeStored("openai", "work", { apiKey: "k" }, null)],
+      ["ollama", () => writeStored("ollama", "default", { url: "http://localhost:11434" }, null)],
+      ["google", async () => { const file = join(paths.runtime, "auth", "antigravity-profiles.json"); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, JSON.stringify({ profiles: ["me"], selected: "me" })); }],
+      ["a broken file", async () => { const file = join(paths.runtime, "auth", "anthropic", "default.json"); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, "{"); }],
+    ];
+    for (const [name, sign] of accounts) {
+      const project = freshHome();
+      await sign();
+      const t = await begin(project);
+      await t.entered;
+      expect([name, t.drawn.some(screen => screen.kind === "chat" && screen.header === null)]).toEqual([name, false]);
+      t.app.stop();
+    }
+  });
+
+  test("accounts that cannot be read show the error in the chat, never the login screen or an account name", async () => {
+    const project = freshHome();
+    const folder = join(paths.runtime, "auth", "anthropic");
+    mkdirSync(folder, { recursive: true });
+    chmodSync(folder, 0o000);
+    try {
+      const t = await begin(project);
+      expect(await t.shows("EACCES")).not.toContain("anthropic:default");
+      expect(await t.frame()).not.toContain(WELCOME);
+    } finally { chmodSync(folder, 0o700); }
+  });
+
+  test("the top bar says not signed in whenever the model's account is not, no provider when no plugin serves it, and names it again once it is", async () => {
+    const project = freshHome();
+    await saveClaudeTokens("default", CLAUDE);
+    const t = await begin(project);
+    await t.shows("anthropic:default · claude-sonnet-5-5");
+    const bar = async (): Promise<string> => { await t.app.refresh(); return (await t.frame()).split("\n").slice(0, 4).join(" "); };
+    await saveConfig({ model: "gpt-5.5" });
+    expect(await bar()).toContain("not signed in · gpt-5.5");
+    await saveConfig({ model: "claude-sonnet-5-5", account: "work" });
+    expect(await bar()).toContain("not signed in · claude-sonnet-5-5");
+    await saveConfig({ model: "ollama:qwen", account: "" });
+    expect(await bar()).toContain("no provider · ollama:qwen");
+    await Bun.file(join(paths.runtime, "auth", "anthropic", "default.json")).delete();
+    await saveConfig({ model: "claude-sonnet-5-5" });
+    const signedOut = await bar();
+    expect(signedOut).toContain("not signed in");
+    expect(signedOut).not.toMatch(/anthropic|claude|ctx/);
+    expect(await t.frame()).toContain("run /login first");
+  });
+});
