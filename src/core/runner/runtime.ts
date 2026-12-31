@@ -1,6 +1,8 @@
+import { existsSync } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
+import { currentTrace, type TraceParent } from "../../api";
 import { emitCore } from "../events";
-import { fail, loadConfig, ok, parseJson, paths, saveConfig, type Result } from "../../config";
+import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../../config";
 import { askUser } from "../confirm";
 import { readConversation } from "../conversations";
 import { put } from "../inbox";
@@ -14,20 +16,11 @@ import { ensureDataDirs } from "../bubbles";
 import { trustState } from "../trust";
 import { plainRunner } from "./plain";
 import { beginRun, held, listRuns, live, liveNow, newRun, pidPatch, readRun, running, updateOwnRun, whileSpawning, type RunRecord } from "./runs";
+import { claimStart, heldText } from "../guard/gate";
+import { heldBack, launchedAs, launchFailed } from "../guard/registry";
+import { CHAIN_ENV, nextChain } from "./chain";
+import { selfCommand } from "./self";
 import { slug, workspaceFor } from "./worktree";
-import { z } from "zod";
-
-export function selfCommand(): string[] {
-  const forced = process.env.ORCA_SELF;
-  if (forced !== undefined && forced.length > 0) {
-    const json = parseJson(forced);
-    const command = json.ok ? z.array(z.string()).min(1).safeParse(json.data) : null;
-    if (command === null || !command.success) throw new Error("ORCA_SELF must be a JSON list of strings (the command that runs orca)");
-    return command.data;
-  }
-  const script = process.argv[1];
-  return script !== undefined && script.endsWith(".ts") ? [process.execPath, script] : [process.execPath];
-}
 
 export async function runners(conversation: string): Promise<Runner[]> {
   const registry = await hostRegistry(conversation);
@@ -67,12 +60,26 @@ async function listing(run: RunRecord): Promise<AgentListing> {
 }
 
 export async function launch(record: RunRecord, cwd: string, extra: string[], command: "agent" | "daemon" = "agent"): Promise<Result<RunRecord>> {
+  const self = selfCommand();
+  if (!self.ok) return notStarted(record, self.error);
+  const chain = nextChain(process.env[CHAIN_ENV], (await loadConfig()).maxLaunchDepth, Date.now());
+  if (!chain.ok) return notStarted(record, chain.error);
   const runner = (await runners(record.conversation)).find(r => r.name === record.runner) ?? plainRunner;
   const data = await ensureDataDirs(record.conversation);
-  const argv = [...selfCommand(), command, "--conversation", record.conversation, "--agent", record.agent, "--run", record.run, ...extra];
+  const argv = [...self.data, command, "--conversation", record.conversation, "--agent", record.agent, "--run", record.run, ...extra];
   await mkdir(paths.logs(record.conversation), { recursive: true, mode: 0o700 });
-  const { handle, pid } = await runner.start({ conversation: record.conversation, agent: record.agent, argv, cwd, env: agentEnv(record.conversation, record.agent, data.ok ? data.data : paths.data(record.conversation)), log: record.log });
+  const env = { ...agentEnv(record.conversation, record.agent, data.ok ? data.data : paths.data(record.conversation)), [CHAIN_ENV]: chain.data };
+  const claimed = await claimStart(command);
+  if (!claimed.ok) return notStarted(record, claimed.error);
+  const { handle, pid } = await runner.start({ conversation: record.conversation, agent: record.agent, argv, cwd, env: { ...env, ...claimed.data.env }, log: record.log })
+    .catch((error: unknown) => { launchFailed(claimed.data.id); throw error; });
+  launchedAs(claimed.data.id, pid);
   return ok((await updateOwnRun(record, current => current.pid !== null ? { handle } : { handle, ...pidPatch(pid) })) ?? record);
+}
+
+async function notStarted(record: RunRecord, error: string): Promise<Result<RunRecord>> {
+  await updateOwnRun(record, { state: "failed", endedAt: new Date().toISOString(), error });
+  return fail(error);
 }
 
 export async function stopAgent(conversation: string, agent: string): Promise<string> {
@@ -104,6 +111,20 @@ export async function showAgent(conversation: string, agent: string): Promise<st
   return plan.data.kind === "shown" ? plan.data.note : `${agent} runs in ${run.runner}; the user attaches with Enter on its Agents row`;
 }
 
+function spawnTrace(): TraceParent | null {
+  const trace = currentTrace();
+  return trace.traceId !== null && trace.parentSpanId !== null ? { traceId: trace.traceId, parentSpanId: trace.parentSpanId } : null;
+}
+
+async function workspaceStill(conversation: string, directory: string, branch: string, cwd: string): Promise<string> {
+  return existsSync(cwd) ? cwd : settled(await workspaceFor(conversation, directory, branch));
+}
+
+function refuseWhileHeld(agent: string): void {
+  const held = heldBack();
+  if (held !== null) throw new Error(heldText(agent, held));
+}
+
 export function runtimeFor(conversation: string, self: string, confirm: (question: string) => Promise<boolean>): Runtime {
   return {
     async spawn(request: SpawnRequest): Promise<Spawned> {
@@ -123,16 +144,18 @@ export function runtimeFor(conversation: string, self: string, confirm: (questio
         await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
         return { ...toInfo(existing), state: "running", delivered: true };
       }
-      const { record, cwd, begun } = await whileSpawning(conversation, agent, async () => {
+      refuseWhileHeld(agent);
+      const { record, made, begun } = await whileSpawning(conversation, agent, async () => {
         const available = await runnerNames(conversation);
         if (request.runner !== null && !available.includes(request.runner)) throw new Error(`unknown runner ${request.runner}; this bubble has ${available.join(", ")}`);
         if (wanted.model !== null || wanted.effort !== null) settled(await checkAgentModel(conversation, chosen));
-        const cwd = settled(await workspaceFor(conversation, meta.directory, request.branch));
+        const made = settled(await workspaceFor(conversation, meta.directory, request.branch));
         await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
-        const record = { ...newRun({ conversation, agent, role: shape.bundle.role, bundle: shape.bundle.name, branch: request.branch, runner: request.runner ?? (await selectedRunner(conversation)).name }), ...chosen };
-        return { record, cwd, begun: await beginRun(record) };
+        const record = { ...newRun({ conversation, agent, role: shape.bundle.role, bundle: shape.bundle.name, branch: request.branch, runner: request.runner ?? (await selectedRunner(conversation)).name }), ...chosen, trace: spawnTrace() };
+        return { record, made, begun: await beginRun(record) };
       });
       if (begun.run !== record.run) return { ...toInfo(begun), state: "running", delivered: true };
+      const cwd = await workspaceStill(conversation, meta.directory, request.branch, made);
       const started = settled(await launch(record, cwd, ["--bundle", shape.bundle.name, "--branch", request.branch, "--cwd", cwd, ...(request.fresh ? ["--fresh"] : [])]));
       return { ...toInfo(started), delivered: false };
     },

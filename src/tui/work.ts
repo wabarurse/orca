@@ -3,7 +3,7 @@ import { isGroup } from "./archive";
 import { bold, dim, fit, pastel, plainText, sanitize, visibleLength, wordWrap } from "./components";
 import { pickRows, type PickState } from "./pick";
 
-export type WorkTab = { id: string; title: string; count: number | null };
+export type WorkTab = { id: string; title: string; count: number | null; native: boolean };
 export type WorkView = { tabs: WorkTab[]; active: number; rows: Row[]; index: number; top: number; pick: PickState | null; details: Section[]; detailTop: number; status: string; error: string | null };
 
 const tone = (t: Tone, s: string): string => t === "good" ? `\x1b[${pastel.green}m${s}\x1b[0m` : t === "warn" ? `\x1b[${pastel.yellow}m${s}\x1b[0m`
@@ -55,10 +55,11 @@ export function wheelWork(view: Pick<WorkView, "rows" | "index" | "details" | "d
 }
 
 export function renderWork(view: WorkView, cols: number, rows: number): string[] {
-  const tabLine = view.tabs.map((tab, i) => {
+  const labels = view.tabs.map((tab, i) => {
     const label = `${tab.title}${tab.count === null ? "" : ` ${tab.count}`}`;
-    return i === view.active ? bold(`[${label}]`) : dim(label);
-  }).join("   ");
+    return { native: tab.native, text: i === view.active ? bold(`[${label}]`) : dim(label) };
+  });
+  const tabLine = [true, false].map(native => labels.filter(label => label.native === native).map(label => label.text).join("   ")).filter(group => group.length > 0).join(`  ${dim("|")}  `);
   const listed = selectable(view.rows);
   const position = listed > 0 ? `${selectable(view.rows.slice(0, view.index + 1))} of ${listed}` : "";
   const head = fit(`${tabLine}${" ".repeat(Math.max(1, cols - visibleLength(tabLine) - position.length))}${dim(position)}`, cols);

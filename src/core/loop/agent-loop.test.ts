@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ContentBlock, MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
 import type { Provider } from "../../api";
 import { ModelRequestError } from "../../api/errors";
-import { contextWindow, prefetchContextLimits, rememberCatalogLimits } from "../../api/model";
-import { ok, paths, type Result } from "../../config";
+import { contextWindow, prefetchContextLimits, rememberCatalogLimits, rememberRoutes } from "../../api/model";
+import { fail, loadConfig, ok, parseCompaction, paths, saveConfig, type Result } from "../../config";
+import { fakeExternal, SERVER_ROUTE, serverProvider, type FakeReply } from "../../test/external";
 import { fakeProvider, text, toolUse } from "../../test/fake-provider";
 import { tempHome } from "../../test/home";
 import { searchArchive } from "../archive";
@@ -24,9 +25,11 @@ import { openTranscript, type Transcript } from "../transcript";
 import { paired, pairResults } from "../transcript/pairs";
 import type { AgentEvent, Span, SpanKind } from "../types";
 import { type AgentSetup, createAgent, type Resolved, type RunResult } from "./agent";
-import { requireFits, type Window } from "./budget";
+import { budget, requireFits, type Window } from "./budget";
 import { emptyHooks, type LoopHooks } from "./hooks";
 import { RollingCompactor, rollingCut } from "./rolling";
+import { compactionTrigger } from "../compaction-trigger";
+import { parseMemory, rejectedSummaries } from "./summary";
 
 describe("an agent turn", () => {
   const home = tempHome("loop");
@@ -48,11 +51,36 @@ describe("an agent turn", () => {
       transcript, tools, system: "test", resolve: async () => ok({ model: "claude-sonnet-5-5", provider, settings: null, contextLimit: null }),
       context: async () => ({}), hooks, runtime: { ...runtime, confirm }, emit: event => { events.push(event); }, signal: new AbortController().signal,
       concurrency: 1, rolling: null, requireInput: true, compactRequested: () => false, spans: spanRecorder(conversation.id, "orchestrator", event => { events.push(event); }),
+      bubble: null, trace: null,
     };
     return { conversation: conversation.id, provider, events, transcript, agent: createAgent(config) };
   }
 
   describe("agent loop", () => {
+    test("each tool call of a batch is traced under the model call that asked for it, with what it returned", async () => {
+      const saved = `${"a".repeat(100)}\n[full output: /tmp/out.txt]`;
+      const look: Tool = { parallel: () => true, spec: { name: "look", description: "look", input_schema: { type: "object" } }, run: async () => saved };
+      const boom: Tool = { parallel: () => false, spec: { name: "boom", description: "boom", input_schema: { type: "object" } }, run: async () => { throw new Error("nope"); } };
+      const s = await setup([[toolUse("t1", "look", {}), toolUse("t2", "echo", { text: "hi" }), toolUse("t3", "missing", {}), toolUse("t4", "boom", {})], [text("done")]],
+        [look, echoTool(), boom]);
+      await put(s.conversation, "orchestrator", "user", "go", { images: [], delivery: "steer" });
+      expect((await s.agent.run()).status).toBe("done");
+      const Row = z.looseObject({ kind: z.string(), spanId: z.string().nullable(), parentSpanId: z.string().nullable(), traceId: z.string(), conversation: z.string().nullable() });
+      const rows = (await Bun.file(paths.traces).text()).split("\n").filter(line => line.length > 0).map(line => Row.parse(JSON.parse(line))).filter(row => row.conversation === s.conversation);
+      const spans = await readSpans(s.conversation);
+      const model = (spans.ok ? spans.data : []).find(span => span.kind === "model");
+      const agent = rows.find(row => row.kind === "agent");
+      expect(agent).toMatchObject({ parentSpanId: null, agent: "orchestrator", bubble: null, status: "done", modelCalls: 2, toolCalls: 4, v: 2 });
+      const tools = rows.filter(row => row.kind === "tool");
+      expect(tools.map(row => [row.spanId, row.parentSpanId, row.traceId])).toEqual(["t1", "t2", "t3", "t4"].map(id => [id, model?.id ?? "no model span", agent?.traceId ?? "no agent line"]));
+      expect(tools.map(row => [row.tool, row.readOnly, row.ok, row.error, row.resultBytes, row.truncated, row.savedToFile])).toEqual([
+        ["look", true, true, null, Buffer.byteLength(saved), true, true],
+        ["echo", false, true, null, "echo: hi".length, false, false],
+        ["missing", false, false, "unknown-tool", "unknown tool: missing".length, false, false],
+        ["boom", false, false, "failed", "nope".length, false, false],
+      ]);
+    });
+
     test("a message gets a reply, and nothing runs without input", async () => {
       const s = await setup([[text("hello back")]], []);
       expect((await s.agent.run()).status).toBe("done");
@@ -214,7 +242,7 @@ describe("rolling compaction", () => {
     await transcript.append({ type: "message", inbox: [], message: { role: "user", content: "LATEST: also keep the audit log" } });
     const memory = JSON.stringify({ summary: ["User goal: migrate billing to Postgres.", "Decision: keep the old API."], pending: ["Plan the cutover."] });
     const provider = fakeProvider([[text(memory)]]);
-    const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, sections: [{ title: "Pins", text: async () => "- p1: ship on friday" }] });
+    const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, trigger: async () => ok(null), sections: [{ title: "Pins", text: async () => "- p1: ship on friday" }] });
     const window: Window = { model: "claude-sonnet-5-5", system: "", tools: [], contextLimit: 200_000, measured: null };
     const notices: string[] = [];
     await rolling.boundary({ window, provider, signal: new AbortController().signal, notice: t => { notices.push(t); } }, true);
@@ -232,6 +260,228 @@ describe("rolling compaction", () => {
   test("the cut always keeps the newest exchange, however large", () => {
     const big = "z".repeat(50_000);
     expect(rollingCut([{ role: "user", content: "a" }, { role: "assistant", content: "b" }, { role: "user", content: big }], 10)).toBe(2);
+  });
+});
+
+const TRIGGER_MODEL = "claude-sonnet-5-5";
+const overrideEntry = (model: string, account: string | null, trigger: number): string =>
+  `[[compaction.overrides]]\nmodel = ${JSON.stringify(model)}\n${account === null ? "" : `account = ${JSON.stringify(account)}\n`}trigger = ${String(trigger)}\n`;
+
+async function withConfig(text: string, use: () => Promise<void>): Promise<void> {
+  writeFileSync(paths.config, text);
+  try { await use(); } finally {
+    rmSync(paths.config, { force: true });
+    rmSync(`${paths.config}.invalid`, { force: true });
+  }
+}
+
+async function chatOf(home: string, tokens: number) {
+  const c = await createConversation(home, "trigger");
+  const transcript = openTranscript(paths.transcript(c.id, "orchestrator"));
+  const grow = async (more: number): Promise<void> => {
+    for (let i = 0; i < more / 1000; i++)
+      await transcript.append({ type: "message", inbox: [], message: { role: i % 2 === 0 ? "user" : "assistant", content: "m".repeat(2940) } });
+  };
+  await grow(tokens);
+  const notices: string[] = [];
+  const boundary = async (window: Window, manual: boolean, rolling: RollingCompactor): Promise<boolean> => {
+    const provider = fakeProvider([[text(JSON.stringify({ summary: ["a summary"], pending: [] }))]]);
+    return rolling.boundary({ window, provider, signal: new AbortController().signal, notice: t => { notices.push(t); } }, manual);
+  };
+  const compactor = () => new RollingCompactor(c.id, transcript, { small: false, triggerTokens: null, tailTokens: null, trigger: compactionTrigger, sections: [] });
+  const fires = async (window: Window): Promise<boolean> => {
+    const rolling = compactor();
+    try { return await boundary(window, false, rolling); } finally { rolling.dispose(); }
+  };
+  return { transcript, grow, notices, boundary, compactor, fires };
+}
+const windowOf = (contextLimit: number, system: string): Window => ({ model: TRIGGER_MODEL, system, tools: [], contextLimit, measured: null });
+
+describe("per-model compaction triggers", () => {
+  const home = tempHome("compaction-triggers");
+
+  test("the chat's model and selected account pick the entry", async () => {
+    const both = overrideEntry(TRIGGER_MODEL, null, 0.4) + overrideEntry(TRIGGER_MODEL, "anthropic:work", 0.6) + overrideEntry("external:org/qwen", null, 0.5);
+    for (const [config, model, expected] of [
+      [`account = "work"\n${both}`, TRIGGER_MODEL, 0.6],
+      [both, TRIGGER_MODEL, 0.4],
+      [overrideEntry(TRIGGER_MODEL, "anthropic:default", 0.3), TRIGGER_MODEL, 0.3],
+      [overrideEntry(TRIGGER_MODEL, "anthropic:work", 0.6), TRIGGER_MODEL, null],
+      [both, "claude-sonnet-5-6", null],
+      [both, "external:org/qwen", 0.5],
+      [both, "org/qwen", null],
+      ["[compaction]\n", TRIGGER_MODEL, null],
+      ["", TRIGGER_MODEL, null],
+    ] as const) await withConfig(config, async () => { expect(await compactionTrigger(model)).toEqual(ok(expected)); });
+  });
+
+  test("a bad entry is rejected with the field that is wrong", () => {
+    for (const [override, field] of [
+      [{ model: "m", trigger: 0.95 }, "overrides.0.trigger"],
+      [{ model: "m", trigger: 0.01 }, "overrides.0.trigger"],
+      [{ model: "m", trigger: "x" }, "overrides.0.trigger"],
+      [{ trigger: 0.3 }, "overrides.0.model"],
+      [{ model: "m", account: "work", trigger: 0.3 }, "overrides.0.account"],
+      [{ model: "m", account: "anthropic", trigger: 0.3 }, "overrides.0.account"],
+      [{ model: "m", account: "claude:work", trigger: 0.3 }, "overrides.0.account"],
+    ] as const) {
+      const parsed = parseCompaction({ compaction: { overrides: [override] } });
+      expect(parsed.ok ? "" : parsed.error).toContain(field);
+    }
+    expect(parseCompaction({ compaction: { overrides: "nope" } }).ok).toBe(false);
+  });
+
+  test("a configured trigger changes when background compaction fires", async () => {
+    const chat = await chatOf(home.path(), 60_000);
+    expect(await chat.fires(windowOf(200_000, ""))).toBe(true);
+    await withConfig(overrideEntry(TRIGGER_MODEL, null, 0.4), async () => { expect(await chat.fires(windowOf(200_000, ""))).toBe(false); });
+    await withConfig(overrideEntry(TRIGGER_MODEL, null, 0.2), async () => { expect(await chat.fires(windowOf(200_000, ""))).toBe(true); });
+  });
+
+  test("a low trigger waits for real messages above the fixed prompt cost, and again after each compaction", async () => {
+    const window = windowOf(64_000, "s".repeat(45_000));
+    const chat = await chatOf(home.path(), 12_000);
+    await withConfig(overrideEntry(TRIGGER_MODEL, null, 0.05), async () => {
+      expect(budget(window, [])).toBeGreaterThan(64_000 * 0.05);
+      expect(await chat.fires(window)).toBe(false);
+      await chat.grow(6_000);
+      expect(await chat.fires(window)).toBe(true);
+      await chat.boundary(window, true, chat.compactor());
+      expect(chat.transcript.branch()[0]?.type).toBe("summary");
+      expect(await chat.fires(window)).toBe(false);
+      await chat.grow(10_000);
+      expect(await chat.fires(window)).toBe(true);
+    });
+  });
+
+  test("each distinct config problem is one chat notice, and the default keeps applying", async () => {
+    const chat = await chatOf(home.path(), 60_000);
+    const rolling = chat.compactor();
+    const window = windowOf(1_000_000, "");
+    for (const config of [overrideEntry(TRIGGER_MODEL, null, 0.95), overrideEntry(TRIGGER_MODEL, "work", 0.3)])
+      await withConfig(config, async () => {
+        for (let i = 0; i < 3; i++) expect(await chat.boundary(window, false, rolling)).toBe(false);
+      });
+    expect(chat.notices).toHaveLength(2);
+    expect(chat.notices[0]).toContain("overrides.0.trigger");
+    expect(chat.notices[1]).toContain("overrides.0.account");
+    await withConfig(overrideEntry(TRIGGER_MODEL, null, 0.95), async () => { expect(await chat.fires(windowOf(200_000, ""))).toBe(true); });
+  });
+});
+
+describe("saving config.toml", () => {
+  tempHome("save-config");
+
+  test("saving another setting keeps the overrides and every table and key orca does not know", async () => {
+    const odd = "quote \" slash \\ tab \t line \n é";
+    const unknown = { extra: odd, future: { "dotted.key": odd, list: [1.5, 2], nested: [{ name: odd, on: true }] } };
+    await withConfig(Bun.TOML.stringify({ model: TRIGGER_MODEL, ...unknown, compaction: { overrides: [{ model: TRIGGER_MODEL, account: "anthropic:work", trigger: 0.6 }, { model: odd, trigger: 0.3 }] } }), async () => {
+      await saveConfig({ account: "work" });
+      await saveConfig({ notifications: false, untrusted: [odd] });
+      expect(await compactionTrigger(TRIGGER_MODEL)).toEqual(ok(0.6));
+      expect(await compactionTrigger(odd)).toEqual(ok(0.3));
+      expect(Bun.TOML.parse(readFileSync(paths.config, "utf8"))).toMatchObject(unknown);
+      expect(await loadConfig()).toMatchObject({ model: TRIGGER_MODEL, account: "work", notifications: false, untrusted: [odd] });
+    });
+  });
+
+  test("saving over a config.toml that does not parse leaves a copy of it", async () => {
+    const broken = `${overrideEntry(TRIGGER_MODEL, null, 0.4)}oops = \n`;
+    await withConfig(broken, async () => {
+      await saveConfig({ notifications: false });
+      expect(readFileSync(`${paths.config}.invalid`, "utf8")).toBe(broken);
+      expect((await loadConfig()).notifications).toBe(false);
+    });
+  });
+});
+
+describe("rolling compaction on an external server", () => {
+  const home = tempHome("rolling-external");
+  const MODEL = "/workspace/models/q4/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
+  const window = (): Window => ({ model: `external:${MODEL}`, system: "", tools: [], contextLimit: 98304, measured: null });
+  const delta = (fields: Record<string, unknown>, finish: string | null = null) => ({ choices: [{ index: 0, delta: fields, finish_reason: finish }] });
+  const reply = (reasoning: string, content: string): FakeReply => ({ kind: "stream", chunks: [
+    ...(reasoning === "" ? [] : [delta({ role: "assistant", reasoning_content: reasoning })]),
+    delta({ content }), delta({}, "stop"), { choices: [], usage: { prompt_tokens: 9000, completion_tokens: 4000 } },
+  ] });
+  const memory = (summary: unknown[]) => JSON.stringify({ summary, pending: ["Plan the cutover."] });
+
+  async function compactWith(replies: FakeReply[]) {
+    const c = await createConversation(home.path(), "rx");
+    const transcript = openTranscript(paths.transcript(c.id, "orchestrator"));
+    await transcript.append({ type: "message", inbox: [], message: { role: "user", content: "GOAL: migrate the billing service to Postgres" } });
+    for (let i = 0; i < 30; i++) {
+      await transcript.append({ type: "message", inbox: [], message: { role: "assistant", content: `step ${String(i)} ${"x".repeat(3000)}` } });
+      await transcript.append({ type: "message", inbox: [], message: { role: "user", content: `next ${String(i)} ${"y".repeat(3000)}` } });
+    }
+    await transcript.append({ type: "message", inbox: [], message: { role: "assistant", content: "latest answer" } });
+    await transcript.append({ type: "message", inbox: [], message: { role: "user", content: "LATEST: keep the audit log" } });
+    const server = fakeExternal([{ id: MODEL, extra: {} }], { key: null, props: null, replies });
+    const notices: string[] = [];
+    try {
+      rememberRoutes([SERVER_ROUTE]);
+      const provider = serverProvider(`${server.url}/v1`);
+      const rolling = new RollingCompactor(c.id, transcript, { small: false, triggerTokens: 5000, tailTokens: 2000, trigger: async () => ok(null), sections: [] });
+      await rolling.boundary({ window: window(), provider, signal: new AbortController().signal, notice: t => { notices.push(t); } }, true);
+    } finally { await server.stop(); rememberRoutes([]); }
+    const first = transcript.branch()[0];
+    const sent = z.array(z.object({ max_tokens: z.number(), response_format: z.unknown(), chat_template_kwargs: z.unknown() }).loose())
+      .parse(server.requests.filter(entry => entry.path === "/v1/chat/completions").map(entry => entry.body));
+    return { conversation: c.id, summary: first?.type === "summary" ? first.text : null, notices, sent };
+  }
+
+  test("a Qwen-style reply (reasoning, fenced JSON, trailing prose, an over-long item) is accepted on the first try", async () => {
+    const long = `Decision: keep the old API. ${"detail ".repeat(300)}`;
+    const run = await compactWith([reply("Let me think about the summary...", `Here is the memory:\n\`\`\`json\n${memory(["User goal: migrate billing to Postgres.", long])}\n\`\`\`\nLet me know if you need more.`)]);
+    expect(run.notices).not.toContainEqual(expect.stringContaining("retrying"));
+    expect(run.summary).toContain("User goal: migrate billing to Postgres.");
+    expect(run.summary).toContain("Decision: keep the old API.");
+    expect(run.summary).toContain("…");
+    expect(run.sent).toHaveLength(1);
+    const [body] = run.sent;
+    expect(body?.response_format).toMatchObject({ type: "json_schema", json_schema: { name: "rolling_memory", strict: true,
+      schema: { type: "object", required: ["summary", "pending"], properties: { summary: { maxItems: 32 }, pending: { maxItems: 16 } } } } });
+    expect(body?.chat_template_kwargs).toEqual({ reasoning_effort: "low" });
+    expect(body?.max_tokens).toBeGreaterThan(19_660);
+    const logged = readFileSync(rejectedSummaries(run.conversation), "utf8").trim().split("\n").map(line => z.object({ reason: z.string() }).loose().parse(JSON.parse(line)).reason);
+    expect(logged).toEqual(["clipped 1 item(s) to 1000 characters; accepted"]);
+  });
+
+  test("a rejected reply is saved with its reason and the retry succeeds", async () => {
+    const bad = memory([{ text: "User goal: migrate billing." }]);
+    const run = await compactWith([reply("", bad), reply("", `<think>fixing the shape</think>\n${memory(["User goal: migrate billing to Postgres."])}`)]);
+    expect(run.notices).toContain("summary rejected (invalid memory items (summary.0: Invalid input: expected string, received object)); retrying once…");
+    expect(run.summary).toContain("User goal: migrate billing to Postgres.");
+    const saved = readFileSync(rejectedSummaries(run.conversation), "utf8").trim().split("\n").map(line => z.object({ purpose: z.string(), reason: z.string(), text: z.string() }).loose().parse(JSON.parse(line)));
+    expect(saved.map(entry => [entry.purpose, entry.text, entry.reason])).toEqual([["rolling-summary", bad, "invalid memory items (summary.0: Invalid input: expected string, received object)"]]);
+  });
+
+  const good = JSON.stringify({ summary: ["a"], pending: [] });
+  test.each([
+    ["bare JSON", good, ok({ summary: ["a"], pending: [] })],
+    ["fenced with prose around", `Sure!\n\`\`\`json\n${good}\n\`\`\`\nDone.`, ok({ summary: ["a"], pending: [] })],
+    ["prose around without a fence", `Memory: ${good} (end)`, ok({ summary: ["a"], pending: [] })],
+    ["a closed think block first", `<think>{"draft": true}</think>${good}`, ok({ summary: ["a"], pending: [] })],
+    ["an orphan think close before the JSON", `planning the memory</think>\n${good}`, ok({ summary: ["a"], pending: [] })],
+    ["an item quoting a think block, kept verbatim", JSON.stringify({ summary: ["think-tags.ts splits a leading <think> block; the closing </think> ends it"], pending: [] }),
+      ok({ summary: ["think-tags.ts splits a leading <think> block; the closing </think> ends it"], pending: [] })],
+    ["an item with only a closing think tag", JSON.stringify({ summary: ["model output began with </think> only"], pending: [] }), ok({ summary: ["model output began with </think> only"], pending: [] })],
+    ["an example fence before the real one", `Format:\n\`\`\`json\n${JSON.stringify({ summary: ["EXAMPLE"], pending: [] })}\n\`\`\`\nAnswer:\n\`\`\`json\n${good}\n\`\`\``, ok({ summary: ["a"], pending: [] })],
+    ["a fence with another shape after the real one", `\`\`\`json\n${good}\n\`\`\`\nlike \`\`\`json\n{"note": 1}\n\`\`\``, ok({ summary: ["a"], pending: [] })],
+    ["a top-level array around the object", `[${good}]`, fail("invalid memory object")],
+    ["blank items dropped", JSON.stringify({ summary: ["a", "  "], pending: [""] }), ok({ summary: ["a"], pending: [] })],
+    ["an array", "[1, 2]", fail("invalid memory object")],
+    ["no JSON", "I could not summarize this.", fail("summary is not valid JSON")],
+    ["a missing list", JSON.stringify({ summary: ["a"] }), fail("invalid memory items (pending: Invalid input: expected array, received undefined)")],
+    ["too many items", JSON.stringify({ summary: Array.from({ length: 33 }, (_, i) => `item ${String(i)}`), pending: [] }), fail("too many summary items (33 > 32)")],
+  ])("parseMemory: %s", (_label, input, expected) => {
+    expect(parseMemory(input)).toEqual(expected);
+  });
+
+  test("JSON left inside a template-opened think block that never closes is still read", async () => {
+    const run = await compactWith([reply("", `<think>\nThe memory:\n${memory(["User goal: migrate billing to Postgres."])}`)]);
+    expect(run.notices).not.toContainEqual(expect.stringContaining("retrying"));
+    expect(run.summary).toContain("User goal: migrate billing to Postgres.");
   });
 });
 
@@ -386,7 +636,7 @@ async function turnWith(cwd: string, parts: Parts): Promise<() => Promise<RunRes
   const agent = createAgent({
     conversation: conversation.id, agent: "orchestrator", role: "orchestrator", branch: null, cwd, data: cwd, trusted: false, pluginSkills: [], guard: [],
     transcript: openTranscript(paths.transcript(conversation.id, "orchestrator")), tools: [], runtime: idleRuntime, emit: () => {},
-    concurrency: 1, rolling: null, requireInput: true, compactRequested: () => false, spans: spanRecorder(conversation.id, "orchestrator", () => {}), ...parts,
+    concurrency: 1, rolling: null, requireInput: true, compactRequested: () => false, spans: spanRecorder(conversation.id, "orchestrator", () => {}), bubble: null, trace: null, ...parts,
   });
   await put(conversation.id, "orchestrator", "user", "hello", { images: [], delivery: "steer" });
   return agent.run;
@@ -428,6 +678,7 @@ describe("preparing a request", () => {
     const rejected = new ModelRequestError("permanent", 404, "model-unavailable");
     const provider: Provider = { ...fakeProvider([]), name: "ollama", account: "ollama:home", complete: async () => { throw rejected; } };
     await prefetchContextLimits({ name: "ollama", models: async () => ["ollama:a:latest", "ollama:b:8b"] });
+    rememberRoutes([{ ...SERVER_ROUTE, name: "ollama", prefix: "ollama:", tag: ":latest" }]);
     const asked = async (model: string): Promise<RunResult> => {
       const run = await turnWith(home.path(), { resolve: async () => ok({ model, provider, settings: null, contextLimit: null }), system: "test", context: async () => ({}), hooks: emptyHooks(), signal: new AbortController().signal });
       return run();
@@ -435,10 +686,30 @@ describe("preparing a request", () => {
     expect(await asked("ollama:gone")).toEqual({ status: "failed", text: "", error: `${rejected.message} ollama:home does not list "ollama:gone"; it offers ollama:a:latest, ollama:b:8b. If the model is the cause, choose one with /model (orca model <model>); orca model list shows the available ones.` });
     expect(await asked("ollama:b:8b")).toEqual({ status: "failed", text: "", error: rejected.message });
     expect(await asked("ollama:a")).toEqual({ status: "failed", text: "", error: rejected.message });
+    rememberRoutes([]);
   });
 
   test("a context that does not fit an assumed window says no window is known for the model, and a known window says nothing about it", () => {
     expect(blocked("acme/unsized")).toEndWith("The transcript is unchanged. No context window is known for the model \"acme/unsized\", so 128000 tokens were assumed.");
     expect(blocked("claude-opus-4-6")).toEndWith("choose a larger model or compact. The transcript is unchanged.");
+  });
+});
+
+describe("the context estimate", () => {
+  const window: Window = { model: "external:qwen", system: "sys", tools: [], contextLimit: 64000, measured: null };
+  const withThinking = (provider: string): MessageParam[] => [
+    { role: "user", content: "go" },
+    { role: "assistant", content: [{ type: "thinking", thinking: "x".repeat(300_000), signature: JSON.stringify({ provider }) }, { type: "text", text: "done" }] },
+  ];
+  const plain: MessageParam[] = [{ role: "user", content: "go" }, { role: "assistant", content: [{ type: "text", text: "done" }] }];
+
+  test.each(["external", "ollama", "openrouter"])("reasoning from %s is never resent, so it adds nothing to the estimate", provider => {
+    expect(budget(window, withThinking(provider)) - budget(window, plain)).toBeLessThan(20);
+    expect(() => { requireFits(window, withThinking(provider), "model request"); }).not.toThrow();
+  });
+
+  test.each([JSON.stringify({ provider: "codex", id: "rs_1", encrypted_content: "e" }), "EqQBCkgIARABGAIiQL"])("resent reasoning (codex or Anthropic signature %p) still counts", signature => {
+    const messages: MessageParam[] = [{ role: "user", content: "go" }, { role: "assistant", content: [{ type: "thinking", thinking: "x".repeat(300_000), signature }] }];
+    expect(budget(window, messages) - budget(window, plain)).toBeGreaterThan(90_000);
   });
 });

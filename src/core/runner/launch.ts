@@ -2,6 +2,8 @@ import { mkdirSync } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { errorMessage, fail, ok, paths, type Result } from "../../config";
+import { rootsFolder } from "../guard/registry";
+import { COMMAND_ENV, commandIds, LAUNCH_ENV } from "../guard/types";
 import type { Launch } from "../plugins/types";
 
 export type Answer = { code: number; out: string; err: string };
@@ -32,7 +34,10 @@ export async function launchCommand(launch: Launch): Promise<LaunchCommand> {
   const file = join(dir, `${crypto.randomUUID()}.sh`);
   const exports = Object.entries(launch.env).filter(([key]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !SKIP.has(key)).map(([key, value]) => `export ${key}=${quote(value)}`);
   const unsetEmpty = WINDOW_ENV.map(k => `[ -n "$${k}" ] || unset ${k}`);
-  const run = ['/bin/rm -f -- "$0"', 'LOG=$1', "shift", '"$@" 2>&1 | /usr/bin/tee -a "$LOG"'];
+  const command = launch.env[LAUNCH_ENV] === undefined ? commandIds(launch.env[COMMAND_ENV]).at(-1) : undefined;
+  if (command !== undefined) mkdirSync(rootsFolder(), { recursive: true, mode: 0o700 });
+  const noted = command === undefined ? [] : [`echo $$ > ${quote(join(rootsFolder(), command))}`];
+  const run = [...noted, '/bin/rm -f -- "$0"', 'LOG=$1', "shift", '"$@" 2>&1 | /usr/bin/tee -a "$LOG"'];
   await writeFile(file, [...exports, ...unsetEmpty, ...run, ""].join("\n"), { mode: 0o600, flag: "wx" });
   return { argv: ["/bin/sh", "-c", BOOTSTRAP, "sh", file, launch.log, ...launch.argv], cleanup: () => rm(file, { force: true }) };
 }

@@ -1,11 +1,13 @@
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
+import { appendFile, mkdir, rename, stat } from "node:fs/promises";
+import { join } from "node:path";
 import type { CompleteRequest, Provider, Turn } from "../../api";
-import { effortUpTo, type RequestSettings } from "../../api/model";
+import { effortUpTo, summaryEffort, type RequestSettings } from "../../api/model";
 import { historicalMessages } from "../images";
 import { z } from "zod";
 import type { RollingMemory } from "../types";
-import { budget, ContextBlocked, estimate, inputRoom, limitOf, replyCap, type Window } from "./budget";
-import { asRecord, fail, ok, parseJson, type Result } from "../../config";
+import { budget, ContextBlocked, estimate, inputRoom, limitOf, summaryReplyCap, type Window } from "./budget";
+import { asRecord, fail, ok, parseJson, paths, type Result } from "../../config";
 
 const LIMITS = { summary: 32, pending: 16, item: 1000, targetChars: 8000, tokens: 4096, responseChars: 65536 };
 type SummaryTarget = {
@@ -28,29 +30,103 @@ Size: write at most ${LIMITS.targetChars} characters for the complete compact JS
 
 const repairInstruction = `The previous attempt failed local output validation. Regenerate this same source part and previous memory as one complete JSON object, with no Markdown or commentary. Target at most 6000 characters total to leave room for JSON escaping. Make the room by condensing the oldest material first; keep the most recent material in the most detail. Preserve consequential user requirements, permissions, corrections, unresolved work and still-relevant findings with evidence and uncertainty. Shorten explanations without reducing them to activity labels or file lists. Do not copy source text at length or invent missing details.`;
 const GENERATION_TOKENS = 8192;
-const memoryItems = (max: number) => z.array(z.string().max(LIMITS.item)).max(max);
-const MemoryOutput = z.object({ summary: memoryItems(LIMITS.summary), pending: memoryItems(LIMITS.pending) });
+const MemoryOutput = z.object({ summary: z.array(z.string()), pending: z.array(z.string()) });
+const memoryList = (max: number) => ({ type: "array", items: { type: "string" }, maxItems: max });
+const MEMORY_FORMAT = { name: "rolling_memory", schema: {
+  type: "object", properties: { summary: memoryList(LIMITS.summary), pending: memoryList(LIMITS.pending) },
+  required: ["summary", "pending"], additionalProperties: false,
+} };
+const REJECTED_LOG_BYTES = 2_000_000;
+
+const LEADING_THINK = /^\s*<think>[\s\S]*?<\/think>/;
+
+function withoutLeadingThink(text: string): string {
+  const block = LEADING_THINK.exec(text);
+  if (block !== null) return text.slice(block[0].length);
+  const close = text.indexOf("</think>"), open = text.indexOf("{");
+  return close >= 0 && (open < 0 || close < open) ? text.slice(close + "</think>".length) : text;
+}
+
+function jsonCandidates(text: string): string[] {
+  const fences = [...text.matchAll(/```[a-zA-Z]*[ \t]*\n?([\s\S]*?)```/g)].map(match => (match[1] ?? "").trim()).reverse();
+  const bare = withoutLeadingThink(text).trim();
+  const start = bare.indexOf("{"), end = bare.lastIndexOf("}");
+  const braces = start >= 0 && end > start && !bare.startsWith("[") ? bare.slice(start, end + 1) : "";
+  return [...new Set([text.trim(), ...fences, bare, braces].filter(candidate => candidate !== ""))];
+}
+
+function memoryObject(text: string): Result<Record<string, unknown>> {
+  let first: Record<string, unknown> | null = null, parsedAny = false;
+  for (const candidate of jsonCandidates(text)) {
+    const raw = parseJson(candidate);
+    if (!raw.ok) continue;
+    parsedAny = true;
+    const record = Array.isArray(raw.data) ? null : asRecord(raw.data);
+    if (record === null) continue;
+    if (MemoryOutput.safeParse(record).success) return ok(record);
+    first ??= record;
+  }
+  if (first !== null) return ok(first);
+  return fail(parsedAny ? "invalid memory object" : "summary is not valid JSON");
+}
+
+const clip = (item: string): string => item.length > LIMITS.item ? `${item.slice(0, LIMITS.item - 1).toWellFormed()}…` : item;
+const kept = (items: string[]): string[] => items.map(item => item.trim()).filter(item => item !== "");
+
+type Read = { memory: RollingMemory; clipped: number };
+
+function readMemory(text: string): Result<Read> {
+  if (text.length > LIMITS.responseChars) return fail("memory response exceeds decoding budget");
+  const object = memoryObject(text);
+  if (!object.ok) return object;
+  const parsed = MemoryOutput.safeParse(object.data);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return fail(`invalid memory items (${issue === undefined ? "unknown" : `${issue.path.join(".")}: ${issue.message}`})`);
+  }
+  const summary = kept(parsed.data.summary), pending = kept(parsed.data.pending);
+  if (summary.length > LIMITS.summary) return fail(`too many summary items (${String(summary.length)} > ${String(LIMITS.summary)})`);
+  if (pending.length > LIMITS.pending) return fail(`too many pending items (${String(pending.length)} > ${String(LIMITS.pending)})`);
+  const memory = { summary: summary.map(clip), pending: pending.map(clip) };
+  const tokens = estimate(memory);
+  if (tokens > LIMITS.tokens) return fail(`memory exceeds output budget (${String(tokens)} estimated tokens > ${String(LIMITS.tokens)}; ${String(JSON.stringify(memory).length)} serialized characters)`);
+  return ok({ memory, clipped: [...summary, ...pending].filter(item => item.length > LIMITS.item).length });
+}
 
 export function parseMemory(text: string): Result<RollingMemory> {
-  if (text.length > LIMITS.responseChars) return fail("memory response exceeds decoding budget");
-  const raw = parseJson(text);
-  if (!raw.ok) return fail("summary is not valid JSON");
-  if (asRecord(raw.data) === null) return fail("invalid memory object");
-  const parsed = MemoryOutput.safeParse(raw.data);
-  if (!parsed.success) return fail("invalid memory items");
-  const memory = { summary: parsed.data.summary, pending: parsed.data.pending };
-  const tokens = estimate(memory);
-  if (tokens > LIMITS.tokens) return fail(`memory exceeds output budget (${tokens} estimated tokens > ${LIMITS.tokens}; ${JSON.stringify(memory).length} serialized characters)`);
-  return ok(memory);
+  const read = readMemory(text);
+  return read.ok ? ok(read.data.memory) : read;
 }
 
-function resultMemory(result: Turn): Result<RollingMemory> {
-  if (result.stop === "limit" || ["length", "max_tokens", "incomplete"].includes(result.completion ?? "")) return fail("summary was truncated");
-  if (result.stop !== "end" || !["completed", "end_turn"].includes(result.completion ?? "")) throw new Error(`summary did not complete (${result.completion ?? "unknown"})`);
+type Reply = { memory: Result<Read>; text: string; reasoning: string };
+
+function replyMemory(result: Turn): Reply {
+  const reasoning = result.content.flatMap(b => b.type === "thinking" ? [b.thinking] : []).join("\n\n");
   const content = result.content.filter(b => b.type !== "thinking" && b.type !== "redacted_thinking");
-  if (content.some(b => b.type !== "text")) return fail("summary must contain only text");
-  return parseMemory(content.map(b => b.type === "text" ? b.text : "").join("\n"));
+  const answer = content.map(b => b.type === "text" ? b.text : "").join("\n");
+  const text = answer.trim() === "" ? reasoning : answer;
+  if (result.stop === "limit" || ["length", "max_tokens", "incomplete"].includes(result.completion ?? "")) return { memory: fail("summary was truncated"), text, reasoning };
+  if (result.stop !== "end" || !["completed", "end_turn"].includes(result.completion ?? "")) throw new Error(`summary did not complete (${result.completion ?? "unknown"})`);
+  if (content.some(b => b.type !== "text")) return { memory: fail("summary must contain only text"), text, reasoning };
+  return { memory: readMemory(text), text, reasoning };
 }
+
+export const rejectedSummaries = (conversation: string): string => join(paths.logs(conversation), "summary-rejected.jsonl");
+
+async function saveRejected(conversation: string, entry: Record<string, unknown>): Promise<void> {
+  const file = rejectedSummaries(conversation);
+  await mkdir(paths.logs(conversation), { recursive: true, mode: 0o700 });
+  const size = await stat(file).then(info => info.size, () => 0);
+  if (size > REJECTED_LOG_BYTES) await rename(file, `${file}.1`);
+  await appendFile(file, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`, { mode: 0o600 });
+}
+
+type Logged = { repairing: boolean; model: string; result: Turn; reply: Reply; reason: string };
+
+const saveReply = (conversation: string, { repairing, model, result, reply, reason }: Logged): Promise<void> =>
+  saveRejected(conversation, { purpose: repairing ? "rolling-summary-repair" : "rolling-summary", model, reason,
+    stop: result.stop, completion: result.completion ?? null, usage: result.usage ?? null, reasoningChars: reply.reasoning.length,
+    text: reply.text.slice(0, LIMITS.responseChars) }).catch(() => undefined);
 
 type SummaryOptions = {
   conversation: string;
@@ -66,11 +142,17 @@ async function summarizePart(provider: Provider, request: CompleteRequest, optio
     options.onRequest();
     const result = await provider.complete({ ...request, system: instruction,
       messages: repairing ? [...request.messages, { role: "user", content: repairInstruction }] : request.messages,
-      trace: { ...request.trace, purpose: repairing ? "rolling-summary-repair" : "rolling-summary" } });
+      trace: { purpose: repairing ? "rolling-summary-repair" : "rolling-summary", spanId: null } });
     request.signal?.throwIfAborted();
-    const memory = resultMemory(result);
-    if (memory.ok) return memory;
-    if (repairing) return fail(`summary validation failed after 2 attempts: ${memory.error}`);
+    const reply = replyMemory(result);
+    const memory = reply.memory;
+    const save = (reason: string): Promise<void> => saveReply(options.conversation, { repairing, model: request.model, result, reply, reason });
+    if (memory.ok) {
+      if (memory.data.clipped > 0) await save(`clipped ${String(memory.data.clipped)} item(s) to ${String(LIMITS.item)} characters; accepted`);
+      return ok(memory.data.memory);
+    }
+    await save(memory.error);
+    if (repairing) return fail(`summary validation failed after 2 attempts: ${memory.error} (replies saved in ${rejectedSummaries(options.conversation)})`);
     options.onRepair(memory.error);
   }
   return fail("summary validation failed");
@@ -87,7 +169,7 @@ export async function summarizeOlder(messages: MessageParam[], signal: AbortSign
   const provider = target.provider;
   let model = target.small ?? target.model;
   const settingsFor = (name: string): RequestSettings => {
-    const effort = effortUpTo(name, name === target.model ? "low" : "high");
+    const effort = name === target.model ? summaryEffort(name) : effortUpTo(name, "high");
     return effort === undefined ? { fast: false } : { fast: false, effort };
   };
   let memory = options.previous ?? empty();
@@ -107,8 +189,8 @@ export async function summarizeOlder(messages: MessageParam[], signal: AbortSign
     }
     let summarized: Result<RollingMemory, unknown>;
     try {
-      summarized = await summarizePart(provider, { trace: { project: options.conversation, agent: "orchestrator" }, signal, model,
-        settings: settingsFor(model), messages: input, tools: [], maxTokens: replyCap(window, repair), onText() {} }, options);
+      summarized = await summarizePart(provider, { signal, model,
+        settings: settingsFor(model), messages: input, tools: [], maxTokens: summaryReplyCap(window, repair), format: MEMORY_FORMAT, onText() {} }, options);
     } catch (error) {
       const reason = typeof error === "object" && error !== null && "reason" in error ? error.reason : undefined;
       if (!(typeof reason === "string" && ["model-unavailable", "permission", "invalid-request"].includes(reason))) throw error;

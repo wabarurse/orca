@@ -1,9 +1,8 @@
-import { provider as loadProvider } from "../api";
-import { configuredProfile } from "../api/auth";
-import { modelCapabilities, providerFor } from "../api/model";
+import { modelCapabilities, UNROUTED } from "../api/model";
 import { errorMessage, fail, loadConfig, ok, type Result } from "../config";
 import { readConversation } from "./conversations";
 import { learnCatalog } from "./session";
+import { modelProvider } from "./providers";
 
 export type AgentModel = { model: string | null; effort: string | null };
 
@@ -24,6 +23,8 @@ export function unknownAgentModel(model: string, account: string, offered: strin
   return `unknown model ${model} for ${account}; it offers ${offered.slice(0, OFFERED_SHOWN).join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
 }
 
+const needsAccount = (model: string, name: string, error: string): string => name === UNROUTED ? error : `${model} needs a ${name} account: ${error}`;
+
 export async function checkAgentModel(conversation: string, chosen: AgentModel): Promise<Result<AgentModel>> {
   if (chosen.model === null && chosen.effort === null) return ok(chosen);
   const scripted = process.env.ORCA_SCRIPTED;
@@ -31,9 +32,8 @@ export async function checkAgentModel(conversation: string, chosen: AgentModel):
   const config = await loadConfig();
   const meta = await readConversation(conversation);
   const model = chosen.model ?? meta?.model ?? config.model;
-  const name = providerFor(model);
-  const loaded = await loadProvider(name, { profile: configuredProfile(config, name) });
-  if (!loaded.ok) return fail(`${model} needs a ${name} account: ${loaded.error}`);
+  const { name, provider: loaded } = await modelProvider(conversation, model, config);
+  if (!loaded.ok) return fail(needsAccount(model, name, loaded.error));
   const account = loaded.data.account ?? name;
   if (chosen.model !== null) {
     const listed = await loaded.data.models().then((ids): Result<string[]> => ok(ids), (error: unknown): Result<string[]> => fail(errorMessage(error)));

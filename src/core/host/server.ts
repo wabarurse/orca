@@ -1,3 +1,5 @@
+import { forCommand, nowServing } from "../guard/gate";
+import { startGuard } from "../guard/guard";
 import { createServer, type Server, type Socket } from "node:net";
 import { appendFile, mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -10,7 +12,7 @@ import { queueEvent } from "../events";
 import { tryStorageLock } from "../lock";
 import { CORE_EVENTS } from "../plugins/core-events";
 import { enabledNames } from "../plugins/enable";
-import { approvalProblem, availablePlugins, builtinsRevision, manifestFolders, pluginHash, pluginRoots, type PluginProblem } from "../plugins/loader";
+import { approvalOf, availablePlugins, builtinsRevision, manifestFolders, pluginHash, pluginRoots, type PluginProblem } from "../plugins/loader";
 import { backgroundContext } from "../plugins/context";
 import type { Attach, BackgroundContext, Links, PluginContext, Runner, UiHost } from "../plugins/types";
 import { plainRunner } from "../runner/plain";
@@ -26,6 +28,7 @@ import { legacyPlugin } from "./legacy";
 import { HOOK_EVENTS, ManifestRecord, readManifest } from "./manifest";
 import type { BoxData, Count, HostPlugin, Registry } from "./plugin";
 import { registryPlugin } from "./plugin";
+import { PROVIDER_OPS, type ProviderIo, type ProviderOp } from "./provider";
 import { CallerRecord, ClientMessage, ToolResultRecord, lines, type CallerInfo, type HostMessage, type StoredView, type UiAsk } from "./protocol";
 import { socketFile, socketPathFile, hostLock } from "./where";
 
@@ -34,7 +37,7 @@ export type Delivered = { event: string; listeners: number; boxed: boolean };
 export type BoxEntry = { id: string; plugin: string; kind: string; title: string | null; model: string | null; data: unknown; parts: BoxData["parts"] };
 
 type Frontend = (ask: UiAsk) => Promise<unknown>;
-type Call = { params: unknown; frontend: Frontend; signal: AbortSignal };
+type Call = { params: unknown; frontend: Frontend; signal: AbortSignal; stream: (data: unknown) => void };
 type Method = (call: Call) => Promise<unknown>;
 
 const IDLE_MS = 30_000;
@@ -149,11 +152,12 @@ export class PluginHost {
         const dir = join(root, name);
         if (this.plugins.has(name)) continue;
         if (found.some(p => p.name === name) || legacy.plugins.has(name)) { problems.push({ name, dir, problem: `a plugin named ${name} is already loaded` }); continue; }
-        const unapproved = source === "user" ? await approvalProblem(name, dir, config.approved) : null;
+        const hash = await pluginHash(dir);
+        const unapproved = source === "user" ? approvalOf(name, hash, config.approved) : null;
         if (unapproved !== null) { problems.push({ name, dir, problem: unapproved }); continue; }
         const manifest = await readManifest(dir, name);
         if (!manifest.ok) { problems.push({ name, dir, problem: manifest.error }); continue; }
-        found.push(await manifestPlugin(dir, manifest.data, source, await pluginHash(dir), this.env()));
+        found.push(await manifestPlugin(dir, manifest.data, source, hash, this.env()));
       }
     }
     this.problems = problems.filter(problem => !this.plugins.has(problem.name));
@@ -271,7 +275,7 @@ export class PluginHost {
       pluginSkills: caller.pluginSkills, guard: [], callId: caller.callId, signal, model: caller.model, provider: lazyProvider(this.conversation, caller), settings: null,
       runtime: runtimeFor(this.conversation, caller.agent, fileConfirm(this.conversation, caller.agent, signal)), links: this.links(name),
     };
-    const run = await plugin.tool(tool, input, ctx);
+    const run = await forCommand(typeof input.command === "string" ? input.command : null, () => plugin.tool(tool, input, ctx));
     if (run.view !== null) await this.view({ id: caller.callId, agent: caller.agent, tool, ...run.view, label: run.view.label ?? label, whole });
     return { content: run.content, ok: run.ok };
   }
@@ -321,6 +325,12 @@ export class PluginHost {
   async command(name: string, command: string, args: string, frontend: Frontend): Promise<null> {
     await (await this.plugin(name)).command(command, args, this.uiHost(name, frontend));
     return null;
+  }
+
+  async provider(name: string, provider: string, op: ProviderOp, params: unknown, io: ProviderIo): Promise<unknown> {
+    const plugin = await this.enabledPlugin(name);
+    if (plugin === null) throw new Error(`plugin ${name} is not on in this bubble, so provider ${provider} is unavailable; orca plugin enable ${name} turns it on`);
+    return plugin.provider(provider, op, params, io);
   }
 
   async memory(name: string): Promise<string | null> {
@@ -483,6 +493,10 @@ function methods(host: PluginHost, control: HostControl): Record<string, Method>
     status: async () => host.counts(),
     command: async ({ params, frontend }) => { const p = paramsOf(Named.extend({ name: z.string(), args: z.string() }), params); return host.command(p.plugin, p.name, p.args, frontend); },
     memory: async ({ params }) => host.memory(paramsOf(Named, params).plugin),
+    provider: async ({ params, frontend, signal, stream }) => {
+      const p = paramsOf(Named.extend({ provider: z.string(), op: z.enum(PROVIDER_OPS), params: z.unknown() }), params);
+      return host.provider(p.plugin, p.provider, p.op, p.params, { stream, frontend, signal });
+    },
     runners: async () => (await host.runners()).map(r => r.name),
     runner: async ({ params }) => { const p = paramsOf(z.object({ name: z.string(), op: z.string() }).loose(), params); return host.runner(p.name, p.op, p); },
     retention: async ({ params }) => { const p = paramsOf(Ops.extend({ tab: z.string() }), params); return host.retention(p.plugin, p.tab, p.op, p); },
@@ -501,6 +515,11 @@ function methods(host: PluginHost, control: HostControl): Record<string, Method>
 export const HelloRecord = z.object({ pid: z.number(), build: z.string(), started: z.number().default(0), plugins: z.record(z.string(), z.string()) });
 
 export type Serving = { server: Server; connections: () => number; close: () => Promise<void> };
+
+const streamTo = (send: (message: HostMessage) => void, of: number) => (data: unknown): void => {
+  const json = z.json().safeParse(data);
+  if (json.success) send({ kind: "stream", of, data: json.data });
+};
 
 export function serve(host: PluginHost, socket: string, control: HostControl): Promise<Serving> {
   const sockets = new Set<Socket>();
@@ -527,7 +546,7 @@ export function serve(host: PluginHost, socket: string, control: HostControl): P
         asks.set(id, resolve);
         send({ kind: "ui", id, of: m.id, ask });
       });
-      void method({ params: m.params, frontend, signal: abort.signal }).then(
+      void method({ params: m.params, frontend, signal: abort.signal, stream: streamTo(send, m.id) }).then(
         data => { const json = z.json().safeParse(data ?? null); send(json.success ? { kind: "answer", id: m.id, ok: true, data: json.data } : { kind: "answer", id: m.id, ok: false, error: `${m.method} answered something that is not JSON` }); },
         (error: unknown) => { send({ kind: "answer", id: m.id, ok: false, error: errorMessage(error) }); },
       ).finally(() => { calls.delete(m.id); });
@@ -575,6 +594,8 @@ export async function bindHost(conversation: string, log: (text: string) => void
 
 export async function runHost(conversation: string, log: (text: string) => void): Promise<number> {
   if (await readConversation(conversation) === null) { log(`no conversation ${conversation}\n`); return 1; }
+  nowServing("host");
+  const unguard = startGuard(null, log);
   let stopping: (() => void) | null = null;
   const done = new Promise<void>(resolve => { stopping = resolve; });
   const stop = (): void => { stopping?.(); };
@@ -598,6 +619,7 @@ export async function runHost(conversation: string, log: (text: string) => void)
   }, 2000);
   log(`plugin host ${String(process.pid)} for ${conversation} (${BUILD_ID})\n`);
   await done;
+  unguard();
   clearInterval(idle);
   await rm(socketPathFile(conversation), { force: true });
   await serving.close();

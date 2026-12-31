@@ -117,6 +117,7 @@ export async function legacyPlugin(loaded: LoadedPlugin, hash: string): Promise<
     },
     memory: async ctx => background?.memory === null || background?.memory === undefined ? null : background.memory.text(ctx),
     runner: async () => background?.runner ?? null,
+    provider: async () => { throw new Error(`${p.name} is an index.ts plugin; only plugin.json plugins declare providers`); },
     retention(id, ctx) {
       const retention = p.retention.find(r => r.tab === id);
       return retention === undefined ? null : { settled: () => retention.settled(ctx), locate: entry => retention.locate(entry, ctx), purge: ids => retention.purge(ids, ctx) };

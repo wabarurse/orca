@@ -1,11 +1,11 @@
-import { describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { describe, expect, test } from "bun:test";
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAntigravityProfiles, selectAntigravityProfile } from "../api/auth/antigravity-profiles";
 import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../config";
-import { ensureBubble, type Bubble } from "../core/bubbles";
+import { createBubble, type Bubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
 import { command, COMMANDS, commandUsage, type Choices, type CommandContext } from "../core/commands";
 import { createConversation, markDeleting, readConversation, saveConversation } from "../core/conversations";
@@ -13,10 +13,12 @@ import { pending } from "../core/inbox";
 import { HARNESS_ORIGIN, installedApp, pullHarness, updateCommand, withInstallation, type UpdateCommand } from "../core/install";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
 import { tempHome } from "../test/home";
-import { closedPort, fakeOllama, type FakeModel } from "../test/ollama";
+import { fakeExternal, installExampleHost } from "../test/external";
 import { EXAMPLE } from "../test/plugins";
-import { saveOllama, type ProviderName } from "../api/auth";
-import { offersModel } from "../api/model";
+import { LOGIN_USAGE, type ProviderName } from "../api/auth";
+import { offersModel, providerFor, rememberRoutes } from "../api/model";
+import { allAccounts } from "../core/providers";
+import { resolveModel } from "../core/session";
 import { defaultModel, modelChoices } from "../core/settings";
 import { cliContext, runCommand } from "./commands";
 import { agentGuide, USAGE } from "./guide";
@@ -30,7 +32,7 @@ import { lockPath } from "../core/daemon/channel";
 import { tryStorageLock } from "../core/lock";
 
 async function bubbleOf(conversation: string): Promise<Bubble> {
-  const bubble = await ensureBubble(conversation);
+  const bubble = await createBubble(conversation, conversation);
   if (!bubble.ok) throw new Error(bubble.error);
   return bubble.data;
 }
@@ -43,6 +45,12 @@ async function asAgentOf(conversation: string | null, run: () => Promise<void>):
     if (before === undefined) delete process.env.ORCA_CONVERSATION;
     else process.env.ORCA_CONVERSATION = before;
   }
+}
+
+async function bubbleNamed(name: string): Promise<string> {
+  const chat = await createConversation(process.cwd(), name), made = await createBubble(chat.id, name);
+  if (!made.ok) throw new Error(made.error);
+  return made.data.id;
 }
 
 describe("orca skill and help", () => {
@@ -98,6 +106,15 @@ describe("orca skill and help", () => {
     expect(await run(["bubble", "merge", "a", "b", "--nope"])).toEqual({ code: 2, text: "", error: "orca: unknown flag --nope for orca bubble merge\nusage: orca bubble merge <from> <into> [--dry-run] [--force]\n" });
     expect(await run(["bubble", "rename", "a"])).toEqual({ code: 2, text: "", error: "orca: bubble rename needs a bubble and one new name (quote a name with spaces)\nusage: orca bubble rename <name|id> <new name>\n" });
     expect((await run(["-p"])).error).toStartWith("orca: -p needs a task\nusage: orca -p \"task\"");
+  });
+
+  test("orca bubbles leaves merged bubbles out and says so; --all lists them", async () => {
+    const from = await bubbleNamed("cli-source"), into = await bubbleNamed("cli-target");
+    expect((await run(["bubble", "merge", from, into])).code).toBe(0);
+    const short = await run(["bubbles"]), all = await run(["bubbles", "--all"]);
+    expect([short.text.includes(from), short.text.includes(into), short.error]).toEqual([false, true, "1 merged bubble hidden; orca bubbles --all lists them too\n"]);
+    expect(all.text).toContain(`merged into ${into}`);
+    expect((await run(["bubbles", "--nope"])).code).toBe(2);
   });
 
   test("the guide and help list every command of the shared table: runnable ones as CLI commands, the rest as TUI-only", async () => {
@@ -162,6 +179,33 @@ describe("orca plugin", () => {
     expect(output).toContain("older-ui: all checks passed");
     expect(code).toBe(0);
   }, 60_000);
+
+  test("plugin check refuses a link scheme another installed plugin already claims", async () => {
+    const write = async (dir: string, name: string): Promise<string> => {
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "plugin.json"), JSON.stringify({ name, description: "d", ui: "ui.ts", contributes: { schemes: ["crsr"] } }));
+      await writeFile(join(dir, "ui.ts"), `export const components = { boxes: {}, tabs: {}, inline: { crsr: ({ label }: { label: string }) => ({ spans: [label], onClick: null, onHover: null }) } };\n`);
+      return dir;
+    };
+    await write(join(paths.plugins, "crsr"), "crsr");
+    const { code, output } = await cli("check", await write(join(home.path(), "drafts", "crsr-too"), "crsr-too"));
+    expect(output).toContain("inline links crsr:");
+    expect(output).toContain("FAIL scheme crsr is already claimed by the installed plugin crsr");
+    expect(code).toBe(1);
+    await rm(join(paths.plugins, "crsr"), { recursive: true, force: true });
+  }, 60_000);
+
+  test("plugin check bundles ui.ts from the plugin's own files and fails one that imports from outside the folder", async () => {
+    const dir = join(home.path(), "drafts", "example-host");
+    cpSync(join(import.meta.dir, "../test/plugins/example-host"), dir, { recursive: true });
+    const good = await cli("check", dir);
+    expect(good.output).toContain("ok   ui.ts bundles from the plugin's own files");
+    const outside = join(realpathSync(mkdtempSync(join(tmpdir(), "orca-check-outside-"))), "shared.ts");
+    writeFileSync(outside, "export const shared = 1;\n");
+    writeFileSync(join(dir, "ui.ts"), `import { shared } from ${JSON.stringify(outside)};\nexport const used = shared;\n${readFileSync(join(dir, "ui.ts"), "utf8")}`);
+    const bad = await cli("check", dir);
+    expect([bad.code, bad.output.includes(`FAIL ui.ts imports ${outside}, which the plugin hash leaves out`)]).toEqual([1, true]);
+  }, 120_000);
 
   test("event contracts are types for every sender and receiver: plugin check passes a correct receiver and fails an unknown event or a wrong payload", async () => {
     registerBuiltins([EXAMPLE]);
@@ -352,7 +396,7 @@ describe("orca plugin", () => {
     const dir = await makePlugin(name);
     expect((await cli("enable", name, "--global", "--yes")).code).toBe(0);
     const conversation = await createConversation(home.path(), "upd");
-    const bubble = await ensureBubble(conversation.id);
+    const bubble = await createBubble(conversation.id, "upd");
     if (!bubble.ok) throw new Error(bubble.error);
     expect((await cli("disable", name, "--bubble", bubble.data.id)).code).toBe(0);
     const before = await loadConfig();
@@ -608,13 +652,7 @@ describe("orca logout gemini", () => {
 });
 
 describe("API-key accounts", () => {
-  const home = tempHome("cli-api-keys");
-
   test.each([
-    ["openrouter", ["acme/new:free", "acme/new:batch", "anthropic/claude-sonnet-4.5:free", "openai/gpt-5", "anthropic/claude-sonnet-4.5"], "anthropic/claude-sonnet-4.5"],
-    ["openrouter", ["acme/new:free", "openai/gpt-5:batch", "openai/gpt-5"], "openai/gpt-5"],
-    ["openrouter", ["acme/new:free", "acme/other"], "acme/other"],
-    ["openrouter", ["acme/new:free"], "acme/new:free"],
     ["openai", ["o3-deep-research", "gpt-5-pro", "gpt-5.1-preview", "gpt-5", "gpt-4.1"], "gpt-5"],
     ["openai", ["gpt-5-pro"], "gpt-5-pro"],
     ["anthropic", ["claude-new", "claude-old"], "claude-new"],
@@ -622,114 +660,105 @@ describe("API-key accounts", () => {
   ] satisfies [ProviderName, string[], string | undefined][])("a %s key account starts on a sensible model from %p", (name, offered, expected) => {
     expect(defaultModel(name, offered)).toBe(expected);
   });
+});
 
-  test("login openrouter --key checks and saves the key, selects it for the chat, /model lists OpenRouter models, effort is refused and logout removes it", async () => {
-    const run = (name: string) => {
-      const found = command(name)?.run ?? null;
-      if (found === null) throw new Error(`missing ${name} command`);
-      return found;
-    };
-    const chat = await createConversation(home.path(), "keys");
-    const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
-      async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-        const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-        if (request.url === "https://openrouter.ai/api/v1/key") return request.headers.get("authorization") === "Bearer sk-or-good" ? Response.json({ data: {} }) : Response.json({}, { status: 401 });
-        if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
-          { id: "acme/fresh:free", supported_parameters: ["tools"] },
-          { id: "acme/coder", context_length: 100000, supported_parameters: ["tools"] },
-          { id: "acme/chat-only", supported_parameters: ["temperature"] },
-        ] });
-        return new Response("unexpected", { status: 500 });
-      }, { preconnect: fetch.preconnect },
-    ));
-    try {
-      const written: string[] = [];
-      const ctx = (key: string): CommandContext => ({ ...cliContext(chat.id, home.path(), text => { written.push(text); }), secret: async () => ok(key) });
-      expect(await run("login")(["openrouter", "work", "--key"], ctx("sk-or-bad"))).toEqual(fail("OpenRouter rejected this API key; nothing was saved."));
-      expect(existsSync(join(paths.runtime, "auth", "api-keys", "openrouter", "work.json"))).toBe(false);
-      const saved = await run("login")(["openrouter", "work", "--key"], ctx("sk-or-good"));
-      expect(saved).toEqual(ok("signed in to openrouter:work; using openrouter:work; the model changed from claude-sonnet-5-5 to acme/coder (model picks another)"));
-      expect(written.join("")).not.toContain("sk-or-good");
-      expect((await readConversation(chat.id))?.model).toBe("acme/coder");
-      expect((await loadConfig()).openrouterAccount).toBe("work");
-      expect((await loadConfig()).account).toBe("");
-      expect(await modelChoices("acme/coder")).toEqual(ok([
-        { value: "acme/fresh:free", label: "acme/fresh:free", detail: "openrouter", current: false },
-        { value: "acme/coder", label: "acme/coder", detail: "openrouter", current: true },
-      ]));
-      expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request"));
-      expect(await run("model")(["acme/retired"], ctx(""))).toEqual({ ...fail("model not changed: \"acme/retired\" is not a model of openrouter:work, which offers acme/fresh:free, acme/coder. orca model list shows the available models."), exit: 2 });
-      expect((await readConversation(chat.id))?.model).toBe("acme/coder");
-      await savedOn(chat.id, "acme/retired");
-      expect(await run("accounts")(["openrouter:work"], ctx(""))).toEqual(ok("using openrouter:work from the next request; acme/retired is not in this key's model list, pick one with /model"));
-      expect(await run("model")(["acme/coder"], ctx(""))).toEqual(ok("model acme/coder from the next request"));
-      expect(await run("effort")(["high"], ctx(""))).toEqual(fail("OpenRouter accounts do not support reasoning effort. Use /model to choose a model."));
-      expect(await run("fast")(["on"], ctx(""))).toEqual(fail("OpenRouter accounts do not support fast mode. Use /model to choose a model."));
-    } finally { mock.mockRestore(); }
-    const messages: string[] = [];
-    const write = (s: string) => { messages.push(s); };
-    const logout = command("logout");
-    if (logout === null) throw new Error("missing logout command");
-    expect(await runCommand(logout, ["openrouter", "work", "--conversation", chat.id], write, write)).toBe(0);
-    expect(messages.at(-1)).toBe("removed API-key account openrouter:work\n");
-    expect(await runCommand(logout, ["openrouter", "work", "--conversation", chat.id], write, write)).toBe(1);
-    expect(messages.at(-1)).toContain("no API-key account openrouter:work");
-  });
+describe("a provider a plugin adds", () => {
+  const home = tempHome("cli-plugin-provider");
+  const run = (name: string) => {
+    const found = command(name)?.run ?? null;
+    if (found === null) throw new Error(`missing ${name} command`);
+    return found;
+  };
 
-  test("login ollama asks for the address (default localhost), selects the account, /model lists installed models live and warns about a small context; logout removes it", async () => {
-    const run = (name: string) => {
-      const found = command(name)?.run ?? null;
-      if (found === null) throw new Error(`missing ${name} command`);
-      return found;
-    };
-    const chat = await createConversation(home.path(), "ollama");
-    const server = fakeOllama([
-      { name: "llama3.1:8b", capabilities: null, numCtx: 65536, maximum: 131072, loaded: null },
-      { name: "qwen3:8b", capabilities: ["completion", "tools"], numCtx: null, maximum: 40960, loaded: 8192 },
-      { name: "nomic-embed-text:latest", capabilities: ["embedding"], numCtx: null, maximum: 2048, loaded: null },
-    ], []);
-    const warning = "Ollama runs qwen3:8b with a 8192-token context, which silently cuts orca's prompt; set OLLAMA_CONTEXT_LENGTH=64000 (or the context length slider in Ollama's settings) and restart Ollama.";
+  test("login asks for the address and the optional key, selects the account, /model lists the server's models live and warns about a small context, effort is refused and logout removes it", async () => {
+    await installExampleHost();
+    const chat = await createConversation(home.path(), "echo");
+    const server = fakeExternal([
+      { id: "qwen4-35b-a3b", extra: { meta: { n_ctx: 32768 } } },
+      { id: "Qwen/Qwen4-35B-A3B", extra: { meta: { n_ctx: 131072 } } },
+    ], { key: "sk-local", props: null, replies: [] });
+    const warning = "echo:qwen4-35b-a3b has a 32768-token context, too small for orca's prompt";
     try {
       const asked: string[] = [];
-      const ctx: CommandContext = { ...cliContext(chat.id, home.path(), () => {}), input: async (question, initial) => { asked.push(`${question}${initial}`); return ok(`${server.url}/`); } };
-      const down = await closedPort();
-      const refused = await run("login")(["ollama", "home", "--url", down], ctx);
-      expect(refused.ok).toBe(false);
-      if (!refused.ok) expect(refused.error).toEndWith("Nothing was saved.");
+      const written: string[] = [];
+      const ctx: CommandContext = { ...cliContext(chat.id, home.path(), text => { written.push(text); }),
+        input: async (question, initial) => { asked.push(`${question}${initial}`); return ok(`${server.url}/v1`); },
+        secret: async question => { asked.push(question); return ok("sk-local"); } };
+      expect(await run("login")(["echo", "gpu", "--url", `${server.url}/v1`], ctx)).toEqual(fail(`${server.url}/v1 answered HTTP 401; nothing was saved.`));
       expect(asked).toEqual([]);
-      const saved = await run("login")(["ollama", "home"], ctx);
-      expect(asked).toEqual(["Ollama server address for ollama:home: http://localhost:11434"]);
-      expect(saved).toEqual(ok(`signed in to ollama:home; using ollama:home; the model changed from claude-sonnet-5-5 to ollama:qwen3:8b (model picks another). ${warning}`));
-      expect((await readConversation(chat.id))?.model).toBe("ollama:qwen3:8b");
-      expect((await loadConfig()).ollamaAccount).toBe("home");
-      expect(await modelChoices("ollama:qwen3:8b")).toEqual(ok([
-        { value: "ollama:llama3.1:8b", label: "ollama:llama3.1:8b", detail: "ollama (tool support unknown)", current: false },
-        { value: "ollama:qwen3:8b", label: "ollama:qwen3:8b", detail: "ollama", current: true },
+      const saved = await run("login")(["echo", "gpu", "--key"], ctx);
+      expect(asked).toEqual(["echo server address for echo:gpu (for example http://localhost:8080/v1): ", "API key for echo:gpu: "]);
+      expect(written.join("")).toContain(`checking ${server.url}/v1…`);
+      expect(saved).toEqual(ok(`signed in to echo:gpu; using echo:gpu; the model changed from claude-sonnet-5-5 to echo:qwen4-35b-a3b (model picks another). ${warning}`));
+      expect(written.join("")).not.toContain("sk-local");
+      expect(statSync(join(paths.runtime, "auth", "api-keys", "echo", "gpu.json")).mode & 0o777).toBe(0o600);
+      expect((await readConversation(chat.id))?.model).toBe("echo:qwen4-35b-a3b");
+      expect((await loadConfig()).providerAccounts.echo).toBe("gpu");
+      expect(readFileSync(paths.config, "utf8")).toContain('echoAccount = "gpu"');
+      expect(await modelChoices(chat.id, "echo:qwen4-35b-a3b")).toEqual(ok([
+        { value: "echo:qwen4-35b-a3b", label: "echo:qwen4-35b-a3b", detail: "echo", current: true },
+        { value: "echo:Qwen/Qwen4-35B-A3B", label: "echo:Qwen/Qwen4-35B-A3B", detail: "echo", current: false },
       ]));
-      expect(await run("model")(["ollama:llama3.1:8b"], ctx)).toEqual(ok("model ollama:llama3.1:8b from the next request"));
-      expect(await run("model")(["ollama:qwen3:8b"], ctx)).toEqual(ok(`model ollama:qwen3:8b from the next request. ${warning}`));
-      expect(await run("accounts")(["ollama:home"], ctx)).toEqual(ok(`using ollama:home from the next request. ${warning}`));
-      expect(await run("effort")(["high"], ctx)).toEqual(fail("Ollama accounts do not support reasoning effort. Use /model to choose a model."));
-      expect(await run("fast")(["on"], ctx)).toEqual(fail("Ollama accounts do not support fast mode. Use /model to choose a model."));
-      expect(await run("login")(["ollama", "home", "--url", "http://gpu.example.com:11434"], ctx)).toEqual(fail("the Ollama address must be https (http is allowed for localhost, 127.0.0.1 and [::1]); nothing was saved."));
+      const listed = await orcaModel(chat.id, ["list", "Qwen"]);
+      expect(listed.code).toBe(0);
+      expect(listed.text).toContain("echo:gpu\n  echo:Qwen/Qwen4-35B-A3B\n");
+      expect(await run("model")(["echo:Qwen/Qwen4-35B-A3B"], ctx)).toEqual(ok("model echo:Qwen/Qwen4-35B-A3B from the next request"));
+      expect(await run("model")(["echo:qwen4-35b-a3b"], ctx)).toEqual(ok(`model echo:qwen4-35b-a3b from the next request. ${warning}`));
+      expect(await run("model")(["echo:gone"], ctx)).toMatchObject({ ok: false, exit: 2 });
+      expect(await run("accounts")(["echo:gpu"], ctx)).toEqual(ok(`using echo:gpu from the next request. ${warning}`));
+      expect(await run("effort")(["high"], ctx)).toEqual(fail("echo server accounts do not support reasoning effort. Use /model to choose a model."));
+      expect(await run("fast")(["on"], ctx)).toEqual(fail("echo server accounts do not support fast mode. Use /model to choose a model."));
+      expect(server.requests.every(request => request.authorization === "Bearer sk-local" || request.authorization === null)).toBe(true);
+      expect(await run("login")(["echo", "gpu", "--url", "http://gpu.example.com:8080/v1"], ctx)).toEqual(fail("the echo address must be https (http is allowed for localhost, 127.0.0.1 and [::1]); nothing was saved."));
+      expect(await run("login")(["echo", "gpu", "--import"], ctx)).toEqual(fail(LOGIN_USAGE));
     } finally { await server.stop(); }
     const messages: string[] = [];
-    const write = (s: string) => { messages.push(s); };
+    const write = (text: string) => { messages.push(text); };
     const logout = command("logout");
     if (logout === null) throw new Error("missing logout command");
-    expect(await runCommand(logout, ["ollama", "home", "--conversation", chat.id], write, write)).toBe(0);
-    expect(messages.at(-1)).toBe("removed Ollama account ollama:home\n");
-    expect(await runCommand(logout, ["ollama", "home", "--conversation", chat.id], write, write)).toBe(1);
-    expect(messages.at(-1)).toContain("no Ollama account ollama:home");
-    await saveConfig({ ollamaAccount: "" });
+    expect(await runCommand(logout, ["echo", "gpu", "--conversation", chat.id], write, write)).toBe(0);
+    expect(messages.at(-1)).toBe("removed echo server account echo:gpu\n");
+    expect(await runCommand(logout, ["echo", "gpu", "--conversation", chat.id], write, write)).toBe(1);
+    await saveConfig({ providerAccounts: { echo: "" } });
+  });
+
+});
+
+describe("a provider a plugin adds, saved before or not on", () => {
+  const home = tempHome("cli-plugin-provider-kept");
+
+  test("an account saved before its provider became a plugin keeps working: the stored file and the <name>Account key in config.toml", async () => {
+    await installExampleHost();
+    const chat = await createConversation(home.path(), "kept");
+    const server = fakeExternal([{ id: "coder", extra: {} }], { key: null, props: null, replies: [] });
+    try {
+      mkdirSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true });
+      writeFileSync(join(paths.runtime, "auth", "api-keys", "echo", "old.json"), JSON.stringify({ url: `${server.url}/v1`, key: null, context: null }), { mode: 0o600 });
+      const kept = existsSync(paths.config) ? readFileSync(paths.config, "utf8").split("\n").filter(line => !line.startsWith("echoAccount")) : [];
+      writeFileSync(paths.config, [...kept, 'echoAccount = "old"', ""].join("\n"));
+      await savedOn(chat.id, "echo:coder");
+      const resolved = await resolveModel(chat.id, null, null);
+      expect(resolved.ok && resolved.data.provider.account).toBe("echo:old");
+      expect((await allAccounts(chat.id)).filter(account => account.provider === "echo").map(account => [account.id, account.ok, account.source])).toEqual([["echo:old", true, `echo (${server.url}/v1)`]]);
+    } finally { await server.stop(); await saveConfig({ providerAccounts: { echo: "" } }); }
+  });
+
+  test("a model id that no plugin provider on in the bubble serves is refused naming the plugin to turn on, and a chat already on it says so when it resolves", async () => {
+    for (const [id, plugin] of [["acme/coder", "openrouter"], ["ollama:qwen3", "ollama"]] as const) {
+      const chat = await createConversation(home.path(), "unserved");
+      const done = await orcaModel(chat.id, [id]);
+      expect({ code: done.code, model: done.model }).toEqual({ code: 2, model: null });
+      expect(done.text).toContain(`needs a provider plugin`);
+      expect(done.text).toContain(`orca plugin enable ${plugin}`);
+      await savedOn(chat.id, id);
+      const resolved = await resolveModel(chat.id, null, null);
+      expect(resolved.ok ? "" : resolved.error).toStartWith(`model ${JSON.stringify(id)} needs a provider plugin: `);
+      expect(resolved.ok ? "" : resolved.error).not.toContain("uses none");
+    }
   });
 });
 
-const INSTALLED: FakeModel[] = [
-  { name: "llama3.1:8b", capabilities: null, numCtx: 65536, maximum: 131072, loaded: null },
-  { name: "qwen3:latest", capabilities: ["completion", "tools"], numCtx: 65536, maximum: 131072, loaded: null },
-  { name: "nomic-embed-text:latest", capabilities: ["embedding"], numCtx: null, maximum: 2048, loaded: null },
-];
+const INSTALLED = [{ id: "llama3.1:8b", extra: {} }, { id: "qwen3:latest", extra: {} }];
 const UNLISTED = "the chat's model \"claude-sonnet-5-5\" is not in these lists; orca model <model> switches\n";
 
 async function savedOn(chat: string, model: string): Promise<void> {
@@ -738,11 +767,13 @@ async function savedOn(chat: string, model: string): Promise<void> {
   await saveConversation({ ...current, model });
 }
 
-async function withOllama(models: FakeModel[], run: () => Promise<void>): Promise<void> {
-  const server = fakeOllama(models, []);
+async function withEcho(models: { id: string; extra: Record<string, unknown> }[], run: () => Promise<void>): Promise<void> {
+  await installExampleHost();
+  const server = fakeExternal(models, { key: null, props: null, replies: [] });
   try {
-    expect((await saveOllama("home", server.url, fetch, null)).ok).toBe(true);
-    await saveConfig({ ollamaAccount: "home" });
+    mkdirSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true });
+    writeFileSync(join(paths.runtime, "auth", "api-keys", "echo", "home.json"), JSON.stringify({ url: `${server.url}/v1`, key: null, context: null }), { mode: 0o600 });
+    await saveConfig({ providerAccounts: { echo: "home" } });
     await run();
   } finally { await server.stop(); }
 }
@@ -761,6 +792,8 @@ async function modelPicker(chat: string, cwd: string): Promise<Result<Choices>> 
   if (ask === null || ask.kind !== "pick") throw new Error("model has no picker");
   return ask.choices(cliContext(chat, cwd, () => {}));
 }
+
+const ROUTE = { label: "", namespaced: false, prefix: null, suffixes: [], tag: null, effort: false, fast: false, summaryEffort: null, summaryRoom: "cap" as const, slowMs: null };
 
 describe("orca model", () => {
   const home = tempHome("cli-model");
@@ -781,12 +814,22 @@ describe("orca model", () => {
     [["claude-opus-4-1-20250805"], "claude-opus-4-1", true],
     [["claude-opus-4-1-20250805"], "claude-opus-4", false],
     [[], "gpt-5", false],
-  ] satisfies [string[], string, boolean][])("an account listing %p offers %s: %p", (listed, model, expected) => {
-    expect(offersModel(listed, model)).toBe(expected);
+  ] satisfies [string[], string, boolean][])("an account listing %p offers %s: %p (routing suffixes and default tags come from the provider's plugin.json)", (listed, model, expected) => {
+    rememberRoutes([{ ...ROUTE, name: "openrouter", namespaced: true, suffixes: [":nitro", ":floor", ":exacto", ":online"] }, { ...ROUTE, name: "ollama", prefix: "ollama:", tag: ":latest" }]);
+    try { expect(offersModel(listed, model)).toBe(expected); } finally { rememberRoutes([]); }
   });
 
-  test.each(["--all", "--list", "-x", "two words", "ollama:missing", "gpt-not-a-model", "acme/coder"])("orca model %s is refused with exit 2 and the chat keeps its model", async refused => {
-    await withOllama(INSTALLED, async () => {
+  test.each([
+    ["claude-sonnet-5-5", "anthropic"], ["gpt-6-sol", "openai"], ["ft:gpt-4o-mini:acme::abc", "openai"], ["acme/coder", "openrouter"], ["ollama:qwen3", "ollama"],
+    ["ollama:org/qwen", "ollama"], ["external:Qwen/Qwen4", "external"], ["lmstudio:x", "none"],
+  ])("%s goes to %s: a plugin prefix first, then ids with a slash to the namespaced plugin, then the native providers", (model, expected) => {
+    rememberRoutes([{ ...ROUTE, name: "openrouter", namespaced: true }, { ...ROUTE, name: "ollama", prefix: "ollama:" }, { ...ROUTE, name: "external", prefix: "external:" }]);
+    try { expect(providerFor(model)).toBe(expected); } finally { rememberRoutes([]); }
+    expect(providerFor(model)).toBe(expected === "anthropic" || expected === "openai" ? expected : "none");
+  });
+
+  test.each(["--all", "--list", "-x", "two words", "echo:missing", "gpt-not-a-model", "acme/coder"])("orca model %s is refused with exit 2 and the chat keeps its model", async refused => {
+    await withEcho(INSTALLED, async () => {
       const chat = await createConversation(home.path(), "refused");
       const done = await orcaModel(chat.id, [refused]);
       expect({ code: done.code, model: done.model }).toEqual({ code: 2, model: null });
@@ -794,8 +837,8 @@ describe("orca model", () => {
     });
   });
 
-  test.each(["ollama:llama3.1:8b", "ollama:qwen3:latest", "ollama:qwen3"])("orca model %s is saved: the Ollama server lists it, or lists it as :latest", async accepted => {
-    await withOllama(INSTALLED, async () => {
+  test.each(["echo:llama3.1:8b", "echo:qwen3:latest"])("orca model %s is saved: the server lists it", async accepted => {
+    await withEcho(INSTALLED, async () => {
       const chat = await createConversation(home.path(), "accepted");
       const done = await orcaModel(chat.id, [accepted]);
       expect({ code: done.code, model: done.model }).toEqual({ code: 0, model: accepted });
@@ -803,37 +846,37 @@ describe("orca model", () => {
   });
 
   test("an account whose model list is empty cannot be checked against, so the id is saved", async () => {
-    await withOllama(INSTALLED.filter(model => model.capabilities?.includes("embedding") === true), async () => {
+    await withEcho([], async () => {
       const chat = await createConversation(home.path(), "empty");
-      const done = await orcaModel(chat.id, ["ollama:phi4"]);
-      expect({ code: done.code, model: done.model }).toEqual({ code: 0, model: "ollama:phi4" });
+      const done = await orcaModel(chat.id, ["echo:phi4"]);
+      expect({ code: done.code, model: done.model }).toEqual({ code: 0, model: "echo:phi4" });
     });
   });
 
   test("--help prints usage; list and no argument print the signed-in accounts' models, list <text> only the matching ids, and none of them changes the chat", async () => {
-    await withOllama(INSTALLED, async () => {
+    await withEcho(INSTALLED, async () => {
       const chat = await createConversation(home.path(), "listing");
       const help = await orcaModel(chat.id, ["--help"]);
       expect({ code: help.code, model: help.model }).toEqual({ code: 0, model: null });
       expect(help.text).toStartWith("usage: model [model|list [text]]\n");
-      const all = { code: 0, text: `ollama:home\n  ollama:llama3.1:8b\n  ollama:qwen3:latest\n${UNLISTED}`, model: null };
+      const all = { code: 0, text: `echo:home\n  echo:llama3.1:8b\n  echo:qwen3:latest\n${UNLISTED}`, model: null };
       expect(await orcaModel(chat.id, ["list"])).toEqual(all);
       expect(await orcaModel(chat.id, [])).toEqual(all);
-      expect(await orcaModel(chat.id, ["list", "qwen"])).toEqual({ code: 0, text: `ollama:home\n  ollama:qwen3:latest\n${UNLISTED}`, model: null });
-      expect(await orcaModel(chat.id, ["ollama:qwen3:latest"])).toEqual({ code: 0, text: "model ollama:qwen3:latest from the next request\n", model: "ollama:qwen3:latest" });
-      expect((await orcaModel(chat.id, ["list"])).text).toBe("ollama:home\n  ollama:llama3.1:8b\n  ollama:qwen3:latest (current)\norca model <model> switches\n");
+      expect(await orcaModel(chat.id, ["list", "qwen"])).toEqual({ code: 0, text: `echo:home\n  echo:qwen3:latest\n${UNLISTED}`, model: null });
+      expect(await orcaModel(chat.id, ["echo:qwen3:latest"])).toEqual({ code: 0, text: "model echo:qwen3:latest from the next request\n", model: "echo:qwen3:latest" });
+      expect((await orcaModel(chat.id, ["list"])).text).toBe("echo:home\n  echo:llama3.1:8b\n  echo:qwen3:latest (current)\norca model <model> switches\n");
     });
   });
 
   test("a chat saved on something that is not a model is offered every signed-in account's models by the picker, and picking one recovers it", async () => {
-    await withOllama(INSTALLED, async () => {
+    await withEcho(INSTALLED, async () => {
       const chat = await createConversation(home.path(), "broken");
       await savedOn(chat.id, "list");
       expect(await modelPicker(chat.id, home.path())).toEqual(ok({ title: "switch model   (\"list\" cannot be used)", choices: [
-        { value: "ollama:llama3.1:8b", label: "ollama:llama3.1:8b", detail: "ollama:home", current: false },
-        { value: "ollama:qwen3:latest", label: "ollama:qwen3:latest", detail: "ollama:home", current: false },
+        { value: "echo:llama3.1:8b", label: "echo:llama3.1:8b", detail: "echo:home", current: false },
+        { value: "echo:qwen3:latest", label: "echo:qwen3:latest", detail: "echo:home", current: false },
       ] }));
-      expect(await orcaModel(chat.id, ["ollama:llama3.1:8b"])).toEqual({ code: 0, text: "model ollama:llama3.1:8b from the next request\n", model: "ollama:llama3.1:8b" });
+      expect(await orcaModel(chat.id, ["echo:llama3.1:8b"])).toEqual({ code: 0, text: "model echo:llama3.1:8b from the next request\n", model: "echo:llama3.1:8b" });
     });
   });
 });

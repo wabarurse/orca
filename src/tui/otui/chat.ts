@@ -1,7 +1,11 @@
 import { BoxRenderable, RGBA, ScrollBoxRenderable, StyledText, TextAttributes, TextRenderable, type MouseEvent, type RenderContext, type TextChunk } from "@opentui/core";
 import { CollapsiblePanelRenderable, CollapsibleRootRenderable, CollapsibleTriggerRenderable } from "@tuiparts/core/collapsible";
-import { linkAt, linkSpanAt, type screens, underlineSpan, type LinkSpan } from "../components";
+import { CODE_ROW, HEADER_GAP, headerHeight, headerRows, type HeaderPiece, linkAt, linkSpanAt, noColour, OPENABLE, type screens, underlineSpan, type LinkSpan } from "../components";
 import { applySgr, styledRows } from "./ansi";
+
+type Spot = { row: number; span: LinkSpan };
+const sameSpot = (a: Spot | null, b: Spot | null): boolean => a?.row === b?.row && a?.span.start === b?.span.start && a?.span.url === b?.span.url;
+const pluginUrl = (spot: Spot | null): string | null => spot === null || OPENABLE.test(spot.span.url) ? null : spot.span.url;
 
 export const COLOURS = {
   light: "#afd7ff",
@@ -25,6 +29,11 @@ const chunk = (text: string, fg: string, attributes = TextAttributes.NONE, bg: s
 
 const styled = (chunks: TextChunk[]): StyledText => new StyledText(chunks);
 
+const HEADER_COLOURS: Record<HeaderPiece["style"], string> = { name: COLOURS.light, where: COLOURS.faint, account: COLOURS.mid };
+
+const headerChunks = (row: HeaderPiece[]): TextChunk[] => row.map((piece, i) =>
+  chunk(`${i === 0 ? "" : HEADER_GAP}${piece.text}`, HEADER_COLOURS[piece.style], piece.style === "name" ? TextAttributes.BOLD : TextAttributes.NONE));
+
 const SGR = /^\x1b\[([0-9;:]*)m$/;
 
 export function fillColour(fill: string | null): RGBA | null {
@@ -44,6 +53,20 @@ export function sourceAt(text: TextRenderable, at: { x: number; y: number }): { 
   return { row, col };
 }
 
+export type Segment = { code: boolean; rows: string[] };
+
+export function segments(rows: readonly string[]): Segment[] {
+  const out: Segment[] = [];
+  for (const row of rows) {
+    const code = row.startsWith(CODE_ROW);
+    const text = code ? row.slice(CODE_ROW.length) : row;
+    const last = out.at(-1);
+    if (last !== undefined && last.code === code) last.rows.push(text);
+    else out.push({ code, rows: [text] });
+  }
+  return out;
+}
+
 type Built = { item: screens.ScreenItem; node: BoxRenderable };
 
 const sameRows = (a: string[], b: string[]): boolean => a === b || (a.length === b.length && a.every((row, i) => row === b[i]));
@@ -52,7 +75,7 @@ function sameItem(a: screens.ScreenItem, b: screens.ScreenItem): boolean {
   if (a === b) return true;
   if (a.kind !== b.kind || a.key !== b.key || a.gap !== b.gap || !sameRows(a.rows, b.rows)) return false;
   if (a.kind === "user" && b.kind === "user") return a.fill === b.fill && a.open === b.open && a.more === b.more;
-  if (a.kind === "block" && b.kind === "block") return a.title === b.title;
+  if (a.kind === "block" && b.kind === "block") return a.title === b.title && a.custom?.key === b.custom?.key;
   if (a.kind !== "fold" || b.kind !== "fold") return true;
   return a.title === b.title && a.failed === b.failed && a.open === b.open && a.opens === b.opens;
 }
@@ -68,7 +91,7 @@ export class ChatView {
   private readonly side: TextRenderable;
   private readonly overlay: TextRenderable;
   private readonly body: ScrollBoxRenderable;
-  private readonly tail: TextRenderable;
+  private readonly tail: BoxRenderable;
   private readonly welcome: BoxRenderable;
   private readonly welcomeArt: TextRenderable;
   private readonly footer: TextRenderable;
@@ -102,7 +125,7 @@ export class ChatView {
       this.hold();
       if (event.scroll?.direction === "up") this.nearTop();
     };
-    this.tail = new TextRenderable(ctx, { content: "", wrapMode: "char", selectable: true });
+    this.tail = new BoxRenderable(ctx, { flexDirection: "column", flexShrink: 0 });
     this.welcome = new BoxRenderable(ctx, { flexGrow: 1, justifyContent: "center", alignItems: "center", visible: false });
     this.welcomeArt = new TextRenderable(ctx, { content: "", wrapMode: "none", fg: COLOURS.muted });
     this.welcome.add(this.welcomeArt);
@@ -134,7 +157,9 @@ export class ChatView {
     this.footer.content = styledRows(screen.footer);
     this.footerHeight = Math.max(1, screen.footer.length);
     this.footer.height = this.footerHeight;
-    this.body.marginBottom = this.ctx.height >= 8 ? 1 : 0;
+    const margin = this.ctx.height >= 8 ? 1 : 0;
+    this.body.marginBottom = margin;
+    if (screen.header !== null) this.header.height = Math.min(headerHeight(screen.header, cols), Math.max(2, this.ctx.height - this.footerHeight - margin - 1));
     this.nearTop();
   }
 
@@ -175,9 +200,13 @@ export class ChatView {
     const sig = JSON.stringify([header, cols]);
     if (sig === this.headerSig) return;
     this.headerSig = sig;
-    const where = [header.directory, ...(header.bubble === null ? [] : [header.bubble])].join(" · ");
-    this.info.content = styled([chunk(header.name, COLOURS.light, TextAttributes.BOLD), chunk(`  ${where}`, COLOURS.faint)]);
-    this.side.content = styled([chunk(header.account === null ? "" : `  ${header.account}`, COLOURS.mid)]);
+    const rows = headerRows(header, cols);
+    const [first] = rows;
+    const account = rows.length === 1 ? first?.find(piece => piece.style === "account") : undefined;
+    const info = account === undefined ? rows : rows.map(row => row.filter(piece => piece !== account));
+    this.info.content = styled(info.flatMap((row, i) => [...(i === 0 ? [] : [chunk("\n", COLOURS.faint)]), ...headerChunks(row)]));
+    this.side.visible = account !== undefined;
+    this.side.content = styled(account === undefined ? [] : [chunk(HEADER_GAP, COLOURS.mid), ...headerChunks([account])]);
   }
 
   private showOverlay(overlay: screens.ScreenOverlay | null): void {
@@ -212,8 +241,11 @@ export class ChatView {
       this.body.stickyScroll = true;
       this.body.scrollTo(Number.MAX_SAFE_INTEGER);
     }
+    if (tailSig !== this.tailSig || this.tail.getChildren().length === 0) {
+      for (const child of this.tail.getChildren()) child.destroyRecursively();
+      this.tail.add(this.rows(tail));
+    }
     this.tailSig = tailSig;
-    this.tail.content = styledRows(tail);
     this.tail.visible = tail.length > 0;
   }
 
@@ -228,7 +260,7 @@ export class ChatView {
     const first = after[0];
     const pushed = first !== undefined && next.findIndex(entry => entry.item === first) > this.built.findIndex(entry => entry.item === first);
     const release = pushed && this.anchors ? this.body.anchor(first.node) : () => {};
-    let following: BoxRenderable | TextRenderable = this.tail;
+    let following: BoxRenderable = this.tail;
     for (const entry of next.toReversed()) {
       if (!kept.has(entry.item)) this.body.insertBefore(entry.item.node, following);
       following = entry.item.node;
@@ -245,12 +277,39 @@ export class ChatView {
     return box;
   }
 
-  private rows(rows: string[]): TextRenderable {
+  private rows(rows: string[]): BoxRenderable | TextRenderable {
+    const parts = segments(rows);
+    const first = parts[0];
+    if (parts.length === 1 && first !== undefined && !first.code) return this.text(first.rows);
+    const box = new BoxRenderable(this.ctx, { flexDirection: "column", flexShrink: 0 });
+    for (const part of parts) box.add(part.code ? this.code(part.rows) : this.text(part.rows));
+    return box;
+  }
+
+  private code(rows: string[]): BoxRenderable {
+    const bar = new BoxRenderable(this.ctx, { border: ["left"], borderStyle: "single", borderColor: noColour() ? COLOURS.text : COLOURS.dark, paddingLeft: 1, flexShrink: 0 });
+    const text = this.text(rows);
+    bar.onMouseDown = (event: MouseEvent) => {
+      if (event.button !== 0 || event.target !== bar) return;
+      this.ctx.startSelection(text, text.x, event.y);
+      event.preventDefault();
+    };
+    bar.add(text);
+    return bar;
+  }
+
+  private hoverPlugin(spot: Spot | null): void {
+    const url = pluginUrl(spot);
+    if (url !== null) this.events.action({ kind: "hover", url });
+  }
+
+  private text(rows: string[]): TextRenderable {
     const text = new TextRenderable(this.ctx, { content: styledRows(rows), wrapMode: "char", selectable: true });
-    let hovered: { row: number; span: LinkSpan } | null = null;
-    const hover = (next: { row: number; span: LinkSpan } | null): void => {
-      if (next?.row === hovered?.row && next?.span.start === hovered?.span.start && next?.span.url === hovered?.span.url) return;
+    let hovered: Spot | null = null;
+    const hover = (next: Spot | null): void => {
+      if (sameSpot(next, hovered)) return;
       hovered = next;
+      this.hoverPlugin(next);
       text.content = styledRows(next === null ? rows : rows.map((row, i) => i === next.row ? underlineSpan(row, next.span) : row));
     };
     text.onMouseMove = (event: MouseEvent) => {
@@ -289,7 +348,8 @@ export class ChatView {
   private block(item: Extract<screens.ScreenItem, { kind: "block" }>): BoxRenderable {
     const frame = new BoxRenderable(this.ctx, { border: true, borderStyle: "single", borderColor: COLOURS.dark, title: ` ${item.title} `, titleColor: COLOURS.mid, titleAlignment: "left",
       paddingX: 1, flexDirection: "column", flexShrink: 0, marginRight: 1 });
-    frame.add(this.rows(item.rows));
+    const drawn = item.custom === null ? null : item.custom.mount(this.ctx);
+    frame.add(drawn ?? this.rows(item.rows));
     return frame;
   }
 

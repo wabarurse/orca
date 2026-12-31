@@ -8,8 +8,8 @@ export type NoteInput = {
 
 export type ExampleHostContract = {
   tools: { note: NoteInput };
-  commands: { drop: null; add: null };
-  tabs: { notes: null };
+  commands: { drop: null; add: null; where: null };
+  tabs: { notes: null; board: null };
   status: { notes: null };
   sends: {
     "example-host/noted": { payload: {

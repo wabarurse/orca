@@ -13,13 +13,15 @@ import { approvalProblem, manifestFolders, pluginRoots, type PluginSource } from
 import { activationEvents, MANIFEST_FILE, readManifest, type Manifest } from "../core/host/manifest";
 import { contractSource } from "../core/host/contract";
 import { manifestTemplate, pluginTemplate } from "./template";
+import { buildUi } from "../tui/plugin-ui/build";
 
 type Out = (text: string) => void;
 type Ask = (question: string) => Promise<boolean>;
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 const APP_ROOT = resolve(import.meta.dir, "../..");
 const pluginApi = [join(APP_ROOT, "src/core/plugins/api.ts")], pluginTesting = [join(APP_ROOT, "src/core/plugins/api-testing.ts")];
-const pluginPaths = { "orca/plugin": pluginApi, "orca/plugin/testing": pluginTesting, "orca2/plugin": pluginApi, "orca2/plugin/testing": pluginTesting, "orca/host": [join(APP_ROOT, "src/core/host/api.ts")] };
+const pluginPaths = { "orca/plugin": pluginApi, "orca/plugin/testing": pluginTesting, "orca2/plugin": pluginApi, "orca2/plugin/testing": pluginTesting, "orca/host": [join(APP_ROOT, "src/core/host/api.ts")],
+  "orca/ui": [join(APP_ROOT, "src/tui/plugin-ui/api.ts")], "orca/ui/testing": [join(APP_ROOT, "src/tui/plugin-ui/testing.ts")] };
 
 function option(args: string[], flag: string): string | null {
   const at = args.indexOf(flag);
@@ -50,6 +52,8 @@ export function eventMapSource(contracts: string[]): string {
 
 const isPluginFolder = (dir: string): boolean => existsSync(join(dir, "index.ts")) || existsSync(join(dir, MANIFEST_FILE));
 
+const uiLine = (file: string | null): string => file === null ? "no components" : `components in ${file} (drawn by the TUI)`;
+
 export function describeManifest(manifest: Manifest, dir: string): string[] {
   const c = manifest.contributes;
   const listed = (names: string[]): string => names.length > 0 ? names.join(", ") : "none";
@@ -59,8 +63,9 @@ export function describeManifest(manifest: Manifest, dir: string): string[] {
     `  hooks: ${listed(c.hooks.map(h => `${h.event}${h.tools === null ? "" : ` [${h.tools.join(", ")}]`}${h.roles === null ? "" : ` for ${h.roles.join(", ")}`}`))}`,
     `  events: sends ${listed(Object.keys(c.events))}; hears ${listed(c.hears)}`,
     `  storage: ${c.storage.length > 0 ? c.storage.map(s => `${s.scope}: ${s.about}`).join("; ") : "none"}`,
-    `  ui: tabs ${listed(c.tabs.map(t => t.title))}; commands ${listed(c.commands.map(x => `/${manifest.name} ${x.name}`))}; status ${String(c.status.length)}`,
+    `  ui: ${uiLine(manifest.ui)}; inline links ${listed(c.schemes.map(scheme => `${scheme}:`))}; tabs ${listed(c.tabs.map(t => t.title))}; commands ${listed(c.commands.map(x => `/${manifest.name} ${x.name}`))}; status ${String(c.status.length)}`,
     `  background: ${c.memory === null ? "" : `memory section "${c.memory.title}"; `}${c.runner === null ? "no runner" : `runner ${c.runner.name}`}; activation ${activationEvents(manifest).join(", ")}`,
+    `  providers: ${listed(c.providers.map(p => `${p.name} (${p.prefix === null ? "vendor/model ids" : `${p.prefix}<model>`}; login ${p.login.join(", ")})`))}`,
     `  folder: ${dir}`,
   ];
 }
@@ -69,7 +74,19 @@ async function checkManifest(dir: string, name: string): Promise<Result<Manifest
   const manifest = await readManifest(dir, name);
   if (!manifest.ok) return manifest;
   if (manifest.data.main !== null && !existsSync(join(dir, manifest.data.main))) return fail(`main ${manifest.data.main} does not exist`);
+  if (manifest.data.ui !== null && !existsSync(join(dir, manifest.data.ui))) return fail(`ui ${manifest.data.ui} does not exist`);
   return manifest;
+}
+
+const schemeClaims = (manifest: Manifest, installed: Manifest[]): string[] => manifest.contributes.schemes.flatMap(scheme => {
+  const owner = installed.find(other => other.contributes.schemes.includes(scheme));
+  return owner === undefined ? [] : [`scheme ${scheme} is already claimed by the installed plugin ${owner.name}`];
+});
+
+async function checkUiBundle(manifest: Manifest, dir: string, out: Out, fail: (text: string) => void): Promise<void> {
+  if (manifest.ui === null) return;
+  const built = await buildUi({ name: manifest.name, dir, ui: manifest.ui, hash: null }, await realpath(join(dir, manifest.ui)));
+  if (built.ok) out(`ok   ${manifest.ui} bundles from the plugin's own files\n`); else fail(built.error);
 }
 
 async function installedManifests(): Promise<Manifest[]> {
@@ -125,6 +142,11 @@ async function newPlugin(args: string[], out: Out): Promise<number> {
   return 0;
 }
 
+function preloads(core: string): string[] {
+  const ui = join(APP_ROOT, "src/tui/plugin-ui/preload.ts");
+  return ["--preload", core, ...(existsSync(ui) ? ["--preload", ui] : [])];
+}
+
 async function run(argv: string[], cwd: string, env: Record<string, string | undefined>): Promise<{ code: number; out: string }> {
   const proc = Bun.spawn(argv, { cwd, env, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
@@ -137,6 +159,7 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
   if (dir === null) { out(`no plugin folder for ${JSON.stringify(target)} (a path, a user plugin or a built-in name)\n`); return 2; }
   const name = basename(dir);
   const contracts = await eventContracts(dir);
+  const installed = (await installedManifests()).filter(m => m.name !== name);
   const home = await mkdtemp(join(tmpdir(), "orca-plugin-check-"));
   const previous = process.env.ORCA_HOME;
   process.env.ORCA_HOME = home;
@@ -150,6 +173,8 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
         out(`ok   plugin.json: ${manifest.data.name}\n`);
         for (const line of describeManifest(manifest.data, dir)) out(`     ${line}\n`);
         for (const skill of manifest.data.contributes.skills) if (!existsSync(join(dir, skill, "SKILL.md"))) fail(`skill folder ${skill} has no SKILL.md`);
+        schemeClaims(manifest.data, installed).forEach(fail);
+        await checkUiBundle(manifest.data, dir, out, fail);
         const contract = contractSource(manifest.data, (await installedManifests()).filter(m => m.name !== name));
         const file = join(dir, "contract.ts");
         if (await Bun.file(file).text().catch(() => "") !== contract) { await writeFile(file, contract); out("ok   wrote contract.ts (the types plugin.json declares; import them in main.ts)\n"); }
@@ -183,7 +208,7 @@ export async function checkPlugin(args: string[], out: Out): Promise<number> {
     if (tests.length > 0 && bun === null) out("skip tests (bun is not on PATH)\n");
     else if (tests.length > 0 && !existsSync(preload)) out("skip tests (no orca source next to this orca)\n");
     else if (tests.length > 0 && bun !== null) {
-      const result = await run([bun, "test", "--preload", preload, ...tests.map(file => `./${String(file)}`)], dir, { ...process.env, ORCA_HOME: home });
+      const result = await run([bun, "test", ...preloads(preload), ...tests.map(file => `./${String(file)}`)], dir, { ...process.env, ORCA_HOME: home });
       if (result.code === 0) out(`ok   tests (${tests.length} file${tests.length === 1 ? "" : "s"})\n`); else fail(`tests:\n${result.out}`);
     } else out("note no tests (add <name>.test.ts beside index.ts)\n");
   } finally {

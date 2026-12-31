@@ -14,7 +14,18 @@ import { AttachRecord, ToolAnswerRecord, ToolResultRecord, type CallerInfo } fro
 
 const registryFile = (conversation: string): string => join(paths.host(conversation), "registry.json");
 
-export async function hostRegistry(conversation: string): Promise<Result<Registry>> {
+const asking = new Map<string, Promise<Result<Registry>>>();
+
+export function hostRegistry(conversation: string): Promise<Result<Registry>> {
+  const key = `${paths.root}\0${conversation}`;
+  const pending = asking.get(key);
+  if (pending !== undefined) return pending;
+  const asked = registryNow(conversation).finally(() => { asking.delete(key); });
+  asking.set(key, asked);
+  return asked;
+}
+
+async function registryNow(conversation: string): Promise<Result<Registry>> {
   const live = await hostCall(conversation, "registry", {}, RegistryRecord);
   if (live.ok) return live;
   const raw = parseJson(await Bun.file(registryFile(conversation)).text().catch(() => ""));
@@ -52,7 +63,7 @@ export function remoteTool(conversation: string, plugin: string, entry: Manifest
     spec: { name: entry.name, description: entry.description, input_schema: { ...entry.input, type: "object" } },
     parallel: input => parallelMatch(entry.parallel, input),
     async run(input, ctx) {
-      const answer = await hostCall(conversation, "tool", { plugin, tool: entry.name, input, caller: caller(ctx) }, ToolAnswerRecord, { frontend: null, signal: ctx.signal, repeat: false });
+      const answer = await hostCall(conversation, "tool", { plugin, tool: entry.name, input, caller: caller(ctx) }, ToolAnswerRecord, { frontend: null, signal: ctx.signal, repeat: false, stream: null });
       if (!answer.ok) throw new Error(answer.error);
       if (answer.data.ok === false) throw new Error(typeof answer.data.content === "string" ? answer.data.content : "the plugin tool failed");
       return answer.data.content;
@@ -77,7 +88,7 @@ export function remoteHooks(conversation: string, plugins: RegistryPlugin[], rol
     const ctx = contextFor(plugin.name);
     const wants = (event: string, tool: string): boolean => entries.some(h => h.event === event && (h.tools === null || h.tools.includes(tool)));
     const call = <T>(event: string, payload: unknown, schema: z.ZodType<T>, c: PluginContext): Promise<Result<T>> =>
-      hostCall(conversation, "hook", { plugin: plugin.name, event, payload, caller: hookCaller(c) }, schema, { frontend: null, signal: null, repeat: event !== "core/tool.after" });
+      hostCall(conversation, "hook", { plugin: plugin.name, event, payload, caller: hookCaller(c) }, schema, { frontend: null, signal: null, repeat: event !== "core/tool.after", stream: null });
     if (entries.some(h => h.event === "core/tool.before")) {
       const hook: BeforeTool = async (tool, c): Promise<BeforeToolResult> => {
         if (!wants("core/tool.before", tool.name)) return { action: "run", input: tool.input };
@@ -194,12 +205,12 @@ export async function tabDetails(conversation: string, plugin: string, tab: stri
 }
 
 export async function tabAction(conversation: string, plugin: string, tab: string, key: string, row: Row | null, frontend: Frontend): Promise<void> {
-  const answer = await hostCall(conversation, "tab.action", { plugin, tab, key, row }, Unknown, { frontend, signal: null, repeat: false });
+  const answer = await hostCall(conversation, "tab.action", { plugin, tab, key, row }, Unknown, { frontend, signal: null, repeat: false, stream: null });
   if (!answer.ok) throw new Error(answer.error);
 }
 
 export async function runPluginCommand(conversation: string, plugin: string, name: string, args: string, frontend: Frontend): Promise<Result<null>> {
-  const answer = await hostCall(conversation, "command", { plugin, name, args }, Unknown, { frontend, signal: null, repeat: false });
+  const answer = await hostCall(conversation, "command", { plugin, name, args }, Unknown, { frontend, signal: null, repeat: false, stream: null });
   return answer.ok ? ok(null) : fail(answer.error);
 }
 

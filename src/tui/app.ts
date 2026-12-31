@@ -1,14 +1,16 @@
 import { existsSync } from "node:fs";
-import { basename } from "node:path";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { appendFile, mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { markSeen, saveViewer, viewerHere } from "../core/viewer";
 import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { configuredProfile, DEFAULT_PROFILE } from "../api/auth";
-import { contextWindow, providerFor } from "../api/model";
+import { contextWindow } from "../api/model";
+import { providerOf } from "../core/providers";
 import { answerConfirm, pendingConfirms, type Confirm } from "../core/confirm";
 import { createConversation, deleting, listConversations, markDeleting, readConversation, type Conversation } from "../core/conversations";
 import { daemonPid, readStatus, type DaemonStatus } from "../core/daemon/channel";
+import { beginBubbleDelete, previewBubbleDelete, type DeletePreview, type Removal } from "../core/bubble-delete";
 import { removeConversation, renameConversation, renameNamedBubble } from "../core/lifecycle";
 import { ensureDaemon, say, unsay } from "../core/daemon/client";
 import { readLive } from "../core/daemon/live";
@@ -18,23 +20,31 @@ import { readInputHistory, recordInput, remember } from "../core/input-history";
 import { pending } from "../core/inbox";
 import type { PluginProblem } from "../core/plugins/loader";
 import type { RegistryPlugin } from "../core/host/plugin";
-import { hostRegistry, pluginCounts } from "../core/host/remote";
+import { hostRegistry, pluginCounts, tabDetails, tabRows } from "../core/host/remote";
+import { userTool } from "../core/host/user-tool";
+import { setFaultReport, type Fault } from "./plugin-ui/faults";
 import type { Attach, Emit, Fold, PickOptions, PluginUi, Row, Section, Tab, UiHost } from "../core/plugins/types";
-import { bubblesFor, createBubble, ensureBubble, joinBubble, leaveBubbles, readBubble, setBubblePlugin } from "../core/bubbles";
-import { runners, selfCommand, stopAgent, stopAgents } from "../core/runner/runtime";
+import { bubblesFor, createBubble, ensureBubble, joinBubble, joinMisc, pluginData, readBubble, setBubblePlugin, settleBubble, type Bubble } from "../core/bubbles";
+import { runners, stopAgent, stopAgents } from "../core/runner/runtime";
+import { tabHolder, tabName, type Holder } from "./tab-holder";
+import { selfCommand } from "../core/runner/self";
+import { wasRefused } from "../core/runner/refusal";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
-import { codeBlocks, dim, editor, fit, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
-import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, type BubbleChoice } from "./bubbles";
+import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, deletePanel, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
 import { isProblem, pluginDetails, pluginRows } from "./plugins-page";
 import { archiveItems, restoreItems, shelfEntry, shelfKey } from "../core/shelf";
 import { loadUis, type BoundUi, type ToolViews } from "./plugins";
+import { ChatComponents, type UserTools } from "./plugin-ui/components";
+import type { UiActions } from "./plugin-ui/api";
+import type { MountedTab } from "./plugin-ui/mount";
 import { blocks, composerRows, earlierItem, ItemCache, noBlockView, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
-import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab } from "./work";
+import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab, type WorkView } from "./work";
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { learnModel, type Choice } from "../core/settings";
 import { Alerts, gistOf, type Notice } from "./alerts";
@@ -42,11 +52,22 @@ import { loadOrcs, paletteAction, paletteFilter, paletteMove, paletteRefresh, pa
 import { openInNewTab } from "./new-tab";
 
 type Modal =
-  | { kind: "confirm"; question: string; resolve: (yes: boolean) => void }
+  | { kind: "confirm"; question: string; panel: Section[]; resolve: (yes: boolean) => void }
   | { kind: "input"; prompt: string; input: TextInput; secret: boolean; resolve: (text: string | null) => void }
   | { kind: "pick"; state: PickState; search: TextInput | null; resolve: (index: number | null) => void };
 
-type Page = { tab: number; index: number; top: number; detailTop: number; rows: Row[]; details: Section[]; error: string | null; status: string; archiveOpen: boolean };
+function confirmKey(modal: Extract<Modal, { kind: "confirm" }>, key: Key): void {
+  const char = key.name === "char" ? key.text?.toLowerCase() : null;
+  if (char === "y") modal.resolve(true);
+  else if (char === "n" || key.name === "escape" || (key.name === "enter" && modal.panel.length > 0)) modal.resolve(false);
+}
+
+type Page = { tab: number; index: number; top: number; detailTop: number; rows: Row[]; details: Section[]; error: string | null; status: string; archiveOpen: boolean; view: MountedTab | null; viewTried: boolean };
+
+function panelView(panel: Section[], page: Page, cols: number): Pick<WorkView, "rows" | "index" | "top" | "details" | "detailTop"> {
+  return { rows: page.rows.slice(page.index, page.index + 1), index: 0, top: 0, detailTop: 0,
+    details: panel.map(section => ({ title: section.title, lines: section.lines.flatMap(line => wordWrap(line, Math.max(1, cols - 2))) })) };
+}
 
 function selectRow(page: Page, index: number): void {
   if (index !== page.index) page.detailTop = 0;
@@ -59,6 +80,8 @@ function turnPage(page: Page, tab: number): void {
   page.top = 0;
   page.detailTop = 0;
   page.rows = [];
+  page.view = null;
+  page.viewTried = false;
 }
 
 async function agentRuns(conversation: string): Promise<AgentRun[]> {
@@ -69,6 +92,14 @@ async function agentRuns(conversation: string): Promise<AgentRun[]> {
 }
 
 type Loaded = Awaited<ReturnType<typeof loadUis>>;
+
+const FIXED_ACTIONS: Record<string, string> = { agents: "enter attach · s stop", bubbles: "enter open or start a chat · d delete bubble/chat · e rename bubble", plugins: "enter open its page · t on/off for this bubble" };
+
+function pageActions(tab: { id: string; plugin: BoundUi | null } | undefined): string {
+  if (tab === undefined) return "";
+  if (tab.plugin === null) return FIXED_ACTIONS[tab.id] ?? "";
+  return [...(tab.plugin.ui.tabs.find(x => x.id === tab.id)?.actions.map(a => `${a.key} ${a.label}`) ?? []), "a archive", "A all", "u restore"].join(" · ");
+}
 
 type Opened = {
   transcript: Transcript;
@@ -88,6 +119,7 @@ type Opened = {
   foldsFrom: PluginUi[];
   views: ToolViews | null;
   blockView: BlockView;
+  components: ChatComponents;
   pluginSet: string | null;
   pluginsKey: string;
 };
@@ -106,7 +138,10 @@ export type AppDeps = {
   exit: (code: number) => void;
   conversation: string | null;
   newTab: (argv: string[], directory: string) => Promise<Result<string>>;
+  tab: TabName | null;
 };
+
+export type TabName = Pick<Holder, "hold" | "pause" | "resume">;
 
 const POLL_MS = 250;
 const FRAME_MS = 40;
@@ -114,19 +149,21 @@ const NOTE_ROWS = 4;
 const SIGN_IN_ROWS = 8;
 const errorText = (line: string): string => noColour() ? line : `\x1b[${pastel.red}m${line}\x1b[0m`;
 const SLOW_MS = 2000;
+const WAKE_AGAIN_MS = 30_000;
 const PLUGIN_WAIT_MS = 1000;
 const HOST_SILENT = "plugins not answering";
 const AGAIN_MS = 2000;
 const PICK_ROWS = 8;
-const HEADER_ROWS = 2;
 const TAIL_BLOCKS = 60;
 const KEPT_CHATS = 8;
+const appendLog = (file: string, line: string): void => { mkdir(dirname(file), { recursive: true }).then(() => appendFile(file, line)).catch(() => undefined); };
 const EDITING_CHORDS = new Set(["d", "e", "j", "u", "w", "y", "z"]);
 
 export class App {
   private current: { conversation: Conversation; chat: Opened } | null = null;
   private readonly chats = new Map<string, Opened>();
   private readonly removing = new Set<string>();
+  private previewing = false;
   private loading: Promise<void> = Promise.resolve();
   private settling: Promise<void> = Promise.resolve();
   private switches = 0;
@@ -170,8 +207,11 @@ export class App {
   private polling: Promise<void> | null = null;
   private repoll: Promise<void> | null = null;
   private readonly waking = new Set<string>();
+  private readonly unwoken = new Map<string, { at: number; error: string }>();
   private lastCtrlC = Number.NEGATIVE_INFINITY;
   private quitting = false;
+  private stopped = false;
+  private get ended(): boolean { return this.quitting || this.stopped; }
   private noBubble = false;
   private activePlugins: string[] = [];
   private pluginsPage: { plugins: RegistryPlugin[]; problems: PluginProblem[]; enabled: string[] } | null = null;
@@ -180,6 +220,10 @@ export class App {
   private readonly seen = new Map<string, number>();
   private bubbles: Awaited<ReturnType<typeof bubbleEntries>> = { entries: [], loose: [] };
   private readonly alerts: Alerts;
+  private tabFailed = false;
+  private tabHeld: string | null = null;
+  private handing = 0;
+  private pausing: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: AppDeps) {
     this.alerts = new Alerts(deps.terminal, process.env);
@@ -237,6 +281,7 @@ export class App {
     this.deps.terminal.onKey(key => { this.key(key).catch((error: unknown) => { this.failed(error); }); });
     this.deps.terminal.onResize(() => { this.draw(); });
     this.deps.terminal.onAction(action => { this.action(action); });
+    setFaultReport(fault => { this.fault(fault); });
     this.deps.terminal.open();
     this.timer = setInterval(() => { if (this.polling === null) this.poll().catch((error: unknown) => { this.failed(error); }); }, POLL_MS);
     this.frame = setInterval(() => { if (this.animating()) this.draw(); }, FRAME_MS);
@@ -246,26 +291,127 @@ export class App {
   }
 
   stop(): void {
+    this.stopped = true;
     this.signing?.controller.abort();
     if (this.timer !== null) clearInterval(this.timer);
     if (this.frame !== null) clearInterval(this.frame);
     this.alerts.leave();
+    setFaultReport(null);
+    for (const chat of this.chats.values()) chat.components.close();
     this.deps.terminal.close();
   }
 
   private chatFor(id: string): Opened {
     const chat = this.chats.get(id) ?? { transcript: openTranscript(paths.transcript(id, "orchestrator")), cache: new ItemCache(), stale: true, head: null, cleared: null, blocks: [], start: null, items: [],
-      lastText: "", lastCode: null, recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, views: null, blockView: noBlockView(), pluginSet: null, pluginsKey: "" };
+      lastText: "", lastCode: null, recalled: false, status: null, plugins: null, folds: this.folds, foldsFrom: this.foldsFrom, views: null, blockView: noBlockView(), components: this.chatComponents(id), pluginSet: null, pluginsKey: "" };
     this.chats.delete(id);
     this.chats.set(id, chat);
-    for (const oldest of this.chats.keys()) {
+    for (const [oldest, dropped] of this.chats) {
       if (this.chats.size <= KEPT_CHATS) break;
+      dropped.components.close();
       this.chats.delete(oldest);
     }
     return chat;
   }
 
+  private chatComponents(id: string): ChatComponents {
+    const directory = (): string => this.current?.conversation.id === id ? this.current.conversation.directory : this.deps.directory;
+    const components: ChatComponents = new ChatComponents({ conversation: id, directory, actions: (plugin, signal) => this.uiActions(id, plugin, signal, components.tools),
+      changed: () => { if (this.current?.chat.components === components) { this.render(); this.draw(); } },
+      problem: (plugin, text) => { this.uiProblem(id, plugin, text); } });
+    return components;
+  }
+
+  private uiActions(id: string, plugin: RegistryPlugin, signal: AbortSignal, tools: UserTools): UiActions {
+    const bound = (): BoundUi | undefined => this.uis.find(entry => entry.name === plugin.name);
+    const directory = this.current?.conversation.id === id ? this.current.conversation.directory : this.deps.directory;
+    const settle = async <T>(work: () => Promise<T>): Promise<Result<T>> => { try { return ok(await work()); } catch (error) { return fail(errorMessage(error)); } };
+    return {
+      command: async (name, args) => {
+        const entry = bound();
+        const command = entry?.ui.commands.find(c => c.name === name);
+        if (entry === undefined || command === undefined) return fail(`${plugin.name} has no command ${name}`);
+        const ran = await settle(() => command.run(args, this.host(entry)));
+        if (ran.ok) await this.deliverQueued();
+        return ran.ok ? ok(null) : ran;
+      },
+      tool: (name, input) => tools.run(stop => userTool({ conversation: id, plugin, tool: name, input, cwd: directory, confirm: question => this.ask({ kind: "confirm", question, panel: [] }), signal: AbortSignal.any([signal, stop]) })),
+      rows: tab => settle(() => tabRows(id, plugin.name, tab)),
+      details: (tab, row) => settle(() => tabDetails(id, plugin.name, tab, row)),
+      data: async scope => pluginData(id, plugin.name, scope),
+      open: url => { this.action({ kind: "link", url }); },
+      note: text => { this.flash(`${plugin.name}: ${text}`); },
+    };
+  }
+
+  private fault({ plugin, error, detail }: Fault): void {
+    const id = this.current?.conversation.id;
+    if (plugin === null || id === undefined) {
+      const who = plugin ?? "orca";
+      appendLog(paths.tuiLog, `${new Date().toISOString()} ${who}: uncaught: ${detail}\n`);
+      this.flash(`${who}: ${error} (logged in ${paths.tuiLog})`, true);
+      return;
+    }
+    this.uiProblem(id, plugin, `uncaught error: ${error}`);
+    this.current?.chat.components.fault(plugin);
+    const view = this.page?.view ?? null;
+    if (view !== null && view.plugin === plugin) { view.fail(`uncaught error: ${error}`); this.reloadPage(); }
+  }
+
+  private reloadPage(): void {
+    this.loadPage().then(() => { this.draw(); }, (error: unknown) => { this.failed(error); });
+  }
+
+  private readonly uiProblems = new Set<string>();
+
+  private uiProblem(id: string, plugin: string, text: string): void {
+    const line = `${new Date().toISOString()} ${plugin}: ${text}\n`;
+    appendLog(join(paths.logs(id), "ui.log"), line);
+    const seen = `${id}\0${plugin}\0${text}`;
+    if (this.uiProblems.has(seen) || this.current?.conversation.id !== id) return;
+    this.uiProblems.add(seen);
+    this.flash(`plugin ${plugin} ui: ${text}`, true);
+  }
+
   private shownTab(): string | null { return this.page === null ? null : this.tabs()[this.page.tab]?.id ?? null; }
+
+  private retitle(name: string, directory: string): void {
+    const tab = this.deps.tab;
+    if (tab === null || this.tabFailed) { this.deps.terminal.setTitle?.(tabTitle(name, directory), directory); return; }
+    this.deps.terminal.setTitle?.("", directory);
+    const wanted = tabName(name, directory);
+    if (wanted === this.tabHeld) return;
+    this.tabHeld = wanted;
+    this.watchTab(tab.hold(wanted));
+  }
+
+  private watchTab(held: Promise<Result<null>>): void {
+    held.then(result => { if (!result.ok) this.tabNameFailed(result.error); }, (error: unknown) => { this.tabNameFailed(errorMessage(error)); });
+  }
+
+  private tabNameFailed(error: string): void {
+    if (this.tabFailed) return;
+    this.tabFailed = true;
+    this.retitle(this.conversation.name, this.conversation.directory);
+    this.flash(`tab name: ${error}`, true);
+  }
+
+  private async handingOver<T>(run: () => Promise<T>): Promise<T> {
+    const tab = this.deps.tab;
+    this.handing += 1;
+    if (this.handing === 1 && tab !== null) this.pausing = tab.pause();
+    try {
+      await this.pausing;
+      return await run();
+    } finally {
+      this.handing -= 1;
+      if (this.handing === 0 && tab !== null && !this.tabFailed) this.watchTab(tab.resume());
+    }
+  }
+
+  async suspend(): Promise<void> {
+    await this.handingOver(async () => { await this.deps.terminal.stopSelf?.(); });
+  }
 
   private showTab(page: Page | null, id: string | null): void {
     if (page !== null && id !== null) page.tab = Math.max(0, this.tabs().findIndex(tab => tab.id === id));
@@ -279,10 +425,15 @@ export class App {
   }
 
   private wake(id: string): void {
-    if (this.waking.has(id)) return;
+    const refused = this.unwoken.get(id);
+    if (this.waking.has(id) || (refused !== undefined && this.deps.now() - refused.at < WAKE_AGAIN_MS)) return;
     this.waking.add(id);
-    const done = (): void => { this.waking.delete(id); };
-    this.ensureDaemon(id).then(done, done);
+    void this.ensureDaemon(id).then(started => {
+      if (started.ok) { this.unwoken.delete(id); return; }
+      if (!wasRefused(started.error)) return;
+      this.unwoken.set(id, { at: this.deps.now(), error: started.error });
+      if (started.error !== refused?.error && this.conversation.id === id) this.flash(`daemon: ${started.error}`, true);
+    }).catch((error: unknown) => { this.failed(error); }).finally(() => { this.waking.delete(id); });
   }
 
   private closed(conversation: Conversation): string | null {
@@ -297,6 +448,7 @@ export class App {
     const closed = this.closed(conversation);
     if (closed !== null) { this.flash(closed, true); return; }
     const page = pages === "keep" ? this.page : null;
+    if (page !== null) { page.view = null; page.viewTried = false; }
     const shown = this.shownTab();
     if (this.current !== null) {
       this.drafts.set(this.current.conversation.id, { input: this.input, history: this.history });
@@ -325,7 +477,7 @@ export class App {
     this.showTab(page, shown);
     this.page = page;
     this.render();
-    this.deps.terminal.setTitle?.(`orca · ${conversation.name}`);
+    this.retitle(conversation.name, conversation.directory);
     this.alerts.focus({ id: conversation.id, name: conversation.name });
     this.deps.terminal.scroll("end");
     this.draw();
@@ -364,6 +516,7 @@ export class App {
       chat.blockView = { displays: loaded.displays, cache: new Map() };
       chat.pluginsKey = key;
     }
+    chat.components.use(loaded.plugins.filter(plugin => loaded.active.includes(plugin.name)));
     chat.plugins = { uis: loaded.uis, active: loaded.active };
     chat.stale = true;
     this.uis = loaded.uis;
@@ -377,6 +530,7 @@ export class App {
   private tailBlocks(): number { return Math.max(TAIL_BLOCKS, this.deps.terminal.rows); }
 
   private render(): void {
+    if (this.stopped) return;
     const chat = this.opened;
     const cols = this.deps.terminal.cols;
     const head = chat.transcript.head();
@@ -385,11 +539,12 @@ export class App {
       const all = sinceClear(chat.transcript.all(), cleared);
       const list = pieces(all, agentNames(this.conversation.id));
       const next = blocks(list);
-      if (cleared !== chat.cleared) { chat.start = null; chat.cache.prune(next); }
+      if (cleared !== chat.cleared) { chat.start = null; chat.cache.prune(next); chat.components.cleared(); }
       const last = list.findLast(piece => piece.kind === "text");
       chat.lastText = last?.kind === "text" ? last.text : "";
       chat.lastCode = lastCodeBlock(list);
       chat.blocks = next;
+      chat.components.keep(next);
       chat.head = head;
       chat.cleared = cleared;
       chat.stale = false;
@@ -397,7 +552,7 @@ export class App {
     }
     const start = chat.start === null || chat.start > chat.blocks.length ? Math.max(0, chat.blocks.length - this.tailBlocks()) : chat.start;
     chat.start = start;
-    const shown = chat.cache.render(chat.blocks.slice(start), { cols, open: this.open, folds: chat.folds }, chat.blockView);
+    const shown = chat.cache.render(chat.blocks.slice(start), { cols, open: this.open, folds: chat.folds }, chat.blockView, chat.components.custom, chat.components.links);
     chat.items = start > 0 ? [earlierItem(start, cols), ...shown] : shown;
   }
 
@@ -420,7 +575,7 @@ export class App {
   }
 
   private async pollOnce(): Promise<void> {
-    if (this.quitting) return;
+    if (this.ended) return;
     const id = this.conversation.id;
     const chat = this.opened;
     const left = (): boolean => this.current?.chat !== chat;
@@ -530,7 +685,9 @@ export class App {
   private async refreshHeader(): Promise<void> {
     const id = this.conversation.id;
     const config = await loadConfig();
-    const meta = await readConversation(id);
+    const read = await readConversation(id);
+    const settled = read !== null && (read.bubble === null || read.noBubble) ? await settleBubble(id) : null;
+    const meta = settled !== null && settled.ok ? await readConversation(id) : read;
     const bubbleName = meta?.noBubble === true ? null : meta === null || meta.bubble === null ? null : (await readBubble(meta.bubble))?.name ?? meta.bubble;
     const subscription = meta?.antigravity ?? null;
     const profiles = subscription === null ? null : await readAntigravityProfiles();
@@ -543,7 +700,7 @@ export class App {
     if (meta !== null) {
       const renamed = meta.name !== this.conversation.name;
       this.current = { conversation: meta, chat: this.opened };
-      if (renamed) this.deps.terminal.setTitle?.(`orca · ${meta.name}`);
+      if (renamed) this.retitle(meta.name, meta.directory);
     }
     this.alerts.configure(config.notifications, config.notificationChannel);
     this.model = subscription === null ? meta?.model ?? config.model : subscription.model ?? "Gemini default";
@@ -552,7 +709,7 @@ export class App {
     this.bubbleName = bubbleName;
     this.noBubble = meta?.noBubble === true;
     if (subscription === null || profiles === null) {
-      const name = providerFor(this.model), profile = configuredProfile(config, name);
+      const name = await providerOf(this.conversation.id, this.model), profile = configuredProfile(config, name);
       this.account = `${name}:${profile.length > 0 ? profile : "default"}`;
     } else {
       const status = profiles.selected === subscription.profile ? "" : profiles.profiles.includes(subscription.profile) ? " (inactive)" : " (signed out)";
@@ -562,17 +719,17 @@ export class App {
 
   private async answerConfirms(): Promise<void> {
     for (const confirm of this.confirms) {
-      const yes = await this.ask({ kind: "confirm", question: `${confirm.agent} asks: ${confirm.question}` });
+      const yes = await this.ask({ kind: "confirm", question: `${confirm.agent} asks: ${confirm.question}`, panel: [] });
       await answerConfirm(this.conversation.id, confirm.id, yes);
     }
   }
 
-  private ask(modal: { kind: "confirm"; question: string }): Promise<boolean>;
+  private ask(modal: { kind: "confirm"; question: string; panel: Section[] }): Promise<boolean>;
   private ask(modal: { kind: "input"; prompt: string; initial: string; secret: boolean }): Promise<string | null>;
   private ask(modal: { kind: "pick"; title: string; options: string[]; opts: PickOptions | undefined }): Promise<number | null>;
-  private ask(modal: { kind: "confirm"; question: string } | { kind: "input"; prompt: string; initial: string; secret: boolean } | { kind: "pick"; title: string; options: string[]; opts: PickOptions | undefined }): Promise<boolean | string | number | null> {
+  private ask(modal: { kind: "confirm"; question: string; panel: Section[] } | { kind: "input"; prompt: string; initial: string; secret: boolean } | { kind: "pick"; title: string; options: string[]; opts: PickOptions | undefined }): Promise<boolean | string | number | null> {
     return new Promise(resolve => {
-      if (modal.kind === "confirm") this.modal = { kind: "confirm", question: modal.question, resolve: yes => { this.modal = null; resolve(yes); this.draw(); } };
+      if (modal.kind === "confirm") this.modal = { kind: "confirm", question: modal.question, panel: modal.panel, resolve: yes => { this.modal = null; resolve(yes); this.draw(); } };
       else if (modal.kind === "input") {
         const secret = modal.secret;
         if (secret) redactKeyLog(true);
@@ -598,7 +755,7 @@ export class App {
     };
     const links = { ...bound.ctx.links, emit };
     return { ...bound.ctx, links, note: text => { this.flash(text); },
-      confirm: question => this.ask({ kind: "confirm", question }),
+      confirm: question => this.ask({ kind: "confirm", question, panel: [] }),
       input: (prompt, initial) => this.ask({ kind: "input", prompt, initial, secret: false }),
       pick: (title, options, opts) => this.ask({ kind: "pick", title, options, opts }),
       say: async text => { await say(this.conversation.id, text, [], "steer"); await this.startDaemon(this.conversation.id); },
@@ -625,10 +782,16 @@ export class App {
   private learn(model: string): void {
     if (this.learning.has(model)) return;
     this.learning.add(model);
-    learnModel(model).then(learned => { if (learned) this.draw(); }, () => undefined);
+    learnModel(this.conversation.id, model).then(learned => { if (learned) this.draw(); }, () => undefined);
   }
 
   private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.draw(); }
+
+  private async escape(): Promise<void> {
+    if (this.signing !== null) this.signing.controller.abort();
+    else if (this.opened.components.tools.stop()) this.flash("stopped the plugin tool");
+    else await this.takeBack();
+  }
 
   private async key(key: Key): Promise<void> {
     keyLog(`app ${keyLogRedacted() ? JSON.stringify({ name: key.name }) : JSON.stringify(key)} modal=${this.modal?.kind ?? "none"} page=${String(this.page !== null)}`);
@@ -642,7 +805,7 @@ export class App {
     if (handled) { this.draw(); return; }
     switch (key.name) {
       case "tab": await this.submit(this.busy ? "follow" : "steer"); break;
-      case "escape": if (this.signing !== null) this.signing.controller.abort(); else await this.takeBack(); break;
+      case "escape": await this.escape(); break;
       case "pageup": case "wheelup": this.deps.terminal.scroll(key.name === "pageup" ? "page-up" : "up"); break;
       case "pagedown": case "wheeldown": this.deps.terminal.scroll(key.name === "pagedown" ? "page-down" : "down"); break;
       default: break;
@@ -662,7 +825,7 @@ export class App {
     if (key.shift === true || key.alt === true || key.cmd === true) return false;
     if ((key.name === "a" && this.composer.text.length > 0) || EDITING_CHORDS.has(key.name)) return false;
     if (key.name === "n") { await this.newConversation(); return true; }
-    const own = new Map<string, () => Promise<void>>([["v", () => this.pasteImage()], ["o", () => this.copyCode()], ["k", () => this.openPalette()]]).get(key.name);
+    const own = new Map<string, () => Promise<void>>([["v", () => this.pasteImage()], ["x", () => this.removeImage()], ["o", () => this.copyCode()], ["k", () => this.openPalette()]]).get(key.name);
     if (own !== undefined) { await own(); return true; }
     const chat = this.opened;
     const chord = (): number => this.tabs().findIndex(t => t.chord === key.name);
@@ -722,16 +885,13 @@ export class App {
   private async remember(text: string): Promise<void> {
     const id = this.conversation.id;
     this.history = browsing(remember(this.history.entries, text));
+    if (await readConversation(id) === null || await this.doomed(id)) return;
     const saved = await recordInput(id, text).catch(() => null);
     if (saved !== null && this.conversation.id === id && this.history.at === null) this.history = browsing(saved);
   }
 
   private async modalKey(modal: Modal, key: Key): Promise<void> {
-    if (modal.kind === "confirm") {
-      if (key.name === "char" && (key.text === "y" || key.text === "Y")) modal.resolve(true);
-      else if ((key.name === "char" && (key.text === "n" || key.text === "N")) || key.name === "escape") modal.resolve(false);
-      return;
-    }
+    if (modal.kind === "confirm") { confirmKey(modal, key); return; }
     if (modal.kind === "pick" && modal.search !== null) {
       const step = searchKey(modal.state, key);
       if (step.kind === "done") { modal.resolve(step.index); return; }
@@ -782,7 +942,7 @@ export class App {
     if (message === null) return;
     this.input.setValue(message.text);
     this.history = browsing(this.history.entries);
-    this.images = message.images;
+    this.images = [...new Set([...this.images, ...message.images])];
     await this.poll();
   }
 
@@ -794,6 +954,13 @@ export class App {
     const lines = code.split("\n").length;
     if (osc || system.ok) this.flash(`copied the last code block (${lines} line${lines === 1 ? "" : "s"})`);
     else this.flash(`copy failed: ${system.error}`, true);
+  }
+
+  private async removeImage(): Promise<void> {
+    const last = this.images.at(-1);
+    if (last === undefined) { this.flash("no image attached", true); return; }
+    this.images = this.images.slice(0, -1);
+    this.flash(`image removed (${this.images.length} left)`);
   }
 
   private async pasteImage(): Promise<void> {
@@ -862,9 +1029,9 @@ export class App {
 
   private async openTab(orc: Orc): Promise<void> {
     const command = `orca open ${orc.id}`;
-    let argv: string[];
-    try { argv = [...selfCommand(), "open", orc.id]; } catch (error) { this.flash(errorMessage(error), true); return; }
-    const opened = await this.deps.newTab(argv, orc.directory);
+    const self = selfCommand();
+    if (!self.ok) { this.flash(self.error, true); return; }
+    const opened = await this.deps.newTab([...self.data, "open", orc.id], orc.directory);
     if (opened.ok) { this.palette = null; this.flash(`${orc.name}: ${opened.data}`); return; }
     const copied = await this.copyText(command);
     this.flash(copied.ok ? `${opened.error}; copied \`${command}\`: paste it in a new terminal tab` : `${opened.error}; run \`${command}\` in a new terminal tab`);
@@ -899,7 +1066,7 @@ export class App {
   }
 
   private async applyBubble(conversation: string, choice: BubbleChoice): Promise<boolean> {
-    if (choice.kind === "none") { const left = await leaveBubbles(conversation); if (!left.ok) this.flash(left.error, true); return left.ok; }
+    if (choice.kind === "none") { const misc = await joinMisc(conversation); if (!misc.ok) this.flash(misc.error, true); return misc.ok; }
     if (choice.kind === "join") { const joined = await joinBubble(conversation, choice.id); if (!joined.ok) this.flash(joined.error, true); return joined.ok; }
     const name = await this.ask({ kind: "input", prompt: "name the new bubble: ", initial: basename(this.folder()), secret: false });
     if (name === null) return false;
@@ -909,8 +1076,7 @@ export class App {
   }
 
   private async offerBubble(): Promise<void> {
-    const choice = await this.chooseBubble("bubble for this chat");
-    if (choice === null) return;
+    const choice = await this.chooseBubble("bubble for this chat") ?? { kind: "none" as const };
     const id = this.conversation.id;
     if (!await this.applyBubble(id, choice)) return;
     const conversation = await readConversation(id);
@@ -931,32 +1097,88 @@ export class App {
     this.flash(`${renamed.data.from} → ${renamed.data.bubble.name}`);
   }
 
-  private async deleteChat(row: Row | undefined): Promise<void> {
+  private async deleteRow(row: Row | undefined): Promise<void> {
     const target = bubbleTarget(row);
-    if (target.kind !== "conversation") { this.flash("d deletes a chat: select one under its bubble"); return; }
-    await this.deleteOrc(target.id);
+    switch (target.kind) {
+      case "conversation": await this.deleteOrc(target.id); return;
+      case "bubble": await this.deleteBubble(target.id, false); return;
+      case "none": this.flash("d deletes a bubble or a chat: select its row"); return;
+    }
+  }
+
+  private async deleteBubble(id: string, changed: boolean): Promise<void> {
+    const found = await this.bubblePreview(id);
+    if (found === null) return;
+    const count = found.chats.length;
+    const yes = await this.ask({ kind: "confirm", question: `delete it${count === 0 ? "" : ` and its ${count} chat${count === 1 ? "" : "s"}`}?`, panel: deletePanel(found, changed) });
+    if (!yes) return;
+    const begun = await beginBubbleDelete(id, found.chats.map(c => c.id));
+    if (!begun.ok) { this.flash(`delete: ${begun.error}`, true); return; }
+    if (begun.data.kind === "changed") { await this.deleteBubble(id, true); return; }
+    const { chats, finish } = begun.data;
+    await this.bubbleGoing(found.bubble, found.chats.filter(c => chats.includes(c.id)), finish);
+  }
+
+  private async bubblePreview(id: string): Promise<DeletePreview | null> {
+    const page = this.page, tab = this.shownTab();
+    if (this.previewing) return null;
+    this.previewing = true;
+    this.flash("checking what goes with the bubble…");
+    const found = await previewBubbleDelete(id).catch((error: unknown) => fail(errorMessage(error))).finally(() => { this.previewing = false; });
+    this.note = "";
+    if (!found.ok) { this.flash(found.error, true); return null; }
+    return this.page !== null && this.page === page && this.shownTab() === tab && this.modal === null ? found.data : null;
+  }
+
+  private async bubbleGoing(bubble: Bubble, chats: Conversation[], finish: () => Promise<Result<Removal>>): Promise<void> {
+    const name = bubble.name, progress = { text: `deleting bubble ${name}…`, error: false };
+    for (const chat of chats) this.forget(chat.id);
+    if (this.page !== null) this.page.rows = this.page.rows.filter(shown => shown.id !== `bubble:${bubble.id}`);
+    this.flash(progress.text);
+    finish().catch((error: unknown) => fail(errorMessage(error))).then(done => {
+      progress.error = !done.ok || done.data.warning !== null;
+      progress.text = done.ok ? this.bubbleGone(name, done.data) : `bubble ${name} not deleted: ${done.error}`;
+      this.lastSlow = Number.NEGATIVE_INFINITY;
+      this.flash(progress.text, progress.error);
+    }, (error: unknown) => { this.failed(error); });
+    const open = chats.find(chat => chat.id === this.conversation.id);
+    if (open !== undefined) await this.leave(open, progress);
+    for (const chat of chats) this.drafts.delete(chat.id);
+  }
+
+  private bubbleGone(name: string, done: Removal): string {
+    const chats = done.chats === 0 ? "" : ` and ${done.chats} chat${done.chats === 1 ? "" : "s"}`;
+    const extra = [...(done.left.length === 0 ? [] : [`moved to another bubble meanwhile, so kept: ${done.left.join(", ")}`]), ...(done.warning === null ? [] : [done.warning]), ...done.notes];
+    return `deleted bubble ${name}${chats}${extra.length > 0 ? ` (${extra.join("; ")})` : ""}`;
+  }
+
+  private forget(id: string): void {
+    this.removing.add(id);
+    this.chats.delete(id);
+    this.orcs = this.orcs.filter(orc => orc.id !== id);
+    if (this.page !== null) this.page.rows = this.page.rows.filter(shown => shown.id !== `conversation:${id}`);
+  }
+
+  private async leave(gone: Conversation, progress: { text: string; error: boolean }): Promise<void> {
+    const other = await this.nextOrc(gone);
+    this.switchTo(other ?? await createConversation(gone.directory, null), "keep");
+    await this.loading;
+    this.flash(progress.text, progress.error);
   }
 
   private async deleteOrc(id: string): Promise<void> {
     const meta = await readConversation(id);
     if (meta === null) return;
-    const yes = await this.ask({ kind: "confirm", question: `delete chat ${meta.name}? its transcript, agents, worktrees and data go (the bubble stays)` });
+    const yes = await this.ask({ kind: "confirm", question: `delete chat ${meta.name}? its transcript, agents, worktrees and data go (the bubble stays)`, panel: [] });
     if (!yes) return;
     this.removing.add(meta.id);
     const marked = await markDeleting(meta.id);
     if (!marked.ok) { this.removing.delete(meta.id); this.flash(`delete: ${marked.error}`, true); return; }
-    this.chats.delete(meta.id);
-    this.orcs = this.orcs.filter(orc => orc.id !== meta.id);
-    if (this.page !== null) this.page.rows = this.page.rows.filter(shown => shown.id !== `conversation:${meta.id}`);
+    this.forget(meta.id);
     const progress = { text: `deleting ${meta.name}…`, error: false };
     this.flash(progress.text);
     this.removal(meta).then(done => { progress.text = done.text; progress.error = done.error; this.flash(done.text, done.error); }, (error: unknown) => { this.failed(error); });
-    if (meta.id === this.conversation.id) {
-      const other = await this.nextOrc(meta);
-      this.switchTo(other ?? await createConversation(meta.directory, null), "keep");
-      await this.loading;
-      this.flash(progress.text, progress.error);
-    }
+    if (meta.id === this.conversation.id) await this.leave(meta, progress);
     this.drafts.delete(meta.id);
   }
 
@@ -980,7 +1202,7 @@ export class App {
   }
 
   private help(): void {
-    this.flash(`Enter send · Shift+Enter new line · Tab queue after the work · Esc take back · Ctrl+C or /stop stop the turn · Ctrl+C twice or /kill stop this chat's agents and quit · /close quit, the daemon and agents keep running · Ctrl+K orcs: this folder's chats, typing searches every folder (Enter open here · Ctrl+O new terminal tab · Ctrl+N new · Ctrl+R rename · Ctrl+D delete) · Ctrl+A agents · Ctrl+B bubbles · Ctrl+P plugins · Ctrl+V image · Ctrl+O or /copy copy the last code block · Ctrl+N new orc · ↑/↓ earlier input · ⌥←/→ words · ⌘←/→ line · ⌘A select all · ⌘Z/⌘⇧Z undo/redo (Ctrl+Z/Ctrl+Y) · ⌘C/⌘X/⌘V copy/cut/paste · ${COMMANDS.map(c => `/${c.name}`).join(" ")}${this.commands().map(c => ` /${c.name}`).join("")}`);
+    this.flash(`Enter send · Shift+Enter new line · Tab queue after the work · Esc take back · Ctrl+C or /stop stop the turn · Ctrl+C twice or /kill stop this chat's agents and quit · /close quit, the daemon and agents keep running · Ctrl+K orcs: this folder's chats, typing searches every folder (Enter open here · Ctrl+O new terminal tab · Ctrl+N new · Ctrl+R rename · Ctrl+D delete) · Ctrl+A agents · Ctrl+B bubbles · Ctrl+P plugins · Ctrl+V image · Ctrl+X remove image · Ctrl+O or /copy copy the last code block · Ctrl+N new orc · ↑/↓ earlier input · ⌥←/→ words · ⌘←/→ line · ⌘A select all · ⌘Z/⌘⇧Z undo/redo (Ctrl+Z/Ctrl+Y) · ⌘C/⌘X/⌘V copy/cut/paste · ${COMMANDS.map(c => `/${c.name}`).join(" ")}${this.commands().map(c => ` /${c.name}`).join("")}`);
   }
 
   private async command(text: string): Promise<void> {
@@ -1015,7 +1237,7 @@ export class App {
       stopAgents: conversation => this.deps.stopAgents(conversation),
       write,
       openBrowser: async url => { await this.deps.openUrl(url); },
-      handOver: async argv => ok(await this.deps.terminal.handOver(argv, fallback.directory)),
+      handOver: async argv => ok(await this.handingOver(() => this.deps.terminal.handOver(argv, fallback.directory))),
       secret: async prompt => {
         const typed = await this.ask({ kind: "input", prompt, initial: "", secret: true });
         return typed === null ? fail("API key entry cancelled.") : ok(typed);
@@ -1154,22 +1376,30 @@ export class App {
       const text = action.text;
       this.copyText(text).then(done => { this.flash(done.ok ? `copied ${text.length} character${text.length === 1 ? "" : "s"}` : `copy failed: ${done.error}`, !done.ok); },
         (error: unknown) => { this.failed(error); });
+    } else if (action.kind === "hover") {
+      this.current?.chat.components.hover(action.url);
     } else {
-      const url = action.url;
-      if (!OPENABLE.test(url)) { this.flash(`not opened: ${url}`); return; }
-      this.deps.openUrl(url).then(done => { this.flash(done.ok ? `opened ${url}` : `${done.error}: ${url}`, !done.ok); }, (error: unknown) => { this.failed(error); });
+      this.openLink(action.url);
     }
   }
 
+  private openLink(url: string): void {
+    if (!OPENABLE.test(url)) {
+      if (this.current?.chat.components.click(url) !== true) this.flash(`not opened: ${url}`);
+      return;
+    }
+    this.deps.openUrl(url).then(done => { this.flash(done.ok ? `opened ${url}` : `${done.error}: ${url}`, !done.ok); }, (error: unknown) => { this.failed(error); });
+  }
+
   private tabs(): (WorkTab & { chord: string | null; plugin: BoundUi | null })[] {
-    return [{ id: "agents", title: "Agents", count: null, chord: "a", plugin: null },
-      ...this.uis.flatMap(bound => bound.ui.tabs.map(tab => ({ id: tab.id, title: tab.title, count: null, chord: tab.chord, plugin: bound }))),
-      { id: "bubbles", title: "Bubbles", count: null, chord: "b", plugin: null },
-      { id: "plugins", title: "Plugins", count: null, chord: "p", plugin: null }];
+    return [{ id: "agents", title: "Agents", count: null, native: true, chord: "a", plugin: null },
+      { id: "bubbles", title: "Bubbles", count: null, native: true, chord: "b", plugin: null },
+      { id: "plugins", title: "Plugins", count: null, native: true, chord: "p", plugin: null },
+      ...this.uis.flatMap(bound => bound.ui.tabs.map(tab => ({ id: tab.id, title: tab.title, count: null, native: false, chord: tab.chord, plugin: bound })))];
   }
 
   private async openPage(tab: number): Promise<void> {
-    this.page = { tab, index: 0, top: 0, detailTop: 0, rows: [], details: [], error: null, status: "", archiveOpen: false };
+    this.page = { tab, index: 0, top: 0, detailTop: 0, rows: [], details: [], error: null, status: "", archiveOpen: false, view: null, viewTried: false };
     await this.loadPage();
     this.draw();
   }
@@ -1194,17 +1424,51 @@ export class App {
         page.rows = agentRows(runs, localClock(this.deps.now()));
         const kept = page.rows.findIndex(row => row.id === selected);
         if (kept !== -1) page.index = kept;
-      } else {
-        const def = tab.plugin.ui.tabs.find(t => t.id === tab.id);
-        const rows = def === undefined ? [] : await def.rows(tab.plugin.ctx);
-        page.rows = shelved(rows, await shelfEntry(this.conversation.id, shelfKey(tab.plugin.name, tab.id)), page.archiveOpen);
-      }
+      } else if (await this.pluginTabRows(page, tab.plugin, tab.id)) return;
       page.index = settleRow(page.rows, page.index);
       page.error = null;
       const row = page.rows[page.index];
       const details = row === undefined ? [] : await this.details(tab, row);
       if (page.rows[page.index]?.id === row?.id) page.details = details;
     } catch (error) { page.error = errorMessage(error); page.rows = []; page.details = []; }
+  }
+
+  private async pluginTabRows(page: Page, plugin: BoundUi, id: string): Promise<boolean> {
+    if (await this.componentPage(page, plugin.name, id)) return true;
+    const def = plugin.ui.tabs.find(t => t.id === id);
+    const rows = def === undefined ? [] : await def.rows(plugin.ctx);
+    page.rows = shelved(rows, await shelfEntry(this.conversation.id, shelfKey(plugin.name, id)), page.archiveOpen);
+    return false;
+  }
+
+  private async componentPage(page: Page, plugin: string, id: string): Promise<boolean> {
+    if (!page.viewTried) {
+      page.viewTried = true;
+      page.view = await this.opened.components.tab(plugin, id);
+    }
+    const view = page.view;
+    if (view === null || view.failed() !== null) return false;
+    view.refresh();
+    page.rows = [];
+    page.details = [];
+    page.error = null;
+    return true;
+  }
+
+  private shownView: MountedTab | null = null;
+
+  private componentKey(key: Key, char: string): boolean {
+    const view = this.liveView();
+    if (view === null || key.name === "escape") return false;
+    if (view.press(key)) return true;
+    if (view.failed() !== null) { this.reloadPage(); return true; }
+    const moves = ["tab", "left", "right"].includes(key.name) || /^[1-9hlqr]$/.test(char);
+    return !moves;
+  }
+
+  private liveView(): MountedTab | null {
+    const view = this.page?.view ?? null;
+    return view !== null && view.failed() === null ? view : null;
   }
 
   private async details(tab: ReturnType<App["tabs"]>[number], row: Row): Promise<Section[]> {
@@ -1228,6 +1492,7 @@ export class App {
     const tabs = this.tabs();
     const tab = tabs[page.tab];
     const char = key.name === "char" ? key.text ?? "" : "";
+    if (this.componentKey(key, char)) { this.draw(); return; }
     if (key.name === "escape" || char === "q") { this.page = null; this.draw(); return; }
     if (key.name === "wheelup" || key.name === "wheeldown") { await this.pageWheel(page, key); return; }
     if (key.name === "down" || char === "j") selectRow(page, stepRow(page.rows, page.index, 1));
@@ -1239,23 +1504,23 @@ export class App {
     else if (key.name === "pageup") page.detailTop = Math.max(0, page.detailTop - 10);
     else if (char === "r") page.status = "";
     else if (tab?.id === "bubbles" && (key.name === "enter" || char === "n")) { await this.bubbleEnter(page.rows[page.index]); return; }
-    else if (tab?.id === "bubbles" && char === "d") await this.deleteChat(page.rows[page.index]);
+    else if (tab?.id === "bubbles" && char === "d") await this.deleteRow(page.rows[page.index]);
     else if (tab?.id === "bubbles" && char === "e") await this.renameBubbleRow(page.rows[page.index]);
     else if (tab?.id === "plugins" && key.name === "enter") { this.openPluginPage(page.rows[page.index]); return; }
     else if (tab?.id === "plugins" && char === "t") { await this.togglePlugin(page.rows[page.index]); return; }
     else if (tab?.id === "agents" && key.name === "enter") { await this.attachAgent(page.rows[page.index]); }
     else if (tab?.id === "agents" && char === "s") await this.stopRow(page);
     else if (tab !== undefined && tab.plugin !== null && (char === "a" || char === "A" || char === "u" || (key.name === "enter" && isHeading(page.rows[page.index])))) await this.shelve(tab.plugin, tab.id, page, char);
-    else if (tab !== undefined && tab.plugin !== null) {
-      const def = tab.plugin.ui.tabs.find(t => t.id === tab.id);
-      const pressed = key.name === "enter" ? "enter" : char;
-      const action = isHeading(page.rows[page.index]) ? undefined : def?.actions.find(a => a.key === pressed);
-      if (action !== undefined) {
-        try { await action.run(page.rows[page.index] ?? null, this.host(tab.plugin)); await this.deliverQueued(); } catch (error) { page.status = `${action.label}: ${errorMessage(error)}`; }
-      }
-    }
+    else if (tab !== undefined && tab.plugin !== null) await this.tabAction(page, tab.plugin, tab.id, key.name === "enter" ? "enter" : char);
     await this.loadPage();
     this.draw();
+  }
+
+  private async tabAction(page: Page, plugin: BoundUi, id: string, pressed: string): Promise<void> {
+    const def = plugin.ui.tabs.find(t => t.id === id);
+    const action = isHeading(page.rows[page.index]) ? undefined : def?.actions.find(a => a.key === pressed);
+    if (action === undefined) return;
+    try { await action.run(page.rows[page.index] ?? null, this.host(plugin)); await this.deliverQueued(); } catch (error) { page.status = `${action.label}: ${errorMessage(error)}`; }
   }
 
   private async pageWheel(page: Page, key: Key): Promise<void> {
@@ -1275,7 +1540,7 @@ export class App {
     if (char === "A") {
       const active = page.rows.filter(r => !isHeading(r) && entry.archived[r.id] === undefined);
       if (active.length === 0) { page.status = "nothing to archive"; return; }
-      if (!await this.ask({ kind: "confirm", question: `archive all ${active.length} on this tab? (u restores)` })) return;
+      if (!await this.ask({ kind: "confirm", question: `archive all ${active.length} on this tab? (u restores)`, panel: [] })) return;
       await archiveItems(id, key, active.map(r => r.id), now);
       page.status = `archived ${active.length}`;
       return;
@@ -1294,7 +1559,7 @@ export class App {
 
   private async attach(plan: Attach): Promise<void> {
     if (plan.kind === "shown") { this.flash(plan.note); return; }
-    const code = await this.deps.terminal.handOver(plan.argv, process.cwd());
+    const code = await this.handingOver(() => this.deps.terminal.handOver(plan.argv, process.cwd()));
     this.render();
     this.flash(code === 0 ? "back from the window" : `the window exited ${code}`);
   }
@@ -1317,7 +1582,11 @@ export class App {
 
   private async bubbleEnter(row: Row | undefined): Promise<void> {
     const target = bubbleTarget(row);
-    if (target.kind === "bubble") { await this.newConversation(target.id); return; }
+    if (target.kind === "bubble") {
+      if (this.bubbles.entries.some(e => e.bubble.id === target.id && e.unfinished !== null)) { this.flash("this bubble is half deleted; d finishes it", true); return; }
+      await this.newConversation(target.id);
+      return;
+    }
     if (target.kind !== "conversation") return;
     const conversation = await readConversation(target.id);
     if (conversation === null) return;
@@ -1327,27 +1596,59 @@ export class App {
     this.draw();
   }
 
+  private drewComponent(): boolean {
+    if (this.stopped) return true;
+    this.current?.chat.components.frame();
+    const shown = this.page?.view ?? null;
+    if (this.shownView !== null && this.shownView !== shown) this.shownView.dispose();
+    this.shownView = shown;
+    const view = this.liveView();
+    if (view === null) return false;
+    this.drawComponentPage(view);
+    return true;
+  }
+
+  private drawComponentPage(view: MountedTab): void {
+    const t = this.deps.terminal, page = this.page;
+    if (page === null) return;
+    const tabs = this.tabs();
+    const hint = view.hint();
+    const status = this.modal !== null ? this.modalLine(this.modal) : this.note.length > 0 ? this.note : page.status.length > 0 ? page.status
+      : dim(`${hint}${hint.length > 0 ? " · " : ""}tab switch · esc close`);
+    const head = renderWork({ tabs, active: page.tab, rows: [], index: 0, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, t.cols, t.rows)[0] ?? "";
+    const height = Math.max(1, t.rows - 3);
+    const rows = [head, "", ...Array.from({ length: height }, () => ""), fit(status, t.cols)];
+    const before = view.mounted();
+    t.show({ kind: "page", rows, cursor: 0, col: 0, component: { key: view.key, top: 2, height, mount: (ctx, width, rowsFor) => view.mount(ctx, width, rowsFor) } });
+    if (view.failed() !== null) this.reloadPage();
+    else if (!before && view.mounted() && view.hint() !== hint) this.draw();
+  }
+
+  private drawPage(page: Page): void {
+    const t = this.deps.terminal;
+    const tabs = this.tabs();
+    const tab = tabs[page.tab];
+    const actions = pageActions(tab);
+    const status = this.modal !== null ? this.modalLine(this.modal) : this.note.length > 0 ? this.note : page.status.length > 0 ? page.status
+      : dim(`j/k move · tab/h/l switch · ${actions}${actions.length > 0 ? " · " : ""}r reload · esc close`);
+    page.top = workTop(page, t.rows);
+    const asked = this.modal?.kind === "confirm" && this.modal.panel.length > 0 ? panelView(this.modal.panel, page, t.cols) : null;
+    const shown = asked ?? { rows: page.rows, index: page.index, top: page.top, details: page.details, detailTop: page.detailTop };
+    t.show({ kind: "page", rows: renderWork({ tabs, active: page.tab, ...shown, pick: this.modal?.kind === "pick" ? this.modal.state : null, status, error: page.error }, t.cols, t.rows), cursor: 0, col: 0, component: null });
+  }
+
   private draw(): void {
     const t = this.deps.terminal;
     this.focusComposer();
-    if (this.page !== null) {
-      const tabs = this.tabs();
-      const tab = tabs[this.page.tab];
-      const actions = tab?.id === "agents" ? "enter attach · s stop" : tab?.id === "bubbles" ? "enter open a chat, or start one in the bubble · e rename a bubble · d delete a chat" : tab?.id === "plugins" ? "enter open its page · t on/off for this bubble" : [...(tab?.plugin?.ui.tabs.find(x => x.id === tab.id)?.actions.map(a => `${a.key} ${a.label}`) ?? []), ...(tab !== undefined && tab.plugin !== null ? ["a archive", "A all", "u restore"] : [])].join(" · ");
-      const status = this.modal !== null ? this.modalLine(this.modal) : this.note.length > 0 ? this.note : this.page.status.length > 0 ? this.page.status
-        : dim(`j/k move · tab/h/l switch · ${actions}${actions.length > 0 ? " · " : ""}r reload · esc close`);
-      this.page.top = workTop(this.page, t.rows);
-      t.show({ kind: "page", rows: renderWork({ tabs: tabs.map(x => ({ id: x.id, title: x.title, count: x.count })), active: this.page.tab, rows: this.page.rows, index: this.page.index, top: this.page.top,
-        pick: this.modal?.kind === "pick" ? this.modal.state : null, details: this.page.details, detailTop: this.page.detailTop, status, error: this.page.error }, t.cols, t.rows), cursor: 0, col: 0 });
-      return;
-    }
+    if (this.drewComponent()) return;
+    if (this.page !== null) { this.drawPage(this.page); return; }
     const cols = t.cols;
     const footer: string[] = [];
     if (this.signing !== null) for (const line of this.signing.text.split("\n").flatMap(row => wordWrap(row, cols)).slice(0, SIGN_IN_ROWS)) footer.push(dim(line));
     if (this.note.length > 0) for (const line of wordWrap(this.note, cols).slice(0, NOTE_ROWS)) footer.push(this.noteError ? errorText(line) : dim(line));
     const waiting = this.busy ? this.queued : [];
     for (const m of waiting.slice(-4)) footer.push(dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols)));
-    if (this.images.length > 0) footer.push(dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached`));
+    if (this.images.length > 0) footer.push(dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached · ctrl+x remove`));
     const others = waitingLine(this.orcs, this.conversation.id, cols);
     if (others !== null) footer.push(others);
     let cursor: { row: number; col: number } | null = null;
@@ -1366,8 +1667,8 @@ export class App {
     const header: screens.ScreenHeader = { name: this.conversation.name, directory: shortFolder(this.conversation.directory), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
       account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null };
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
-    t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy),
-      welcome: whaleRows(cols, t.rows - HEADER_ROWS - footer.length), footer, cursor, overlay: this.overlay() });
+    t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy, chat.components.links),
+      welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length), footer, cursor, overlay: this.overlay() });
   }
 
   private overlay(): screens.ScreenOverlay | null {
@@ -1378,7 +1679,7 @@ export class App {
   }
 
   private modalLine(modal: Modal): string {
-    if (modal.kind === "confirm") return `${modal.question}  y yes · n/esc no`;
+    if (modal.kind === "confirm") return `${modal.question}  y yes · ${modal.panel.length > 0 ? "n/enter/esc" : "n/esc"} no`;
     if (modal.kind === "pick") return dim(modal.search === null ? pickHint(modal.state) : searchHint(modal.state));
     return `${modal.prompt}${modal.secret ? "•".repeat(modal.input.value.length) : modal.input.value}`;
   }
@@ -1425,7 +1726,10 @@ export async function startTui(directory: string, conversation: string | null): 
   const opened = openTuiTerminal();
   if (!opened.ok) { process.stderr.write(`orca: ${opened.error}\n`); return 1; }
   const terminal = opened.data;
+  const holder = inRex(process.env) ? tabHolder() : null;
   return new Promise<number>(resolve => {
+    const stop = (): void => { app.suspend().catch(() => undefined); };
+    const done = (code: number): void => { process.off("SIGTSTP", stop); holder?.release(); resolve(code); };
     const app = new App({ terminal, directory, now: () => Date.now(),
       ensureDaemon: conversation => ensureDaemon(conversation, null),
       clipboard: async () => { const image = await readClipboardImage(); return image.ok ? ok(image.data.bytes) : image; },
@@ -1435,9 +1739,11 @@ export async function startTui(directory: string, conversation: string | null): 
       stopAgents,
       conversation,
       newTab: (argv, folder) => openInNewTab(argv, folder),
+      tab: holder,
       open: async path => { await Bun.spawn(process.platform === "darwin" ? ["open", path] : ["xdg-open", path], { stdout: "ignore", stderr: "ignore" }).exited; },
-      exit: code => { terminal.released.then(() => { resolve(code); }, () => { resolve(code); }); } });
-    const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); resolve(1); };
+      exit: code => { terminal.released.then(() => { done(code); }, () => { done(code); }); } });
+    const abandon = (error: string): void => { app.stop(); process.stderr.write(`orca: ${error}\n`); done(1); };
+    if (holder !== null) process.on("SIGTSTP", stop);
     terminal.launched.then(launched => { if (!launched.ok) abandon(launched.error); }, (error: unknown) => { abandon(errorMessage(error)); });
     app.start().catch((error: unknown) => { abandon(errorMessage(error)); });
   });

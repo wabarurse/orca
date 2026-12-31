@@ -1,20 +1,21 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { main } from "../cli/main";
 import { loadConfig, paths, saveConfig, type Result } from "../config";
 import { drainEvents } from "../core/events";
-import { ensureBubble, readBubble } from "../core/bubbles";
+import { createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin } from "../core/bubbles";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
 import { createConversation, markDeleting, readConversation } from "../core/conversations";
 import { writeStatus } from "../core/daemon/channel";
 import { reloadHost } from "../core/host/client";
 import { pending } from "../core/inbox";
-import { removeConversation } from "../core/lifecycle";
+import { removeConversation, renameConversation } from "../core/lifecycle";
 import { pluginHash } from "../core/plugins/loader";
 import { say } from "../core/daemon/client";
+import { refuse } from "../core/runner/refusal";
 import { builtinPlugins, defineBackground, definePlugin, defineUi, noHooks, registerBuiltins, type BuiltinPlugin } from "../core/plugins";
 import type { Row } from "../core/plugins/types";
 import { newRun, updateRun, writeRun, type RunRecord } from "../core/runner/runs";
@@ -22,19 +23,19 @@ import { openTranscript } from "../core/transcript";
 import { setTrust } from "../core/trust";
 import { markSeen, readSeen } from "../core/viewer";
 import { tempHome } from "../test/home";
-import { fakeOllama } from "../test/ollama";
+import { fakeExternal, installExampleHost } from "../test/external";
 import { EXAMPLE, runnerPlugin } from "../test/plugins";
 import type { NewEntry } from "../core/types";
 import { agentRows, type AgentRun, type Clock } from "./agents";
 import { App, type AppDeps } from "./app";
 import { groupHeading, isHeading } from "./archive";
 import { toolLabel } from "../core/toolview";
-import { keyLogRedacted, type Key, type screens, selectionMarks, type Terminal } from "./components";
+import { keyLogRedacted, type Key, type screens, selectionMarks, tabTitle, directoryReport, type Terminal } from "./components";
 import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
 import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
 import { paletteSelected } from "./orcs";
 
-const NO_TAB: Pick<AppDeps, "conversation" | "newTab"> = { conversation: null, newTab: async () => ({ ok: false, error: "no tab here" }) };
+const NO_TAB: Pick<AppDeps, "conversation" | "newTab" | "tab"> = { conversation: null, newTab: async () => ({ ok: false, error: "no tab here" }), tab: null };
 
 describe("the app", () => {
   const home = tempHome("tui");
@@ -72,8 +73,10 @@ for await (const line of console) {
     const keys: ((key: Key) => void)[] = [];
     const acts: ((action: screens.ScreenAction) => void)[] = [];
     const handed: string[][] = [];
+    const titles: string[] = [];
+    const directories: string[] = [];
     const state: { screen: screens.Screen | null } = { screen: null };
-    const terminal: Terminal = { cols: 100, rows: 30, write() {}, onKey: cb => { keys.push(cb); }, onResize() {}, open() {}, close() {}, eraseOnExit() {},
+    const terminal: Terminal = { cols: 100, rows: 30, write() {}, setTitle: (title, directory) => { titles.push(title); directories.push(directory); }, onKey: cb => { keys.push(cb); }, onResize() {}, open() {}, close() {}, eraseOnExit() {},
       show: screen => { state.screen = screen; }, scroll() {}, onAction: cb => { acts.push(cb); }, selection: () => "", signal: () => true, answersStatus: () => false, handOver: async argv => { handed.push(argv); return 0; } };
     const press = async (...list: Key[]): Promise<void> => { for (const key of list) { for (const cb of keys) cb(key); await Bun.sleep(20); } };
     const type = async (text: string): Promise<void> => { await press(...[...text].map(ch => ({ name: "char", text: ch }))); };
@@ -91,17 +94,17 @@ for await (const line of console) {
     const act = async (action: screens.ScreenAction): Promise<void> => { for (const cb of acts) cb(action); await Bun.sleep(20); };
     const header = (): string => state.screen?.kind === "chat" ? state.screen.header?.account ?? "" : "";
     const command = (line: string) => press({ name: "paste", text: line }, { name: "enter" });
-    return { terminal, press, type, text, shows, act, dismiss, header, command, screen: (): screens.Screen | null => state.screen };
+    return { terminal, press, type, text, shows, act, dismiss, header, command, titles, directories, screen: (): screens.Screen | null => state.screen };
   }
 
-  async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab) {
+  async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab, tab: AppDeps["tab"] = null) {
     const t = fakeTerminal();
     const started: string[] = [];
     const stopped: string[] = [];
     const exits: number[] = [];
     const copied: string[] = [];
     const a = new App({ terminal: t.terminal, directory: dir, now: () => now, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; }, pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
-      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab });
+      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab, tab });
     await a.start();
     await t.dismiss();
     return { ...t, app: a, started, stopped, exits, copied };
@@ -128,6 +131,8 @@ for await (const line of console) {
   const itemLines = (list: screens.ScreenItem[]): string[] => list.map(item => Bun.stripANSI(item.kind === "fold" ? item.title : item.rows.join(" ")).trim());
 
   describe("tui", () => {
+    afterEach(() => { delete process.env.ORCA_SELF; });
+
     test("Enter sends input to the orchestrator, shown at once in the chat while nothing runs; Tab queues it for after the work; Esc takes the newest back", async () => {
       await setTrust(home.path(), false);
       const t = await app(home.path());
@@ -146,6 +151,40 @@ for await (const line of console) {
       await t.press({ name: "escape" });
       expect((await pending(id, "orchestrator")).map(i => i.message.text)).toEqual(["hello"]);
       expect(t.text()).toContain("› later");
+      t.app.stop();
+    });
+
+    test("Ctrl+V attaches clipboard images, Ctrl+X removes the last one, and sending clears them; take back keeps both sides' images", async () => {
+      const gif = (width: number): string => { const b = Buffer.alloc(14); b.write("GIF89a", 0, "latin1"); b.writeUInt16LE(width, 6); b.writeUInt16LE(1, 8); return b.toString("base64"); };
+      let bytes = "";
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-images-")));
+      t.app["deps"].clipboard = async () => bytes.length === 0 ? { ok: false, error: "clipboard is empty." } : { ok: true, data: Buffer.from(bytes, "base64") };
+      await t.press({ name: "x", ctrl: true });
+      expect(await t.shows("no image attached")).toContain("no image attached");
+      bytes = gif(1);
+      await t.press({ name: "v", ctrl: true });
+      expect(await t.shows("image attached (1)")).toContain("image attached (1)");
+      expect(t.text()).toContain("1 image attached · ctrl+x remove");
+      bytes = gif(2);
+      await t.press({ name: "v", ctrl: true });
+      expect(await t.shows("image attached (2)")).toContain("image attached (2)");
+      expect(t.text()).toContain("2 images attached · ctrl+x remove");
+      await t.press({ name: "x", ctrl: true });
+      expect(await t.shows("image removed (1 left)")).toContain("image removed (1 left)");
+      const kept = t.app["images"];
+      expect(kept.length).toBe(1);
+      await t.type("hi");
+      await t.press({ name: "enter" });
+      const id = t.app.conversationId();
+      const queued = await pending(id, "orchestrator");
+      expect(queued.map(item => item.message.text)).toEqual(["hi"]);
+      expect(queued.map(item => item.message.images)).toEqual([kept]);
+      expect(t.app["images"]).toEqual([]);
+      expect(t.text()).not.toContain("attached");
+      await t.press({ name: "escape" });
+      expect(t.app["images"]).toEqual(kept);
+      expect(t.text()).toContain("› hi");
+      expect((await pending(id, "orchestrator")).map(item => item.message.text)).toEqual([]);
       t.app.stop();
     });
 
@@ -187,6 +226,70 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await saveConfig({ plugins: [], approved: [] });
     });
 
+    test("outside Rex the tab title is )\\ with the chat's name and its folder and follows a rename", async () => {
+      const titles: [string, string, string][] = [
+        ["my-chat", "/work/orca", ")\\ my-chat orca"],
+        ["orca", "/work/orca", ")\\ orca"],
+        ["", "/work/orca", ")\\ orca"],
+        ["my-chat", "/", ")\\ my-chat"],
+      ];
+      for (const [name, directory, title] of titles) expect(tabTitle(name, directory)).toBe(title);
+      expect(directoryReport("/work/my orca", "mac.lan")).toBe("\x1b]7;file://mac.lan/work/my%20orca\x07");
+      expect(directoryReport("relative", "mac.lan")).toBe("");
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-title-"));
+      const t = await app(dir);
+      const id = t.app["conversation"].id;
+      expect(t.titles.at(-1)).toBe(`)\\ ${t.app["conversation"].name} ${basename(dir)}`);
+      expect(t.directories.at(-1)).toBe(dir);
+      expect((await renameConversation(id, "my-chat")).ok).toBe(true);
+      await t.app.refresh();
+      expect(t.titles.at(-1)).toBe(`)\\ my-chat ${basename(dir)}`);
+      expect(t.directories.at(-1)).toBe(dir);
+      t.app.stop();
+    });
+
+    test("in Rex the tab is named )\\ <chat> in place, without a relaunch: at start, on a rename and on a switch; a stop (SIGTSTP) leaves the tab's group first; a failure falls back to the plain title for good", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-rex-"));
+      const held: string[] = [];
+      let answer: Result<null> = { ok: true, data: null };
+      const steps: string[] = [];
+      const tab: AppDeps["tab"] = {
+        hold: async name => { held.push(name); return answer; },
+        pause: async () => { steps.push("pause"); },
+        resume: async () => { steps.push("resume"); return answer; },
+      };
+      const t = await app(dir, 0, NO_TAB.newTab, tab);
+      const id = t.app["conversation"].id;
+      expect(held).toEqual([`)\\ ${t.app["conversation"].name}`]);
+      expect(t.titles.at(-1)).toBe("");
+      expect(t.directories.at(-1)).toBe(dir);
+      await t.type("half typed");
+      expect((await renameConversation(id, "my-chat")).ok).toBe(true);
+      await t.app.refresh();
+      expect(held.at(-1)).toBe(")\\ my-chat");
+      expect(t.titles.at(-1)).toBe("");
+      const side = await createConversation(dir, "side");
+      await openOrc(t, t.app, side.id);
+      expect(held.at(-1)).toBe(")\\ side");
+      expect(t.exits).toEqual([]);
+      await openOrc(t, t.app, id);
+      expect(t.text()).toContain("half typed");
+      t.terminal.stopSelf = async () => { steps.push("stopped"); };
+      await t.app.suspend();
+      expect(steps).toEqual(["pause", "stopped", "resume"]);
+      answer = { ok: false, error: "no tty" };
+      expect((await renameConversation(id, "again")).ok).toBe(true);
+      await t.app.refresh();
+      expect(await t.shows("tab name: no tty")).toContain("tab name: no tty");
+      expect(held.at(-1)).toBe(")\\ again");
+      expect(t.titles.at(-1)).toBe(`)\\ again ${basename(dir)}`);
+      const count = held.length;
+      await openOrc(t, t.app, side.id);
+      expect(held.length).toBe(count);
+      expect(t.titles.at(-1)).toBe(`)\\ side ${basename(dir)}`);
+      t.app.stop();
+    });
+
     test("a new folder opens without a trust question; a plugin tab, its count and its command work", async () => {
       registerBuiltins([EXAMPLE]);
       await saveConfig({ plugins: ["example"] });
@@ -202,7 +305,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(t.text()).toContain("1 pin");
       await t.press({ name: "a", ctrl: true });
       expect(t.text()).toContain("[Agents]");
-      await t.press({ name: "tab" });
+      await t.press({ name: "char", text: "4" });
       expect(t.text()).toContain("[Pins]");
       expect(t.text()).toContain("buy milk");
       a.stop();
@@ -224,7 +327,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.app.refresh();
       expect(t.text()).toContain("1 note");
       await t.press({ name: "a", ctrl: true });
-      await t.press({ name: "tab" });
+      await t.press({ name: "char", text: "4" });
       expect(await t.shows("[Notes]")).toContain("buy milk");
       expect(toolLabel("note", { action: "add", text: "buy milk" })).toBe("note(add: buy milk)");
       expect(toolLabel("note", { action: "list" })).toBe("note(list)");
@@ -244,7 +347,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.type("/pin buy milk");
       await t.press({ name: "enter" });
       await t.press({ name: "a", ctrl: true });
-      await t.press({ name: "tab" });
+      await t.press({ name: "char", text: "4" });
       expect(await t.shows("buy milk")).toContain("[Pins]");
       const before = started.length;
       await t.press({ name: "char", text: "c" });
@@ -329,22 +432,22 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       ));
       try {
         const t = await app(home.path());
-        await t.command("/login openrouter work --key");
-        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
+        await t.command("/login openai work --key");
+        expect(await t.shows("API key for openai:work")).toContain("API key for openai:work");
         expect(keyLogRedacted()).toBe(true);
-        await t.type("sk-or-typed");
+        await t.type("sk-typed");
         await t.press({ name: "paste", text: "-pasted" });
-        const hidden = await t.shows("•".repeat(18));
-        expect(hidden).toContain("•".repeat(18));
-        expect(hidden).not.toContain("sk-or-typed");
+        const hidden = await t.shows("•".repeat(15));
+        expect(hidden).toContain("•".repeat(15));
+        expect(hidden).not.toContain("sk-typed");
         expect(hidden).not.toContain("pasted");
         await t.press({ name: "enter" });
-        expect(await t.shows("rejected")).toContain("/login: OpenRouter rejected this API key; nothing was saved.");
+        expect(await t.shows("rejected")).toContain("/login: OpenAI rejected this API key; nothing was saved.");
         expect(keyLogRedacted()).toBe(false);
-        expect(sent).toEqual(["https://openrouter.ai/api/v1/key Bearer sk-or-typed-pasted"]);
+        expect(sent).toEqual(["https://api.openai.com/v1/models Bearer sk-typed-pasted"]);
         const logged = readFileSync(log, "utf8");
         expect(logged).toContain("modal=input");
-        expect(logged).not.toContain("sk-or");
+        expect(logged).not.toContain("sk-typed");
         expect(logged).not.toContain("pasted");
         t.app.stop();
       } finally {
@@ -353,147 +456,101 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       }
     });
 
-    test("logging in to OpenRouter switches the chat to an OpenRouter model and the header to openrouter:<name>", async () => {
-      const directory = mkdtempSync(join(home.path(), "openrouter-ui-"));
-      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
-        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
-          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [
-            { id: "acme/fresh:free", supported_parameters: ["tools"] },
-            { id: "anthropic/claude-sonnet-4.5", context_length: 200000, supported_parameters: ["tools"] },
-          ] });
-          return new Response("unexpected", { status: 500 });
-        }, { preconnect: fetch.preconnect },
-      ));
+    test("logging in to a plugin provider switches the chat to one of its models and the header to <provider>:<name>", async () => {
+      await installExampleHost();
+      const directory = mkdtempSync(join(home.path(), "echo-ui-"));
+      const server = fakeExternal([{ id: "qwen3-coder", extra: { meta: { n_ctx: 200000 } } }], { key: "sk-ui", props: null, replies: [] });
       try {
         const t = await app(directory);
         expect(t.header()).toContain("anthropic:default · claude-sonnet-5-5");
-        await t.command("/login openrouter work --key");
-        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
-        await t.press({ name: "paste", text: "sk-or-ui" }, { name: "enter" });
-        expect((await t.shows("the model changed")).replace(/\s+/g, " ")).toContain("using openrouter:work; the model changed from claude-sonnet-5-5 to anthropic/claude-sonnet-4.5");
-        expect(t.header()).toContain("openrouter:work · anthropic/claude-sonnet-4.5");
-        t.app.stop();
-      } finally {
-        mock.mockRestore();
-        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
-        await saveConfig({ openrouterAccount: "" });
-      }
-    });
-
-    test("/login openrouter --key without a name saves openrouter:default; in the /login picker a blank account name means default too", async () => {
-      const directory = mkdtempSync(join(home.path(), "login-default-"));
-      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
-        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
-          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: [{ id: "anthropic/claude-sonnet-4.5", context_length: 200000, supported_parameters: ["tools"] }] });
-          return new Response("unexpected", { status: 500 });
-        }, { preconnect: fetch.preconnect },
-      ));
-      try {
-        const t = await app(directory);
-        await t.command("/login openrouter --key");
-        expect(await t.shows("API key for openrouter:default")).toContain("API key for openrouter:default");
-        await t.press({ name: "paste", text: "sk-or-one" }, { name: "enter" });
-        expect(await t.shows("the model changed")).toContain("using openrouter:default");
-        expect(t.header()).toContain("openrouter:default · anthropic/claude-sonnet-4.5");
-        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "openrouter", "default.json"), "utf8")).toContain("sk-or-one");
-
-        await t.command("/login");
-        expect(await t.shows("sign in   (/login <provider> [name])")).toContain("❯ anthropic");
-        await t.type("openrouter api");
-        await t.press({ name: "enter" });
-        expect(await t.shows("Account name for openrouter (API key) [default]:")).toContain("Account name for openrouter (API key) [default]:");
-        await t.press({ name: "enter" });
-        expect(await t.shows("API key for openrouter:default")).toContain("API key for openrouter:default");
-        await t.press({ name: "paste", text: "sk-or-two" }, { name: "enter" });
-        expect(await t.shows("using openrouter:default")).toContain("using openrouter:default");
-        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "openrouter", "default.json"), "utf8")).toContain("sk-or-two");
-        t.app.stop();
-      } finally {
-        mock.mockRestore();
-        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
-        await saveConfig({ openrouterAccount: "" });
-      }
-    });
-
-    test("/login ollama from the picker asks for a name and the server address (localhost prefilled), switches the chat to an installed model and the header to ollama:<name>", async () => {
-      const directory = mkdtempSync(join(home.path(), "ollama-ui-"));
-      const server = fakeOllama([{ name: "qwen3:8b", capabilities: ["completion", "tools"], numCtx: null, maximum: 40960, loaded: 65536 }], []);
-      try {
-        const t = await app(directory);
-        await t.command("/login");
-        expect(await t.shows("sign in   (/login <provider> [name])")).toContain("❯ anthropic");
-        await t.type("ollama");
-        await t.press({ name: "enter" });
-        expect(await t.shows("Account name for ollama [default]:")).toContain("Account name for ollama [default]:");
-        await t.type("home");
-        await t.press({ name: "enter" });
-        expect(await t.shows("Ollama server address for ollama:home: http://localhost:11434")).toContain("Ollama server address for ollama:home: http://localhost:11434");
-        await t.press({ name: "u", ctrl: true }, { name: "paste", text: server.url }, { name: "enter" });
-        expect((await t.shows("the model changed")).replace(/\s+/g, " ")).toContain("using ollama:home; the model changed from claude-sonnet-5-5 to ollama:qwen3:8b");
-        expect(t.header()).toContain("ollama:home · ollama:qwen3:8b");
-        expect(server.requests.map(request => request.path)).toContain("/api/tags");
+        await t.command(`/login echo work --url ${server.url}/v1 --key`);
+        expect(await t.shows("API key for echo:work")).toContain("API key for echo:work");
+        await t.press({ name: "paste", text: "sk-ui" }, { name: "enter" });
+        expect((await t.shows("the model changed")).replace(/\s+/g, " ")).toContain("using echo:work; the model changed from claude-sonnet-5-5 to echo:qwen3-coder");
+        expect(t.header()).toContain("echo:work · echo:qwen3-coder");
         t.app.stop();
       } finally {
         await server.stop();
-        rmSync(join(paths.runtime, "auth", "api-keys", "ollama"), { recursive: true, force: true });
-        await saveConfig({ ollamaAccount: "" });
+        rmSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true, force: true });
+        await saveConfig({ providerAccounts: { echo: "" } });
+      }
+    });
+
+    test("/login <provider> without a name saves <provider>:default; in the /login picker a blank account name means default too, and the address is asked", async () => {
+      await installExampleHost();
+      const directory = mkdtempSync(join(home.path(), "login-default-"));
+      const server = fakeExternal([{ id: "qwen3-coder", extra: {} }], { key: null, props: null, replies: [] });
+      try {
+        const t = await app(directory);
+        await t.command(`/login echo --url ${server.url}/v1 --key`);
+        expect(await t.shows("API key for echo:default")).toContain("API key for echo:default");
+        await t.press({ name: "paste", text: "sk-one" }, { name: "enter" });
+        expect(await t.shows("the model changed")).toContain("using echo:default");
+        expect(t.header()).toContain("echo:default · echo:qwen3-coder");
+        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "echo", "default.json"), "utf8")).toContain("sk-one");
+
+        await t.command("/login");
+        expect(await t.shows("sign in   (/login <provider> [name])")).toContain("❯ anthropic");
+        await t.type("echo api");
+        await t.press({ name: "enter" });
+        expect(await t.shows("Account name for echo (API key) [default]:")).toContain("Account name for echo (API key) [default]:");
+        await t.press({ name: "enter" });
+        expect(await t.shows("echo server address for echo:default")).toContain("echo server address for echo:default (for example http://localhost:8080/v1):");
+        await t.press({ name: "paste", text: `${server.url}/v1` }, { name: "enter" });
+        expect(await t.shows("API key for echo:default")).toContain("API key for echo:default");
+        await t.press({ name: "paste", text: "sk-two" }, { name: "enter" });
+        expect(await t.shows("using echo:default")).toContain("using echo:default");
+        expect(readFileSync(join(paths.runtime, "auth", "api-keys", "echo", "default.json"), "utf8")).toContain("sk-two");
+        t.app.stop();
+      } finally {
+        await server.stop();
+        rmSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true, force: true });
+        await saveConfig({ providerAccounts: { echo: "" } });
       }
     });
 
     test("a chat picker turns the composer into a / search bar: typing filters the options live, arrows move through the matches, Enter picks the original option and the › prompt returns", async () => {
+      await installExampleHost();
       const directory = mkdtempSync(join(home.path(), "picker-search-"));
       const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-opus-4.5", "openai/gpt-5", "openai/gpt-5-mini", "google/gemini-2.5-pro", "meta/llama-4", "jkl/kimi-k2", "qwen/qwen3-coder", "x/grok-4", "mistral/devstral"];
-      const mock = spyOn(globalThis, "fetch").mockImplementation(Object.assign(
-        async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-          const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-          if (request.url === "https://openrouter.ai/api/v1/key") return Response.json({ data: {} });
-          if (request.url.startsWith("https://openrouter.ai/api/v1/models")) return Response.json({ data: models.map(id => ({ id, context_length: 200000, supported_parameters: ["tools"] })) });
-          return new Response("unexpected", { status: 500 });
-        }, { preconnect: fetch.preconnect },
-      ));
+      const server = fakeExternal(models.map(id => ({ id, extra: { meta: { n_ctx: 200000 } } })), { key: null, props: null, replies: [] });
       const composer = (t: Awaited<ReturnType<typeof app>>): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.filter(line => line.includes("│")).join("\n")) : ""; };
       const options = (t: Awaited<ReturnType<typeof app>>): string[] => { const screen = t.screen(); return screen?.kind === "chat" ? screen.footer.map(line => Bun.stripANSI(line)).filter(line => /^(❯| ) /.test(line)).map(line => line.trimEnd()) : []; };
       try {
         const t = await app(directory);
-        await t.command("/login openrouter work --key");
-        expect(await t.shows("API key for openrouter:work")).toContain("API key for openrouter:work");
-        await t.press({ name: "paste", text: "sk-or-ui" }, { name: "enter" });
-        expect(await t.shows("the model changed")).toContain("openrouter:work");
+        await t.command(`/login echo work --url ${server.url}/v1`);
+        expect(await t.shows("the model changed")).toContain("echo:work");
         expect(composer(t)).toContain("› ");
 
         await t.command("/model");
-        expect(await t.shows("openai/gpt-5-mini")).toContain("↑↓ enter   esc cancels");
+        expect(await t.shows("echo:openai/gpt-5-mini")).toContain("↑↓ enter   esc cancels");
         expect(composer(t)).toContain("/ type to filter");
         expect(composer(t)).not.toContain("› ");
         await t.type("CLAUDE 4.5");
-        expect(options(t)).toEqual(["❯ ● anthropic/claude-sonnet-4.5  openrouter", "    anthropic/claude-opus-4.5  openrouter"]);
+        expect(options(t)).toEqual(["❯ ● echo:anthropic/claude-sonnet-4.5  echo", "    echo:anthropic/claude-opus-4.5  echo"]);
         expect(composer(t)).toContain("/ CLAUDE 4.5");
         expect(t.text()).toContain("2 of 10 matches");
         await t.press({ name: "down" }, { name: "down" });
-        expect(options(t)).toEqual(["  ● anthropic/claude-sonnet-4.5  openrouter", "❯   anthropic/claude-opus-4.5  openrouter"]);
+        expect(options(t)).toEqual(["  ● echo:anthropic/claude-sonnet-4.5  echo", "❯   echo:anthropic/claude-opus-4.5  echo"]);
         await t.press({ name: "u", ctrl: true });
         expect(options(t).length).toBeGreaterThan(2);
-        expect(options(t)).toContain("❯   anthropic/claude-opus-4.5  openrouter");
+        expect(options(t)).toContain("❯   echo:anthropic/claude-opus-4.5  echo");
         await t.type("jk");
-        expect(options(t)).toEqual(["❯   jkl/kimi-k2  openrouter"]);
+        expect(options(t)).toEqual(["❯   echo:jkl/kimi-k2  echo"]);
         await t.type("zz");
         expect(options(t)).toEqual(["  no matches"]);
         await t.press({ name: "enter" });
         expect(composer(t)).toContain("/ jkzz");
         await t.press({ name: "backspace" }, { name: "backspace" }, { name: "enter" });
-        expect(await t.shows("model jkl/kimi-k2")).toContain("model jkl/kimi-k2");
+        expect(await t.shows("model echo:jkl/kimi-k2")).toContain("model echo:jkl/kimi-k2");
         expect(composer(t)).toContain("› ");
         expect(composer(t)).not.toContain("/ jk");
-        expect(t.header()).toContain("openrouter:work · jkl/kimi-k2");
+        expect(t.header()).toContain("echo:work · echo:jkl/kimi-k2");
         t.app.stop();
       } finally {
-        mock.mockRestore();
-        rmSync(join(paths.runtime, "auth", "api-keys", "openrouter"), { recursive: true, force: true });
-        await saveConfig({ openrouterAccount: "" });
+        await server.stop();
+        rmSync(join(paths.runtime, "auth", "api-keys", "echo"), { recursive: true, force: true });
+        await saveConfig({ providerAccounts: { echo: "" } });
       }
     });
 
@@ -780,7 +837,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.press({ name: "escape" });
       await t.type("/pin first");
       await t.press({ name: "enter" });
-      await t.press({ name: "a", ctrl: true }, { name: "tab" });
+      await t.press({ name: "a", ctrl: true }, { name: "char", text: "4" });
       expect(await t.shows("[Pins]")).toContain("first");
       await t.press({ name: "char", text: "b" });
       const shown = await t.shows("who pinned p1?");
@@ -812,7 +869,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await Bun.sleep(50);
       await t.press({ name: "escape" });
       for (const text of ["/pin first", "/pin second"]) { await t.type(text); await t.press({ name: "enter" }); }
-      await t.press({ name: "a", ctrl: true }, { name: "tab" });
+      await t.press({ name: "a", ctrl: true }, { name: "char", text: "4" });
       expect(await t.shows("[Pins]")).toContain("second");
       await t.press({ name: "char", text: "a" });
       expect(await t.shows("Archived (1)")).toContain("▸ Archived (1)");
@@ -965,14 +1022,14 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       a.stop();
     });
 
-    test("a new chat offers New bubble (created at once, named after the folder, shown in the top bar), this folder's bubbles, and No bubble (which memory cannot undo)", async () => {
+    test("a new chat offers misc first and selected (Enter takes it, one misc bubble for every such chat), then New bubble (created at once, named after the folder, shown in the top bar) and this folder's bubbles", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-newbubble-"));
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }),
         copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
       await a.start();
-      expect(await t.shows("bubble for this chat")).toContain("No bubble (no shared memory)");
-      await t.press({ name: "enter" });
+      expect(await t.shows("bubble for this chat")).toContain("misc (no project)");
+      await t.press({ name: "down" }, { name: "enter" });
       expect(t.text()).toContain(`name the new bubble: ${basename(dir)}`);
       await t.press({ name: "enter" });
       await Bun.sleep(50);
@@ -986,15 +1043,24 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
 
       await t.press({ name: "n", ctrl: true });
       expect(await t.shows("bubble for the new chat")).toContain(basename(dir));
-      await t.press({ name: "down" }, { name: "down" }, { name: "enter" });
+      await t.press({ name: "enter" });
       await Bun.sleep(50);
       const none = await readConversation(a.conversationId());
-      expect(none?.noBubble).toBe(true);
-      expect(none?.bubble).toBeNull();
+      expect(none?.noBubble).toBe(false);
+      const misc = none === null || none.bubble === null ? null : await readBubble(none.bubble);
+      expect(misc?.name).toBe("misc");
       await a.refresh();
-      expect(header()).toBe("no bubble");
+      expect(header()).toBe("bubble misc");
       const ensured = await ensureBubble(a.conversationId());
-      expect(ensured.ok ? "" : ensured.error).toContain("this chat has no bubble");
+      expect(ensured.ok ? ensured.data.id : ensured.error).toBe(misc?.id ?? "");
+
+      await t.press({ name: "n", ctrl: true });
+      expect(await t.shows("bubble for the new chat")).not.toContain("misc ·");
+      await t.press({ name: "enter" });
+      await Bun.sleep(50);
+      const again = await readConversation(a.conversationId());
+      expect(again?.id).not.toBe(none?.id);
+      expect(again?.bubble).toBe(misc?.id ?? "");
       a.stop();
     });
 
@@ -1093,6 +1159,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const target = await createConversation(dir, "target");
       await Bun.sleep(5);
       await createConversation(dir, "here");
+      process.env.ORCA_SELF = JSON.stringify(["orca"]);
       const tabs: { argv: string[]; directory: string }[] = [];
       let opens = true;
       const t = await app(dir, 0, async (argv, directory) => { tabs.push({ argv, directory }); return opens ? { ok: true, data: "opened in a new tmux window" } : { ok: false, error: "no tabs here" }; });
@@ -1182,6 +1249,8 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.press({ name: "escape" });
       const after = t.screen();
       expect(after?.kind === "chat" ? Bun.stripANSI(after.footer.join("\n")) : "").toContain("0 plugins · Ctrl+P");
+      const shared = (await readConversation(t.app.conversationId()))?.bubble ?? null;
+      if (shared !== null) await setBubblePlugin(shared, "example", null);
       await saveConfig({ plugins: [] });
       t.app.stop();
     });
@@ -1297,6 +1366,8 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const stuck = await createConversation(dir, "stuck");
       await Bun.sleep(5);
       const kept = await createConversation(dir, "kept");
+      const own = await createBubble(stuck.id, "stuck-bubble");
+      if (own.ok) await joinBubble(kept.id, own.data.id);
       const locked = join(paths.logs(stuck.id), "locked");
       mkdirSync(locked, { recursive: true });
       writeFileSync(join(locked, "agent.log"), "still open");
@@ -1319,6 +1390,114 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       process.stdout.write = (): boolean => true;
       try { expect(await main(["delete", "--conversation", stuck.id])).toBe(0); } finally { process.stdout.write = write; }
       expect(existsSync(paths.conversation(stuck.id))).toBe(false);
+      t.app.stop();
+    }, 30_000);
+
+    async function askInBubbles(t: Awaited<ReturnType<typeof app>>, chat: { id: string }, bubble: { id: string; name: string }): Promise<void> {
+      await selectInBubbles(t, chat);
+      const row = (): number => t.app["page"]?.rows.findIndex(shown => shown.id === `bubble:${bubble.id}`) ?? -1;
+      for (let steps = 0; steps < 50 && t.app["page"]?.index !== row(); steps++) await t.press({ name: "up" });
+      await t.press({ name: "char", text: "d" });
+      expect(await t.shows(`Delete bubble ${bubble.name}?`, 5000)).toContain(`Delete bubble ${bubble.name}?`);
+    }
+
+    async function sharedBubble(name: string, chats: { id: string }[]): Promise<{ id: string; name: string }> {
+      const [first, ...rest] = chats;
+      const made = await createBubble(first?.id ?? "", name);
+      if (!made.ok) throw new Error(made.error);
+      for (const chat of rest) expect((await joinBubble(chat.id, made.data.id)).ok).toBe(true);
+      return made.data;
+    }
+
+    test("d on a bubble asks first: d again, Enter, Escape and n delete nothing; y deletes it with the open chat and lands on the folder's next orc, also for a second TUI showing one of its chats", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-bubble-"));
+      const outside = await createConversation(dir, "outside");
+      await sharedBubble("other-bubble", [outside]);
+      const second = await createConversation(dir, "second");
+      const elsewhere = await app(dir);
+      expect(elsewhere.app.conversationId()).toBe(second.id);
+      await Bun.sleep(5);
+      const open = await createConversation(dir, "open-one");
+      const bubble = await sharedBubble("doomed-bubble", [open, second]);
+      const t = await app(dir);
+      expect(t.app.conversationId()).toBe(open.id);
+      const all = (): boolean[] => [paths.bubble(bubble.id), paths.conversation(open.id), paths.conversation(second.id)].map(path => existsSync(path));
+
+      for (const key of [{ name: "enter" }, { name: "escape" }, { name: "char", text: "n" }]) {
+        await askInBubbles(t, open, bubble);
+        expect(t.text()).toMatch(/2 chats with transcripts and data: (open-one, second|second, open-one)/);
+        await t.press({ name: "char", text: "d" }, { name: "char", text: "d" });
+        expect(t.text()).toContain("Delete bubble doomed-bubble?");
+        await t.press(key);
+        expect(await until(() => !t.text().includes("Delete bubble doomed-bubble?"))).toBe(true);
+        await t.press({ name: "escape" });
+        expect(all()).toEqual([true, true, true]);
+      }
+
+      await askInBubbles(t, open, bubble);
+      await t.press({ name: "char", text: "y" });
+      expect(await t.shows("deleted bubble doomed-bubble and 2 chats", 10_000)).toContain("deleted bubble doomed-bubble and 2 chats");
+      expect(all()).toEqual([false, false, false]);
+      expect(await until(() => t.app.conversationId() === outside.id)).toBe(true);
+      expect(await until(() => t.text().includes("other-bubble") && !/─ (open-one|second)/.test(t.text()))).toBe(true);
+      expect((await readConversation(outside.id))?.bubble).not.toBeNull();
+
+      await elsewhere.type("anyone");
+      await elsewhere.press({ name: "enter" });
+      await elsewhere.app.refresh();
+      expect(all()).toEqual([false, false, false]);
+      elsewhere.app.stop();
+      t.app.stop();
+    }, 60_000);
+
+    test("a chat that joins the bubble while the question is open is not deleted by the y: the question comes back with it listed; misc is refused", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-joined-"));
+      const loose = await createConversation(dir, "in-misc");
+      const misc = await joinMisc(loose.id);
+      const late = await createConversation(dir, "latecomer");
+      await Bun.sleep(5);
+      const first = await createConversation(dir, "first-one");
+      const bubble = await sharedBubble("joined-bubble", [first]);
+      const t = await app(dir);
+      await askInBubbles(t, first, bubble);
+      expect((await joinBubble(late.id, bubble.id)).ok).toBe(true);
+      await t.press({ name: "char", text: "y" });
+      expect(await t.shows("its chats changed since you were asked", 5000)).toMatch(/2 chats with transcripts and data: .*latecomer/);
+      await t.press({ name: "enter" });
+      expect([first.id, late.id].map(id => existsSync(paths.meta(id)))).toEqual([true, true]);
+      expect((await readConversation(late.id))?.bubble).toBe(bubble.id);
+
+      await t.press({ name: "escape" });
+      await selectInBubbles(t, loose);
+      const row = t.app["page"]?.rows.findIndex(shown => shown.id === `bubble:${misc.ok ? misc.data.id : ""}`) ?? -1;
+      for (let steps = 0; steps < 50 && t.app["page"]?.index !== row; steps++) await t.press({ name: "up" });
+      await t.press({ name: "char", text: "d" });
+      expect(await t.shows("misc can't be deleted", 5000)).toContain("misc can't be deleted: chats without a project live there");
+      expect(existsSync(paths.meta(loose.id))).toBe(true);
+      t.app.stop();
+    }, 60_000);
+
+    test("the built-in pages come first, then a | and the plugins' pages; keys, digits, chords and opening by id follow that order and never stop on the |", async () => {
+      registerBuiltins([EXAMPLE]);
+      await saveConfig({ plugins: ["example"] });
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-order-")));
+      const head = (): string => (t.text().split("\n")[0] ?? "").replace(/\s+\d+ of \d+$/, "").trimEnd();
+      const shown = async (tab: string): Promise<string> => { await t.shows(`[${tab}]`); return head(); };
+      await t.press({ name: "p", ctrl: true });
+      expect(await shown("Plugins")).toBe("Agents   Bubbles   [Plugins]  |  Pins");
+      const steps: [Key, string][] = [[{ name: "tab" }, "Pins"], [{ name: "tab" }, "Agents"], [{ name: "right" }, "Bubbles"], [{ name: "left" }, "Agents"], [{ name: "left" }, "Pins"],
+        [{ name: "char", text: "2" }, "Bubbles"], [{ name: "char", text: "4" }, "Pins"], [{ name: "char", text: "5" }, "Pins"], [{ name: "char", text: "3" }, "Plugins"]];
+      for (const [key, tab] of steps) {
+        await t.press(key);
+        expect(await shown(tab)).toContain(`[${tab}]`);
+      }
+      await t.press({ name: "escape" });
+      for (const [tab, title] of [["bubbles", "Bubbles"], [t.app["tabs"]().find(x => x.plugin !== null)?.id ?? "", "Pins"]] as const) {
+        await t.act({ kind: "open", tab, index: 0 });
+        expect(await shown(title)).toContain(`[${title}]`);
+      }
+      await saveConfig({ plugins: [] });
+      registerBuiltins([]);
       t.app.stop();
     }, 30_000);
 
@@ -1469,6 +1648,31 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(starts.length - 1).toBe(2);
       expect(t.text()).not.toContain("the runner is broken");
       for (const start of starts) start.resolve({ ok: true, data: 0 });
+      a.stop();
+    });
+
+    test("a refused daemon start is shown once and tried again after 30 s, not every slow poll", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-refused-"));
+      const c = await createConversation(dir, null);
+      const clock = { now: 0 }, asked = { times: 0, refused: false };
+      const t = fakeTerminal();
+      const a = new App({ terminal: t.terminal, directory: dir, now: () => clock.now, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async () => ({ ok: true, data: null }),
+        pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB,
+        ensureDaemon: async () => { asked.times++; return asked.refused ? refuse("8 deep") : { ok: true, data: 0 }; } });
+      const slowPolls = async (periods: number): Promise<void> => { for (let n = 0; n < periods; n++) { clock.now += 2001; await a.poll(); await Bun.sleep(5); } };
+      await a.start();
+      for (let waited = 0; waited < 2000 && asked.times === 0; waited += 10) await Bun.sleep(10);
+      asked.times = 0;
+      asked.refused = true;
+      await say(c.id, "anyone there", [], "steer");
+      await slowPolls(10);
+      expect(asked.times).toBe(1);
+      expect(t.text()).toContain("8 deep");
+      await t.press({ name: "o", ctrl: true });
+      expect(await t.shows("no code block")).not.toContain("8 deep");
+      await slowPolls(10);
+      expect(asked.times).toBe(2);
+      expect(t.text()).not.toContain("8 deep");
       a.stop();
     });
 
@@ -1708,7 +1912,7 @@ describe("the picker", () => {
 
     test("the work page shows the picker in its detail pane in place of the details", () => {
       const pick = pickStart("answer q-1: which db?", ["postgres", "sqlite"], { current: 1, digits: true });
-      const rows = plain(renderWork({ tabs: [{ id: "questions", title: "Questions", count: 1 }], active: 0, rows: [{ id: "q-1", name: "which db?", status: "open", info: "", tone: "normal" }],
+      const rows = plain(renderWork({ tabs: [{ id: "questions", title: "Questions", count: 1, native: false }], active: 0, rows: [{ id: "q-1", name: "which db?", status: "open", info: "", tone: "normal" }],
         index: 0, top: 0, pick, details: [{ title: "Question", lines: ["hidden while picking"] }], detailTop: 0, status: pickHint(pick), error: null }, 70, 16));
       const at = rows.findIndex(r => r === "answer q-1: which db?");
       expect(at).toBeGreaterThan(0);
@@ -1727,13 +1931,26 @@ describe("the picker", () => {
   });
 });
 
+describe("the pages' tab line", () => {
+  const line = (titles: string[], cols: number): string => Bun.stripANSI(renderWork({ tabs: titles.map(title => ({ id: title, title, count: null, native: ["Agents", "Bubbles", "Plugins"].includes(title) })), active: 1,
+    rows: [], index: 0, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, cols, 24)[0] ?? "").trimEnd();
+  test("a | parts built-in pages from plugin pages only when there are some, and a narrow line is cut", () => {
+    const native = ["Agents", "Bubbles", "Plugins"], cases: [string[], number, string][] = [
+      [native, 80, "Agents   [Bubbles]   Plugins"],
+      [[...native, "PRs", "Processes"], 80, "Agents   [Bubbles]   Plugins  |  PRs   Processes"],
+      [[...native, "PRs", "Processes"], 38, "Agents   [Bubbles]   Plugins  |  PRs …"],
+    ];
+    for (const [titles, cols, wanted] of cases) expect(line(titles, cols)).toBe(wanted);
+  });
+});
+
 describe("the agents list", () => {
   const run = (agent: string, patch: Partial<RunRecord>): RunRecord => ({ ...newRun({ conversation: "c", agent, role: "worker", bundle: "worker", branch: agent, runner: "plain" }), state: "exited", ...patch });
   const clock = (now: string, minutes: number): Clock => ({ now: Date.parse(now), offset: () => minutes });
   const names = (rows: Row[]): string[] => rows.map(row => row.name);
   const listed = (runs: RunRecord[], logs: Record<string, number> = {}): AgentRun[] => runs.map(record => ({ run: record, running: record.agent.startsWith("live"), logAt: logs[record.agent] ?? null }));
   const row = (name: string): Row => ({ id: name, name, status: "exited", info: "", tone: "dim" });
-  const table = (rows: Row[], index: number, top: number, cols = 80, height = 24): string[] => renderWork({ tabs: [{ id: "agents", title: "Agents", count: null }], active: 0, rows, index, top, pick: null,
+  const table = (rows: Row[], index: number, top: number, cols = 80, height = 24): string[] => renderWork({ tabs: [{ id: "agents", title: "Agents", count: null, native: true }], active: 0, rows, index, top, pick: null,
     details: [{ title: "Log", lines: Array.from({ length: 40 }, (_, i) => `line ${i}`) }], detailTop: 0, status: "status", error: null }, cols, height).map(line => Bun.stripANSI(line).slice(0, 16).trim());
   const info = (rows: Row[], id: string): string => rows.find(row => row.id === id)?.info ?? "";
 
@@ -1776,7 +1993,7 @@ describe("the agents list", () => {
     expect(rows.map(row => isHeading(row) ? `[${row.name}]` : row.name)).toEqual(["[Active]", "live-one", "[Today]", "first", "second"]);
     expect([stepRow(rows, 1, 1), stepRow(rows, 3, -1), stepRow(rows, 1, -1), stepRow(rows, 4, 1)]).toEqual([3, 1, 1, 4]);
     expect([settleRow(rows, 0), settleRow(rows, 2), settleRow(rows, 9), settleRow(rows.slice(0, 1), 0), settleRow([], 0)]).toEqual([1, 3, 4, 0, 0]);
-    const shown = renderWork({ tabs: [{ id: "agents", title: "Agents", count: null }], active: 0, rows, index: 3, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, 80, 30).map(row => Bun.stripANSI(row));
+    const shown = renderWork({ tabs: [{ id: "agents", title: "Agents", count: null, native: true }], active: 0, rows, index: 3, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, 80, 30).map(row => Bun.stripANSI(row));
     expect(shown[0]).toContain("2 of 3");
     expect(shown.slice(3, 8).map(row => row.slice(0, 12).trim())).toEqual(["Active", "live-one", "Today", "› first", "second"]);
   });

@@ -1,6 +1,5 @@
 
 import type { ContentBlock, MessageParam, Tool as ApiTool } from "@anthropic-ai/sdk/resources/messages";
-import type { ProviderName } from "./auth";
 import type { RequestSettings } from "./model";
 import type { SearchRequest, SearchResult } from "./search";
 
@@ -12,8 +11,10 @@ export type Turn = {
   completion?: string;
 };
 
+export type ReplyFormat = { name: string; schema: Record<string, unknown> | null };
+
 export type CompleteRequest = {
-  trace?: { project?: string; agent?: string; run?: string; purpose?: string };
+  trace?: { purpose: string; spanId: string | null };
   cacheScope?: string;
   signal?: AbortSignal;
   settings?: RequestSettings | undefined;
@@ -22,14 +23,37 @@ export type CompleteRequest = {
   messages: MessageParam[];
   tools: ApiTool[];
   maxTokens: number;
+  format?: ReplyFormat | null;
   onText: (delta: string) => void;
   onNotice?: (text: string) => void;
 };
 
 export type Provider = {
-  name: ProviderName;
+  name: string;
   account?: string;
   complete(req: CompleteRequest): Promise<Turn>;
   search?(req: SearchRequest): Promise<SearchResult>;
   models(): Promise<string[]>;
+};
+
+export type RetryEvent = { reason: "http" | "transport"; attempt: number; nextRetryAt: number };
+
+export type ProviderRequest = {
+  model: string;
+  profile: string;
+  system: string | null;
+  messages: MessageParam[];
+  tools: ApiTool[];
+  maxTokens: number;
+  format: ReplyFormat | null;
+  settings: RequestSettings | null;
+  cacheScope: string | null;
+  signal: AbortSignal;
+};
+
+export type ProviderStream = {
+  text: (delta: string) => void;
+  token: () => void;
+  notice: (text: string) => void;
+  retry: (event: RetryEvent) => void;
 };

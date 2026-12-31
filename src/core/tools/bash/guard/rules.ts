@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
+import { ripgrepAvailable } from "../ripgrep";
 import { SECRET_REASON, SECRET_SUGGESTION, secretPath } from "./secret";
 import { expandPath, parseArgs, quote, SHELLS, type Args, type ShellCommand } from "./shell";
 
@@ -41,7 +42,7 @@ const GREP_LONG = ["regexp", "file", "max-count", "after-context", "before-conte
 const grepArgs = (command: ShellCommand): Args => parseArgs(command.args, GREP_TAKES, GREP_LONG);
 const RG_FLAGS: Record<string, string> = { i: "-i", l: "-l", w: "-w", F: "-F", v: "-v", c: "-c", o: "-o", x: "-x", H: "-H", h: "-I", L: "--files-without-match", s: "-s", a: "-a" };
 
-function ripgrep(command: ShellCommand): string {
+export function ripgrep(command: ShellCommand, available: boolean): string {
   const args = grepArgs(command);
   const flags = ["-n", ...Object.entries(RG_FLAGS).filter(([letter]) => args.short.has(letter)).map(([, flag]) => flag)];
   if (args.long.has("ignore-case")) flags.push("-i");
@@ -55,7 +56,8 @@ function ripgrep(command: ShellCommand): string {
   const shown = patterns.map(p => quote(extended ? p : p.replaceAll("\\|", "|")));
   const pattern = shown.length === 1 ? shown : shown.map(p => `-e ${p}`);
   const built = ["rg", ...flags, ...globs, ...pattern, ...paths.map(quote)].join(" ");
-  return `${built} (or git grep ${[...flags, ...pattern].join(" ")})`;
+  const git = `git grep ${[...flags, ...pattern, ...(paths.length > 0 ? ["--", ...paths.map(quote)] : [])].join(" ")}`;
+  return available ? `${built} (or ${git})` : `${git} (rg is not installed)`;
 }
 
 const EDITORS = new Set(["vim", "vi", "nvim", "nano", "emacs", "less", "more", "top", "htop"]);
@@ -220,7 +222,7 @@ export const GUARD: GuardRule[] = [
     id: "recursive-grep", group: "efficiency",
     test: call => { const c = program(call, ["grep", "egrep", "fgrep", "rgrep"]); return c !== null && (c.program === "rgrep" || has(grepArgs(c), "rR", ["recursive", "dereference-recursive"]) || (grepArgs(c).long.get("directories") ?? grepArgs(c).short.get("d") ?? []).includes("recurse")); },
     reason: "recursive grep walks node_modules, build output and .git, and can take minutes",
-    suggest: call => call.command === null ? "rg -n '<pattern>'" : ripgrep(call.command),
+    suggest: call => call.command === null ? (ripgrepAvailable() ? "rg -n '<pattern>'" : "git grep -n '<pattern>'") : ripgrep(call.command, ripgrepAvailable()),
   },
   {
     id: "interactive", group: "efficiency",

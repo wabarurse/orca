@@ -1,10 +1,24 @@
-import { chmod, link, lstat, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { errorCode, fail, ok, paths, type Result } from "../../config";
 import { withStorageLock } from "../lock";
 import { contents, MAX_FILE, revision } from "./contents";
 
 export type Change = { text: string; report: Record<string, unknown> };
+
+async function publish(path: string, next: string, replacing: { seen: string } | null): Promise<Result<null>> {
+  if (replacing === null) await mkdir(dirname(path), { recursive: true });
+  const staged = join(dirname(path), `.orca-write-${crypto.randomUUID()}`);
+  try {
+    await writeFile(staged, next, { flag: "wx", mode: 0o600 });
+    if (replacing === null) { await link(staged, path); return ok(null); }
+    const s = await lstat(path);
+    if (!s.isFile() || s.isSymbolicLink() || revision(await readFile(path)) !== replacing.seen) return fail("file changed during edit; no changes applied");
+    await chmod(staged, s.mode & 0o777);
+    await rename(staged, path);
+    return ok(null);
+  } finally { await unlink(staged).catch(() => {}); }
+}
 
 export async function mutate(path: string, expected: unknown, transform: (old: string) => Result<Change>, create: boolean): Promise<Result<string>> {
   const lock = join(paths.runtime, "file-locks", revision(path));
@@ -19,16 +33,8 @@ export async function mutate(path: string, expected: unknown, transform: (old: s
     if (!change.ok) return change;
     const { text: next, report } = change.data;
     if (Buffer.byteLength(next) > MAX_FILE) return fail("write exceeds 2 MiB");
-    const staged = join(dirname(path), `.orca-write-${crypto.randomUUID()}`);
-    try {
-      await writeFile(staged, next, { flag: "wx", mode: 0o600 });
-      if (old !== null) {
-        const s = await lstat(path);
-        if (!s.isFile() || s.isSymbolicLink() || revision(await readFile(path)) !== seen) return fail("file changed during edit; no changes applied");
-        await chmod(staged, s.mode & 0o777);
-        await rename(staged, path);
-      } else await link(staged, path);
-    } finally { await unlink(staged).catch(() => {}); }
+    const published = await publish(path, next, old === null ? null : { seen: seen ?? "" });
+    if (!published.ok) return published;
     return ok(JSON.stringify({ path, revision: revision(next), bytes: Buffer.byteLength(next), previous_revision: seen, ...report }));
   });
 }

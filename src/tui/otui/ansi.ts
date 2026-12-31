@@ -1,4 +1,5 @@
 import { RGBA, StyledText, TextAttributes, type TextChunk } from "@opentui/core";
+import { OPENABLE } from "../components/links";
 
 type Style = { fg: RGBA | null; bg: RGBA | null; attributes: number; link: string | null };
 
@@ -68,7 +69,7 @@ export function rowChunks(row: string): TextChunk[] {
     from = match.index + match[0].length;
     const sgr = match[1], link = match[2];
     if (sgr !== undefined) style = applySgr(style, sgr);
-    else if (link !== undefined) style = { ...style, link: link === "" ? null : link };
+    else if (link !== undefined) style = { ...style, link: OPENABLE.test(link) || /^file:/i.test(link) ? link : null };
   }
   emit(row.slice(from));
   return chunks;

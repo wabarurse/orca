@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, type Stats } from "node:fs";
-import { lstat, readdir, readlink, realpath } from "node:fs/promises";
+import { lstat, readdir, readFile, readlink, realpath } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { asRecord, errorMessage, fail, loadConfig, ok, paths, type Result } from "../../config";
 import { RESERVED_DATA } from "../bubbles";
@@ -47,12 +47,19 @@ export function builtinPlugins(): BuiltinPlugin[] { return builtins; }
 
 const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 
-async function hashLeaf(hash: ReturnType<typeof createHash>, dir: string, path: string, info: Stats): Promise<void> {
+type Keep = ((path: string, bytes: Uint8Array) => void) | null;
+
+async function hashLeaf(hash: ReturnType<typeof createHash>, dir: string, path: string, info: Stats, keep: Keep): Promise<void> {
   const name = relative(dir, path);
   if (info.isSymbolicLink()) hash.update(name).update("\0link:").update(await readlink(path)).update("\0");
   if (!info.isFile()) return;
   hash.update(name).update("\0");
-  for await (const chunk of createReadStream(path)) hash.update(typeof chunk === "string" ? chunk : new Uint8Array(chunk));
+  if (keep === null) for await (const chunk of createReadStream(path)) hash.update(typeof chunk === "string" ? chunk : new Uint8Array(chunk));
+  else {
+    const bytes = new Uint8Array(await readFile(path));
+    hash.update(bytes);
+    keep(path, bytes);
+  }
   hash.update("\0");
 }
 
@@ -64,23 +71,35 @@ export async function withPluginHashMemo<T>(work: () => Promise<T>): Promise<T> 
   try { return await work(); } finally { hashMemo = outer; }
 }
 
-export async function pluginHash(dir: string): Promise<string> {
-  const memo = hashMemo;
-  const known = memo?.get(dir);
-  if (known !== undefined) return known;
+async function digestFolder(dir: string, keep: Keep): Promise<string> {
   const hash = createHash("sha256");
   const walk = async (folder: string): Promise<void> => {
     for (const name of (await readdir(folder).catch((): string[] => [])).sort()) {
       if (name === "node_modules" || name.startsWith(".")) continue;
       const path = join(folder, name), info = await lstat(path);
       if (info.isDirectory()) await walk(path);
-      else await hashLeaf(hash, dir, path, info);
+      else await hashLeaf(hash, dir, path, info, keep);
     }
   };
   await walk(dir);
-  const digest = hash.digest("hex").slice(0, 16);
+  return hash.digest("hex").slice(0, 16);
+}
+
+export async function pluginHash(dir: string): Promise<string> {
+  const memo = hashMemo;
+  const known = memo?.get(dir);
+  if (known !== undefined) return known;
+  const digest = await digestFolder(dir, null);
   memo?.set(dir, digest);
   return digest;
+}
+
+export type PluginSnapshot = { hash: string; files: Map<string, Uint8Array> };
+
+export async function pluginSnapshot(dir: string): Promise<PluginSnapshot> {
+  const files = new Map<string, Uint8Array>();
+  const hash = await digestFolder(dir, (path, bytes) => { files.set(path, bytes); });
+  return { hash, files };
 }
 
 const isFn = (value: unknown): boolean => typeof value === "function";
@@ -226,7 +245,11 @@ export async function pluginRoots(directory: string | null, trusted: boolean): P
 }
 
 export async function approvalProblem(name: string, dir: string, approved: string[]): Promise<string | null> {
-  if (approved.includes(`${name}@${await pluginHash(dir)}`)) return null;
+  return approvalOf(name, await pluginHash(dir), approved);
+}
+
+export function approvalOf(name: string, hash: string, approved: string[]): string | null {
+  if (approved.includes(`${name}@${hash}`)) return null;
   const changed = approved.some(pin => pin.startsWith(`${name}@`));
   return changed ? `not approved (changed): run orca plugin update ${name}` : `not approved (new): run orca plugin enable ${name}`;
 }

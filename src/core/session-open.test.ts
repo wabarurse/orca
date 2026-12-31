@@ -18,7 +18,7 @@ describe("opening a session", () => {
     const opened = await openSession({
       conversation: conversation.id, agent: "orchestrator", bundle: "orchestrator", branch: null, cwd: "/tmp", fresh: false, requireInput: false,
       emit: () => {}, signal: new AbortController().signal, runtime: runtimeFor(conversation.id, "orchestrator", async () => true), compactRequested: () => false,
-      model: null, effort: null, keep: null,
+      model: null, effort: null, keep: null, trace: null,
       resolve: async () => {
         seen.calls++;
         seen.hostServing ??= existsSync(socketPathFile(conversation.id));

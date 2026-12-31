@@ -3,24 +3,31 @@ import { mkdir } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { join } from "node:path";
 import { z } from "zod";
-import { BUILD_ID, errorMessage, fail, ok, parseJson, paths, type Result } from "../../config";
+import { BUILD_ID, errorMessage, fail, loadConfig, ok, parseJson, paths, type Result } from "../../config";
 import { lockHeld, lockOwner, ownerAlive, pidAlive, tryStorageLock } from "../lock";
 import { builtinPlugins, forgetPluginModules } from "../plugins/loader";
-import { selfCommand } from "../runner/runtime";
+import { claimStart } from "../guard/gate";
+import { launchedAs, launchFailed } from "../guard/registry";
+import { CHAIN_ENV, nextChain } from "../runner/chain";
+import { wasRefused } from "../runner/refusal";
+import { selfCommand } from "../runner/self";
 import { HostMessage, type UiAsk } from "./protocol";
 import { bindHost, HelloRecord, STARTED, type PluginHost, type Serving } from "./server";
 import { hostLock, socketFile, socketPathFile, startingLock } from "./where";
 
 export type Frontend = (ask: UiAsk) => Promise<unknown>;
-export type CallOptions = { frontend: Frontend | null; signal: AbortSignal | null; repeat: boolean };
-const NO_OPTIONS: CallOptions = { frontend: null, signal: null, repeat: false };
+export type CallOptions = { frontend: Frontend | null; signal: AbortSignal | null; repeat: boolean; stream: ((data: unknown) => void) | null };
+const NO_OPTIONS: CallOptions = { frontend: null, signal: null, repeat: false, stream: null };
 
-export const HOST_LIMITS = { pollMs: 10, startMs: 120_000, retryMs: 3000, quickMs: 45_000, slowMs: 120_000, stopMs: 2000, cancelMs: 3000, pulseMs: 5000, misses: 6 };
+export const HOST_LIMITS = { pollMs: 10, startMs: 120_000, retryMs: 3000, refusedMs: 30_000, quickMs: 45_000, slowMs: 120_000, stopMs: 2000, cancelMs: 3000, pulseMs: 5000, misses: 6 };
 
 const QUICK = ["hello", "registry", "hook", "status", "tab.rows", "tab.details", "memory", "runners", "reload", "stop"];
 const SLOW = ["drain", "lifecycle", "emit"];
 const REPEATABLE = ["hello", "registry", "status", "tab.rows", "tab.details", "memory", "runners"];
 const STOPPED = "plugin host stopped during the call (it crashed or reloaded); retry";
+const STALLED = "plugin host did not answer for";
+
+export const hostLost = (error: string): boolean => error === STOPPED || error.startsWith(STALLED);
 
 const limitOf = (method: string): number | null => QUICK.includes(method) ? HOST_LIMITS.quickMs : SLOW.includes(method) ? HOST_LIMITS.slowMs : null;
 const seconds = (ms: number): string => `${String(Math.round(ms / 100) / 10)} s`;
@@ -29,7 +36,7 @@ export function outdated(host: { build: string; started: number }, client: { bui
   return host.build !== client.build && host.started < client.started;
 }
 
-type Pending = { resolve: (result: Result<unknown>) => void; frontend: Frontend | null };
+type Pending = { resolve: (result: Result<unknown>) => void; frontend: Frontend | null; stream: ((data: unknown) => void) | null };
 
 class Connection {
   private readonly socket: Socket;
@@ -84,7 +91,7 @@ class Connection {
       this.missed = this.heard ? 0 : this.missed + 1;
       this.heard = false;
       if (this.missed < HOST_LIMITS.misses) { this.write({ kind: "call", id: 0, method: "ping", params: {} }); return; }
-      this.ending = `plugin host did not answer for ${seconds(HOST_LIMITS.misses * HOST_LIMITS.pulseMs)}; it was stopped, retry`;
+      this.ending = `${STALLED} ${seconds(HOST_LIMITS.misses * HOST_LIMITS.pulseMs)}; it was stopped, retry`;
       stall();
       this.socket.destroy();
     }, HOST_LIMITS.pulseMs);
@@ -95,6 +102,7 @@ class Connection {
     const parsed = raw.ok ? HostMessage.safeParse(raw.data) : null;
     if (parsed === null || !parsed.success) return;
     const message = parsed.data;
+    if (message.kind === "stream") { this.stream(message.of, message.data); return; }
     if (message.kind === "ui") {
       const frontend = this.pending.get(message.of)?.frontend ?? null;
       const answer = frontend === null ? Promise.resolve(null) : frontend(message.ask);
@@ -103,6 +111,12 @@ class Connection {
       return;
     }
     this.pending.get(message.id)?.resolve(message.ok ? ok(message.data) : fail(message.error));
+  }
+
+  private stream(of: number, data: unknown): void {
+    const stream = this.pending.get(of)?.stream ?? null;
+    if (stream === null) return;
+    try { stream(data); } catch { return; }
   }
 
   call(method: string, params: unknown, options: CallOptions, limitMs: number | null): Promise<Result<unknown>> {
@@ -126,7 +140,7 @@ class Connection {
       };
       if (limitMs !== null) timers.push(setTimeout(() => { this.write({ kind: "cancel", of: id }); settle(fail(`plugin host did not answer ${method} within ${seconds(limitMs)}`)); }, limitMs));
       signal?.addEventListener("abort", abort, { once: true });
-      this.pending.set(id, { resolve: settle, frontend: options.frontend });
+      this.pending.set(id, { resolve: settle, frontend: options.frontend, stream: options.stream });
       this.write({ kind: "call", id, method, params: json.data });
       if (signal !== null && signal.aborted) abort();
       this.watch();
@@ -235,17 +249,25 @@ async function stopInProcess(conversation: string): Promise<void> {
   await started.data.release();
 }
 
-function spawnHost(conversation: string): Result<{ exited: () => boolean; refused: () => boolean }> {
+async function spawnHost(conversation: string): Promise<Result<{ exited: () => boolean; refused: () => boolean }>> {
+  const self = selfCommand();
+  if (!self.ok) return self;
+  const chain = nextChain(process.env[CHAIN_ENV], (await loadConfig()).maxLaunchDepth, Date.now());
+  if (!chain.ok) return chain;
+  const claimed = await claimStart("host");
+  if (!claimed.ok) return claimed;
   try {
     mkdirSync(paths.logs(conversation), { recursive: true, mode: 0o700 });
     const fd = openSync(join(paths.logs(conversation), "host.log"), "a");
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !["ORCA_AGENT", "ORCA_DATA", "ORCA_ARTIFACTS"].includes(key)) env[key] = value;
-    const proc = Bun.spawn([...selfCommand(), "host", "--conversation", conversation], { cwd: paths.root, env, stdin: "ignore", stdout: fd, stderr: fd, detached: true });
+    Object.assign(env, claimed.data.env, { [CHAIN_ENV]: chain.data });
+    const proc = Bun.spawn([...self.data, "host", "--conversation", conversation], { cwd: paths.root, env, stdin: "ignore", stdout: fd, stderr: fd, detached: true });
+    launchedAs(claimed.data.id, proc.pid);
     proc.unref();
     closeSync(fd);
     return ok({ exited: () => proc.exitCode !== null || proc.signalCode !== null, refused: () => proc.exitCode === HOST_TAKEN });
-  } catch (error) { return fail(errorMessage(error)); }
+  } catch (error) { launchFailed(claimed.data.id); return fail(errorMessage(error)); }
 }
 
 export async function ensureHost(conversation: string): Promise<Result<string>> {
@@ -257,7 +279,7 @@ export async function ensureHost(conversation: string): Promise<Result<string>> 
   if (ready !== null) return ok(ready);
   const key = keyOf(conversation);
   const recent = failures.get(key);
-  if (recent !== undefined && Date.now() - recent.at < HOST_LIMITS.retryMs) return fail(recent.error);
+  if (recent !== undefined && Date.now() - recent.at < (wasRefused(recent.error) ? HOST_LIMITS.refusedMs : HOST_LIMITS.retryMs)) return fail(recent.error);
   if (!await Bun.file(paths.meta(conversation)).exists()) return fail(`plugin host unavailable: no conversation ${conversation}`);
   await mkdir(paths.host(conversation), { recursive: true, mode: 0o700 });
   const release = await tryStorageLock(startingLock(conversation), conversation);
@@ -274,7 +296,7 @@ async function startHost(conversation: string): Promise<Result<string>> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const late = await hostReady(conversation);
     if (late !== null) return ok(late);
-    const spawned = spawnHost(conversation);
+    const spawned = await spawnHost(conversation);
     if (!spawned.ok) return fail(`plugin host unavailable: ${spawned.error}`);
     for (;;) {
       const path = await hostReady(conversation);

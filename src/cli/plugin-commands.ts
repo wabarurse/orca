@@ -28,6 +28,7 @@ export async function runCliPluginCommand(conversation: string, plugin: string, 
       case "note": out(`${request.text}\n`); return null;
       case "say": out(`${request.text}\n`); return null;
       case "open": out(`open ${request.path}\n`); return null;
+      case "browse": out(`open ${request.url}\n`); return null;
       case "attach": out(request.attach.kind === "shown" ? `${request.attach.note}\n` : `attach with: ${request.attach.argv.join(" ")}\n`); return null;
       case "confirm": return yes ? true : tty ? ask(request.question) : false;
       case "input": return tty ? line(`${request.prompt} `) : null;

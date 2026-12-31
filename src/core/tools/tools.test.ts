@@ -8,7 +8,8 @@ import { tempHome } from "../../test/home";
 import { noLinks } from "../plugins/testing";
 import { bash } from "./bash/bash";
 import { refusal } from "./bash/guard/guard";
-import type { GuardRule } from "./bash/guard/rules";
+import { ripgrep, type GuardRule } from "./bash/guard/rules";
+import { pathWithRipgrep, ripgrepAvailable } from "./bash/ripgrep";
 import { commands } from "./bash/guard/shell";
 import { HINT_LIMIT, hintFor, limitedHints } from "./bash/hints";
 import { readOnly } from "./bash/readonly";
@@ -17,15 +18,14 @@ import { SKILL_BYTES, skill } from "./skill";
 import type { AgentListing, ToolContext } from "./registry";
 import { inbox } from "./inbox";
 import { pending } from "../inbox";
-import { newRun, writeRun, type RunRecord } from "../runner/runs";
+import { forgetRun, newRun, writeRun, type RunRecord } from "../runner/runs";
 import { write } from "./write";
 import { behaviorTool } from "./behavior";
 import { memory } from "./memory";
 import { subagent } from "./subagent";
+import { createConversation, readConversation } from "../conversations";
+import { joinMisc, readBubble } from "../bubbles";
 import { paths } from "../../config";
-import { applyPlan, scanStorage } from "../clean";
-import { createConversation } from "../conversations";
-import { leaveBubbles } from "../bubbles";
 import { ensureBuiltinSkills } from "../builtin-skills";
 
 describe("the bash guard", () => {
@@ -128,6 +128,44 @@ describe("the bash guard", () => {
       expect(parsed[5]).toMatchObject({ cwd: join(root, "src"), inner: ["git"] });
       expect(commands("cat <<'EOF' > x\nrm -rf /\nEOF\necho done", root).map(c => c.program)).toEqual(["cat", "echo"]);
     });
+  });
+});
+
+describe("ripgrep", () => {
+  const home = tempHome("rg");
+  const ctx = (): ToolContext => ({ conversation: "c-00000000", agent: "worker", role: "worker", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
+    callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
+    runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks });
+
+  test("bash runs the bundled rg when none is on PATH", async () => {
+    const saved = process.env.PATH;
+    process.env.PATH = "/usr/bin:/bin";
+    try {
+      expect(await bash.run({ command: "rg --version | head -1" }, ctx())).toContain("ripgrep");
+    } finally { process.env.PATH = saved; }
+  });
+
+  test.each([
+    ["rg on PATH", true, false, "/fake/rg-dir", true],
+    ["only the bundled rg", false, true, "/fake/bin:<bundled>", true],
+    ["no rg anywhere", false, false, "/fake/bin", false],
+  ])("%s", (_name, onPath, bundled, expectedPath, available) => {
+    const root = mkdtempSync(join(tmpdir(), "orca-rg-"));
+    const bin = join(root, "bin"), rgDir = join(root, "rg-dir"), bundle = join(root, "bundle");
+    for (const dir of [bin, rgDir, bundle]) mkdirSync(dir);
+    if (onPath) writeFileSync(join(rgDir, "rg"), "");
+    if (bundled) writeFileSync(join(bundle, "rg"), "");
+    const path = onPath ? rgDir : bin;
+    expect(pathWithRipgrep(path, bundle).replace(root, "/fake").replace(bundle, "<bundled>")).toBe(expectedPath);
+    expect(ripgrepAvailable(path, bundle)).toBe(available);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("a refused recursive grep points to git grep when rg is not installed", () => {
+    const [command] = commands("grep -rn --include='*.ts' 'foo\\|bar' src", "/");
+    if (command === undefined) throw new Error("no command");
+    expect(ripgrep(command, true)).toBe("rg -n -g '*.ts' 'foo|bar' src (or git grep -n 'foo|bar' -- src)");
+    expect(ripgrep(command, false)).toBe("git grep -n 'foo|bar' -- src (rg is not installed)");
   });
 });
 
@@ -358,14 +396,16 @@ describe("the skill tool", () => {
 describe("the behavior tool", () => {
   const home = tempHome("behavior");
 
-  test("a chat without a bubble keeps no behavior lines and is pointed to orca prompt add", async () => {
+  test("a chat that chose no bubble keeps its behavior lines in the misc bubble", async () => {
     const chat = await createConversation(home.path(), "solo");
-    expect((await leaveBubbles(chat.id)).ok).toBe(true);
+    expect((await joinMisc(chat.id)).ok).toBe(true);
     const ctx: ToolContext = { conversation: chat.id, agent: "orchestrator", role: "orchestrator", branch: null, cwd: home.path(), data: home.path(), trusted: false, pluginSkills: [], guard: [],
       callId: "call", signal: new AbortController().signal, model: "fake-model", provider: fakeProvider([]), settings: null,
       runtime: { spawn: async () => { throw new Error("no spawn"); }, agents: async () => [], stop: async () => "", show: async () => "", confirm: async () => false }, links: noLinks };
-    await expect(behaviorTool.run({ action: "list" }, ctx)).rejects.toThrow("orca prompt add");
-    await expect(behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).rejects.toThrow("orca prompt add");
+    expect(await behaviorTool.run({ action: "save", key: "k", text: "a rule", confidence: "tentative" }, ctx)).toContain("saved behavior k");
+    const meta = await readConversation(chat.id);
+    expect((meta === null || meta.bubble === null ? null : await readBubble(meta.bubble))?.name).toBe("misc");
+    expect(await behaviorTool.run({ action: "list" }, ctx)).toContain("a rule");
   });
 });
 
@@ -498,11 +538,12 @@ describe("the inbox tool", () => {
       expect(await send(chat.id, `worker-${branch}`)).toEqual({ result: queuedFor(branch, `no live process, last state ${state}`), queued: ["worker-sender: are you there"] });
   });
 
-  test("a message to an ended agent is still queued after orca clean ran", async () => {
+  test("a message to an agent whose record orca clean removed is queued like one to an ended agent, naming its branch", async () => {
     const chat = await createConversation(home.path(), "cleaned");
-    await record(chat.id, "old", { state: "exited", endedAt: ENDED });
-    await applyPlan(await scanStorage());
-    expect(await send(chat.id, "worker-old")).toEqual({ result: queuedFor("old", `exited at ${ENDED}`), queued: ["worker-sender: are you there"] });
+    await writeRun({ ...newRun({ conversation: chat.id, agent: "worker-feat-old", role: "worker", bundle: "worker", branch: "feat/old", runner: "plain" }), state: "exited", endedAt: ENDED });
+    expect(await forgetRun(chat.id, "worker-feat-old", async () => true, [])).toBe(true);
+    const result = await send(chat.id, "worker-feat-old");
+    expect(result.result).toBe("queued for worker-feat-old, which is not running (ended; orca clean removed its old transcript and record): it reads the message only when subagent spawn on its branch feat/old continues it");
   });
 
   test("a message to a name that is no agent of this chat is refused with the running agents and the way to another chat, and no file is written in any chat", async () => {

@@ -5,7 +5,7 @@ import { settled, type Tool } from "./registry";
 
 export const write: Tool = {
   parallel: () => false,
-  spec: { name: "write", description: "Create a UTF-8 file, or replace it with expected_revision from read. The parent directory must exist. Existing content is never overwritten without a matching revision; writing to an existing path without one fails and reports its current revision, to retry with or to use edit instead.",
+  spec: { name: "write", description: "Create a UTF-8 file, or replace it with expected_revision from read. Missing parent folders are created; the path may be in your working directory or $ORCA_ARTIFACTS. Existing content is never overwritten without a matching revision; writing to an existing path without one fails and reports its current revision, to retry with or to use edit instead.",
     input_schema: { type: "object", properties: { path: { type: "string" }, content: { type: "string" }, expected_revision: { type: "string" } }, required: ["path", "content"] } },
   async run(input, ctx) {
     if (typeof input.content !== "string") throw new Error("content must be a string");

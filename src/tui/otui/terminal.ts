@@ -1,7 +1,10 @@
 import { errorMessage, fail, ok, type Result } from "../../config";
 import { createCliRenderer, NativeSession, type CliRenderer, type CliRendererConfig, type KeyEvent, type PasteEvent } from "@opentui/core";
-import { BG_REPLY_MS, imageProtocol, keyLog, keyLogRedacted, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
+import { hostname } from "node:os";
+import { BG_REPLY_MS, directoryReport, imageProtocol, keyLog, keyLogRedacted, plainText, useTerminalBackground, type Key, type Terminal, type screens } from "../components";
+import { silenceStderr } from "../tab-native";
 import { Display, type ScrollBy } from "./display";
+import { orcaClock, reportRejection, reportUiFault } from "../plugin-ui/faults";
 import { keyFrom, pasteFrom } from "./keys";
 
 export type PaintingTerminal = Terminal & { released: Promise<void>; launched: Promise<Result<null>> };
@@ -26,15 +29,17 @@ const launchNative: Launch = async config => {
   }
 };
 
-type Event = "SIGTERM" | "SIGHUP" | "uncaughtException";
+type Event = "SIGTERM" | "SIGHUP" | "uncaughtException" | "unhandledRejection";
 type Listener = (reason: unknown) => void;
-export type Proc = { on: (event: Event, listener: Listener) => unknown; off: (event: Event, listener: Listener) => unknown; exit: (code: number) => void; stderr: { write: (text: string) => unknown } };
+export type Proc = { on: (event: Event, listener: Listener) => unknown; off: (event: Event, listener: Listener) => unknown; exit: (code: number) => void; stderr: { write: (text: string) => unknown }; quiet: () => void; stop: () => void };
 
 const realProc: Proc = {
   on: (event, listener) => process.on(event, listener),
   off: (event, listener) => process.off(event, listener),
   exit: code => { process.exit(code); },
   stderr: process.stderr,
+  quiet: silenceStderr,
+  stop: () => { process.kill(process.pid, "SIGSTOP"); },
 };
 
 const HEX = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i;
@@ -47,12 +52,16 @@ export function hexColor(hex: string): { r: number; g: number; b: number } | nul
   return { r: parseInt(r, 16), g: parseInt(g, 16), b: parseInt(b, 16) };
 }
 
+export const lostTerminal = (reason: unknown): boolean => reason instanceof Error && (("code" in reason && reason.code === "EIO") || /\b(EIO|errno 5)\b/.test(reason.message));
+
 const size = (value: number | undefined, fallback: number): number => value !== undefined && value > 0 ? value : fallback;
 
 export function openTuiTerminal(launch: Launch = launchNative, stdin: Input = process.stdin, stdout: Output = process.stdout, proc: Proc = realProc): Result<PaintingTerminal> {
   if (stdin.isTTY !== true || stdout.isTTY !== true) return fail("orca start needs a terminal; run it from an interactive shell");
   return ok(new OpenTuiTerminal(launch, stdout, proc));
 }
+
+const field = (value: unknown, name: string): unknown => typeof value === "object" && value !== null && name in value ? Reflect.get(value, name) : null;
 
 class OpenTuiTerminal implements PaintingTerminal {
   cols: number;
@@ -68,13 +77,17 @@ class OpenTuiTerminal implements PaintingTerminal {
   private shut = false;
   private latest: screens.Screen | null = null;
   private title = "";
+  private titled = false;
+  private suspends = 0;
+  private directory = "";
   private readonly keyHandlers: ((key: Key) => void)[] = [];
   private readonly resizeHandlers: (() => void)[] = [];
   private readonly actionHandlers: ((action: screens.ScreenAction) => void)[] = [];
   private readonly handlers: [Event, Listener][] = [
     ["SIGTERM", () => { this.die(143); }],
     ["SIGHUP", () => { this.die(129); }],
-    ["uncaughtException", (reason: unknown) => { this.crash(reason); }],
+    ["uncaughtException", (reason: unknown) => { if (!reportUiFault(reason, null)) this.crash(reason); }],
+    ["unhandledRejection", (reason: unknown) => { if (!reportRejection(reason)) this.crash(reason); }],
   ];
 
   constructor(private readonly launch: Launch, private readonly stdout: Output, private readonly proc: Proc) {
@@ -87,9 +100,17 @@ class OpenTuiTerminal implements PaintingTerminal {
   onKey(handler: (key: Key) => void): void { this.keyHandlers.push(handler); }
   onResize(handler: () => void): void { this.resizeHandlers.push(handler); }
 
-  setTitle(title: string): void {
+  setTitle(title: string, directory: string): void {
     this.title = plainText(title);
-    if (this.live !== null) this.live.renderer.setTerminalTitle(this.title);
+    this.titled = true;
+    this.directory = directory;
+    if (this.live !== null) this.applyTab(this.live, true);
+  }
+
+  private applyTab(live: Live, retitle: boolean): void {
+    if (retitle || this.title.length > 0) live.renderer.setTerminalTitle(this.title);
+    const report = directoryReport(this.directory, hostname());
+    if (report.length > 0) try { live.raw(new TextEncoder().encode(report)); } catch { return; }
   }
 
   onAction(handler: (action: screens.ScreenAction) => void): void { this.actionHandlers.push(handler); }
@@ -121,14 +142,22 @@ class OpenTuiTerminal implements PaintingTerminal {
   }
 
   async handOver(argv: string[], directory: string): Promise<number> {
-    const renderer = this.live?.renderer ?? null;
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "TMUX" && key !== "TMUX_PANE"));
+    return this.suspended(() => Bun.spawn(argv, { cwd: directory, stdin: "inherit", stdout: "inherit", stderr: "inherit", env }).exited);
+  }
+
+  async stopSelf(): Promise<void> {
+    await this.suspended(async () => { this.proc.stop(); });
+  }
+
+  private async suspended<T>(run: () => Promise<T>): Promise<T> {
+    const renderer = this.suspends === 0 ? this.live?.renderer ?? null : null;
+    this.suspends += 1;
     if (renderer !== null) await renderer.suspend();
-    try {
-      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "TMUX" && key !== "TMUX_PANE"));
-      return await Bun.spawn(argv, { cwd: directory, stdin: "inherit", stdout: "inherit", stderr: "inherit", env }).exited;
-    } finally {
+    try { return await run(); } finally {
+      this.suspends -= 1;
       if (renderer !== null) await renderer.resume();
-      if (this.latest !== null) this.live?.display.show(this.latest);
+      if (renderer !== null && this.latest !== null) this.live?.display.show(this.latest);
     }
   }
 
@@ -154,16 +183,17 @@ class OpenTuiTerminal implements PaintingTerminal {
   }
 
   private async start(): Promise<void> {
-    const { renderer, raw } = await this.launch({ exitOnCtrlC: false, exitSignals: [], useMouse: true, autoFocus: false, screenMode: "alternate-screen", useKittyKeyboard: { disambiguate: true, alternateKeys: true } });
+    const { renderer, raw } = await this.launch({ exitOnCtrlC: false, exitSignals: [], useMouse: true, autoFocus: false, clock: orcaClock, screenMode: "alternate-screen", useKittyKeyboard: { disambiguate: true, alternateKeys: true } });
     if (this.shut) { renderer.destroy(); return; }
     const display = new Display(renderer, action => { this.act(action); }, key => { this.emit(key); });
     renderer.keyInput.on("keypress", (event: KeyEvent) => { this.key(event); });
     renderer.keyInput.on("paste", (event: PasteEvent) => { this.emit(pasteFrom(event.bytes)); });
     renderer.on("resize", (width: number, height: number) => { this.resized(width, height); });
+    renderer.on("handler:error", (info: unknown) => { this.handlerError(info); });
     this.live = { renderer, display, raw };
     this.cols = renderer.width;
     this.rows = renderer.height;
-    if (this.title.length > 0) renderer.setTerminalTitle(this.title);
+    this.applyTab(this.live, this.titled);
     if (this.latest !== null) display.show(this.latest);
     await this.detect(renderer);
   }
@@ -185,13 +215,19 @@ class OpenTuiTerminal implements PaintingTerminal {
     this.imageCell = { width: resolution.width / this.cols, height: resolution.height / this.rows };
   }
 
+  private handlerError(info: unknown): void {
+    const error = field(info, "error") ?? info;
+    if (!reportUiFault(error, field(field(info, "event"), "target"))) this.proc.stderr.write(`Error in mouse handler: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+  }
+
   private die(code: number): void {
-    this.close();
+    try { this.close(); } catch { this.proc.exit(code); }
     this.proc.exit(code);
   }
 
   private crash(reason: unknown): void {
-    this.close();
+    if (lostTerminal(reason)) { this.proc.quiet(); this.die(1); return; }
+    try { this.close(); } catch { this.proc.exit(1); }
     this.proc.stderr.write(`${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}\n`);
     this.proc.exit(1);
   }

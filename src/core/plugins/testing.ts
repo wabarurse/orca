@@ -1,4 +1,5 @@
 import { basename, join } from "node:path";
+import type { ProviderOp } from "../host/provider";
 import type { Provider } from "../../api";
 import { ok, paths, type Result } from "../../config";
 import { readConversation } from "../conversations";
@@ -89,4 +90,20 @@ export async function loadManifestPlugin(dir: string, conversation: string): Pro
     send: async () => ok([]),
     background: plugin => backgroundContext(conversation, plugin, directory, noLinks),
   }));
+}
+
+export type ProviderCall = { answer: unknown; deltas: unknown[]; said: string[]; browsed: string[] };
+
+export async function callProvider(plugin: HostPlugin, provider: string, op: ProviderOp, params: unknown, signal: AbortSignal = new AbortController().signal): Promise<ProviderCall> {
+  const deltas: unknown[] = [], said: string[] = [], browsed: string[] = [];
+  const answer = await plugin.provider(provider, op, params, {
+    stream: data => { deltas.push(data); },
+    frontend: async ask => {
+      if (ask.kind === "note" || ask.kind === "say") said.push(ask.text);
+      if (ask.kind === "browse") browsed.push(ask.url);
+      return null;
+    },
+    signal,
+  });
+  return { answer, deltas, said, browsed };
 }

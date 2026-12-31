@@ -1,5 +1,5 @@
 import { catalogModels, modelContextLimit } from "./context-window";
-import { OLLAMA_PREFIX, providerFor } from "./provider-for";
+import { providerFor, routeOf } from "./provider-for";
 
 const COMMAND_WORDS: readonly string[] = ["list", "help"];
 
@@ -11,16 +11,16 @@ export function modelNameProblem(model: string): string | null {
   return null;
 }
 
-const ROUTING_SUFFIX = /:(nitro|floor|exacto|online)$/;
 const FINE_TUNE = /^ft:([^:]+):/;
 
 export function listedForm(model: string): string {
-  switch (providerFor(model)) {
-    case "openrouter": return model.replace(ROUTING_SUFFIX, "");
-    case "ollama": return model.slice(OLLAMA_PREFIX.length).includes(":") ? model : `${model}:latest`;
-    case "openai": return FINE_TUNE.exec(model)?.[1] ?? model;
-    case "anthropic": return model;
-  }
+  const name = providerFor(model);
+  if (name === "openai") return FINE_TUNE.exec(model)?.[1] ?? model;
+  const route = routeOf(model);
+  if (name === "anthropic" || route === null) return model;
+  const plain = route.suffixes.find(suffix => model.endsWith(suffix));
+  const base = plain === undefined ? model : model.slice(0, -plain.length);
+  return route.tag !== null && !base.slice((route.prefix ?? "").length).includes(":") ? `${base}${route.tag}` : base;
 }
 
 export function offersModel(ids: string[], model: string): boolean {
