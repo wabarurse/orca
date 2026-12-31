@@ -14,6 +14,7 @@ import { beginBubbleDelete, previewBubbleDelete, type DeletePreview, type Remova
 import { removeConversation, renameConversation, renameNamedBubble } from "../core/lifecycle";
 import { ensureDaemon, say, unsay } from "../core/daemon/client";
 import { readLive } from "../core/daemon/live";
+import { missingAccount, missingAccountText, type MissingAccount } from "../core/missing-account";
 import { saveImage } from "../core/images";
 import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type CommandContext, type CoreCommand, type Run } from "../core/commands";
 import { readInputHistory, recordInput, remember } from "../core/input-history";
@@ -136,6 +137,7 @@ export type AppDeps = {
   open: (path: string) => Promise<void>;
   stopAgents: (conversation: string) => Promise<string[]>;
   exit: (code: number) => void;
+  missingAccount: (conversation: string) => Promise<MissingAccount | null>;
   conversation: string | null;
   newTab: (argv: string[], directory: string) => Promise<Result<string>>;
   tab: TabName | null;
@@ -187,6 +189,8 @@ export class App {
   private note = "";
   private noteError = false;
   private copied = "";
+  private missing: MissingAccount | null = null;
+  private held: { input: TextInput; text: string } | null = null;
   private signing: { controller: AbortController; text: string } | null = null;
   private shownError: string | null = null;
   private open = new Set<string>();
@@ -695,7 +699,10 @@ export class App {
     const subscription = meta?.antigravity ?? null;
     const profiles = subscription === null ? null : await readAntigravityProfiles();
     const viewClear = await readViewClear(id);
+    const missing = await this.deps.missingAccount(id);
     if (this.conversation.id !== id) return;
+    this.missing = missing;
+    this.giveBackHeld();
     if (viewClear !== null && viewClear.at > (this.viewClears.get(id) ?? this.openedAt)) {
       this.viewClears.set(id, viewClear.at);
       this.cleared.set(id, viewClear.head);
@@ -938,12 +945,28 @@ export class App {
     else this.history = browsing(this.history.entries);
     if (text.startsWith("/")) { await this.command(text); return; }
     try {
+      if (await this.holdWithoutAccount(text)) return;
       await say(this.conversation.id, text, this.images, delivery);
     } catch (error) { this.input.setValue(text); this.failed(error); return; }
     this.images = [];
     this.deps.terminal.scroll("end");
     await this.startDaemon(this.conversation.id);
     await this.poll();
+  }
+
+  private async holdWithoutAccount(text: string): Promise<boolean> {
+    const input = this.input;
+    this.missing = await this.deps.missingAccount(this.conversation.id);
+    if (this.missing === null) return false;
+    this.held = { input, text };
+    this.draw();
+    return true;
+  }
+
+  private giveBackHeld(): void {
+    if (this.held === null || this.missing !== null) return;
+    if (this.held.input.value.length === 0) this.held.input.setValue(this.held.text);
+    this.held = null;
   }
 
   private async takeBack(): Promise<void> {
@@ -1673,11 +1696,18 @@ export class App {
       welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length - notices.reduce((sum, notice) => sum + noticeHeight(notice, cols), 0)), notices, footer, cursor, overlay: this.overlay() });
   }
 
+  private accountRows(): string[] {
+    if (this.missing === null || this.signing !== null) return [];
+    const needed = dim(missingAccountText(this.missing, "tui"));
+    return this.held?.input === this.input ? [needed, errorText("your message was not sent. it comes back here once that's done.")] : [needed];
+  }
+
   private notices(cols: number): screens.ScreenNotice[] {
     const waiting = this.busy ? this.queued.slice(-4) : [];
     const others = waitingLine(this.orcs, this.conversation.id, cols);
     const shown = (key: string, rows: string[], max: number | null = null): screens.ScreenNotice => ({ key, rows, max });
     return [
+      shown("account", this.accountRows()),
       shown("signing", this.signing === null ? [] : this.signing.text.split("\n").map(signInRow)),
       shown("note", this.note.length === 0 ? [] : [this.noteError ? errorText(this.note) : dim(this.note)], NOTE_ROWS),
       shown("copied", this.copied.length === 0 ? [] : [dim(this.copied)]),
@@ -1754,6 +1784,7 @@ export async function startTui(directory: string, conversation: string | null): 
       pasteText: () => readClipboardText(),
       openUrl,
       stopAgents,
+      missingAccount: id => missingAccount(id, null),
       conversation,
       newTab: (argv, folder) => openInNewTab(argv, folder),
       tab: holder,

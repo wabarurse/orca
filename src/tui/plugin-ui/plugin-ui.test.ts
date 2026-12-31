@@ -70,7 +70,7 @@ async function chat(existing: Conversation | null = null, cols = 70, rows = 26) 
   const opened: string[] = [];
   const app = new App({ terminal: s.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "none" }),
     copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "none" }), openUrl: async url => { opened.push(url); return { ok: true, data: null }; }, open: async () => {},
-    stopAgents: async () => [], exit: () => {}, conversation: conversation.id, newTab: async () => ({ ok: false, error: "no" }), tab: null });
+    stopAgents: async () => [], exit: () => {}, conversation: conversation.id, newTab: async () => ({ ok: false, error: "no" }), tab: null, missingAccount: async () => null });
   await app.start();
   const note = async (text: string): Promise<void> => {
     expect((await runPluginCommand(conversation.id, "example-host", "add", text, async () => null)).ok).toBe(true);

@@ -6,6 +6,8 @@ import { main } from "../cli/main";
 import { loadConfig, paths, saveConfig, type Result } from "../config";
 import { drainEvents } from "../core/events";
 import { createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin } from "../core/bubbles";
+import { saveClaudeTokens } from "../api/auth/claude";
+import { missingAccount } from "../core/missing-account";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
 import { createConversation, markDeleting, readConversation } from "../core/conversations";
@@ -35,7 +37,7 @@ import { pickFilter, pickHint, pickKey, pickMatches, pickRows, pickStart, search
 import { renderWork, settleRow, stepRow, wheelWork, workTop } from "./work";
 import { paletteSelected } from "./orcs";
 
-const NO_TAB: Pick<AppDeps, "conversation" | "newTab" | "tab"> = { conversation: null, newTab: async () => ({ ok: false, error: "no tab here" }), tab: null };
+const NO_TAB: Pick<AppDeps, "conversation" | "newTab" | "tab" | "missingAccount"> = { conversation: null, newTab: async () => ({ ok: false, error: "no tab here" }), tab: null, missingAccount: async () => null };
 
 describe("the app", () => {
   const home = tempHome("tui");
@@ -97,14 +99,14 @@ for await (const line of console) {
     return { terminal, press, type, text, shows, act, dismiss, header, command, titles, directories, screen: (): screens.Screen | null => state.screen };
   }
 
-  async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab, tab: AppDeps["tab"] = null) {
+  async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab, tab: AppDeps["tab"] = null, missing: AppDeps["missingAccount"] = NO_TAB.missingAccount) {
     const t = fakeTerminal();
     const started: string[] = [];
     const stopped: string[] = [];
     const exits: number[] = [];
     const copied: string[] = [];
     const a = new App({ terminal: t.terminal, directory: dir, now: () => now, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; }, pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
-      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab, tab });
+      stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab, tab, missingAccount: missing });
     await a.start();
     await t.dismiss();
     return { ...t, app: a, started, stopped, exits, copied };
@@ -447,6 +449,35 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.act({ kind: "copy", text: "nonsense" });
       expect(await t.shows("copied 8 characters")).toContain("unknown command /nonsense");
       t.app.stop();
+    });
+
+    test("without any account the TUI says to run /login, keeps the message, and gives it back after signing in", async () => {
+      const previous = process.env.ORCA_HOME;
+      process.env.ORCA_HOME = mkdtempSync(join(home.path(), "no-account-"));
+      const t = await app(home.path(), 0, NO_TAB.newTab, null, id => missingAccount(id, null));
+      try {
+        const id = t.app.conversationId();
+        expect(t.text()).toContain("no account is signed in yet. run /login first.");
+        await t.command("fix the build");
+        const refused = await t.shows("was not sent");
+        expect(refused).toContain("your message was not sent. it comes back here once that's done.");
+        expect(refused).not.toContain("› fix the build");
+        expect(await pending(id, "orchestrator")).toEqual([]);
+
+        await saveClaudeTokens("default", { accessToken: "test-access", refreshToken: "test-refresh", expiresAt: Date.now() + 3_600_000 });
+        await t.app.refresh();
+        expect(t.text()).toContain("› fix the build");
+        expect(t.text()).not.toContain("no account");
+        await t.press({ name: "enter" });
+        expect((await pending(id, "orchestrator")).map(item => item.message.text)).toEqual(["fix the build"]);
+
+        await saveConfig({ model: "gpt-5.5" });
+        await t.app.refresh();
+        expect(t.text()).toContain("gpt-5.5 runs on openai, and no openai account is signed in. run /login openai, or pick another model with /model (signed in: anthropic:default).");
+        await saveConfig({ model: "claude-opus-5-5", account: "work" });
+        await t.app.refresh();
+        expect(t.text()).toContain("anthropic:work is not signed in. run /login anthropic work, or switch with /accounts (signed in: anthropic:default).");
+      } finally { t.app.stop(); if (previous !== undefined) process.env.ORCA_HOME = previous; }
     });
 
     test("an API key is typed into a hidden field that the screen and the key log never show", async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,7 @@ import { fail, loadConfig, ok, paths, saveConfig, type Result } from "../config"
 import { createBubble, type Bubble } from "../core/bubbles";
 import { ensureBuiltinSkills } from "../core/builtin-skills";
 import { command, COMMANDS, commandUsage, type Choices, type CommandContext } from "../core/commands";
-import { createConversation, markDeleting, readConversation, saveConversation } from "../core/conversations";
+import { createConversation, listConversations, markDeleting, readConversation, saveConversation } from "../core/conversations";
 import { pending } from "../core/inbox";
 import { HARNESS_ORIGIN, installedApp, pullHarness, updateCommand, withInstallation, type UpdateCommand } from "../core/install";
 import { availablePlugins, loadForCheck, registerBuiltins } from "../core/plugins";
@@ -19,6 +19,7 @@ import { LOGIN_USAGE, type ProviderName } from "../api/auth";
 import { offersModel, providerFor, rememberRoutes } from "../api/model";
 import { allAccounts } from "../core/providers";
 import { resolveModel } from "../core/session";
+import { saveClaudeTokens } from "../api/auth/claude";
 import { defaultModel, modelChoices } from "../core/settings";
 import { cliContext, runCommand } from "./commands";
 import { agentGuide, USAGE } from "./guide";
@@ -97,6 +98,27 @@ describe("orca skill and help", () => {
     expect(text).toContain("Never run `delete`, `stop`, `kill`, `daemon stop`, `clean`, `pull`, `login`, `logout`, `trust` or `untrust` unless\n  the user asked for exactly that");
     expect(text.length).toBeLessThan(6000);
     expect(dirs.some(d => d.endsWith(join("skills", "orca-plugin")))).toBe(true);
+  });
+
+  test("orca -p without the account it needs fails with the shell command that signs in, as text and as JSON, and queues nothing", async () => {
+    const previous = process.env.ORCA_HOME;
+    const home = mkdtempSync(join(tmpdir(), "orca-cli-account-"));
+    process.env.ORCA_HOME = home;
+    const none = "no account is signed in yet. run orca login anthropic first (or another provider: orca login lists them).";
+    try {
+      expect(await run(["-p", "hello"])).toEqual({ code: 1, text: "", error: `orca: ${none}\n` });
+      const json = await run(["-p", "hello", "--json"]);
+      expect(json.code).toBe(1);
+      expect(JSON.parse(json.text)).toMatchObject({ kind: "end", status: "failed", error: none });
+      for (const chat of await listConversations()) expect(await pending(chat.id, "orchestrator")).toEqual([]);
+
+      await saveClaudeTokens("default", { accessToken: "test-access", refreshToken: "test-refresh", expiresAt: Date.now() + 3_600_000 });
+      expect((await run(["-p", "hello", "--model", "gpt-5.5"])).error)
+        .toBe("orca: gpt-5.5 runs on openai, and no openai account is signed in. run orca login openai, or pick another model with orca model (signed in: anthropic:default).\n");
+    } finally {
+      if (previous === undefined) delete process.env.ORCA_HOME; else process.env.ORCA_HOME = previous;
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   test("a command used wrongly exits 2 with the reason and its usage on stderr and nothing on stdout", async () => {
