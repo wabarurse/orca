@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { main } from "../cli/main";
 import { loadConfig, paths, saveConfig, type Result } from "../config";
 import { drainEvents } from "../core/events";
-import { createBubble, ensureBubble, joinBubble, readBubble, setBubblePlugin } from "../core/bubbles";
+import { createBubble, ensureBubble, joinBubble, joinMisc, readBubble, setBubblePlugin } from "../core/bubbles";
 import { COMMANDS, type Run } from "../core/commands";
 import { askUser, pendingConfirms } from "../core/confirm";
 import { createConversation, markDeleting, readConversation } from "../core/conversations";
@@ -305,7 +305,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       expect(t.text()).toContain("1 pin");
       await t.press({ name: "a", ctrl: true });
       expect(t.text()).toContain("[Agents]");
-      await t.press({ name: "tab" });
+      await t.press({ name: "char", text: "4" });
       expect(t.text()).toContain("[Pins]");
       expect(t.text()).toContain("buy milk");
       a.stop();
@@ -327,7 +327,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.app.refresh();
       expect(t.text()).toContain("1 note");
       await t.press({ name: "a", ctrl: true });
-      await t.press({ name: "tab" });
+      await t.press({ name: "char", text: "4" });
       expect(await t.shows("[Notes]")).toContain("buy milk");
       expect(toolLabel("note", { action: "add", text: "buy milk" })).toBe("note(add: buy milk)");
       expect(toolLabel("note", { action: "list" })).toBe("note(list)");
@@ -347,7 +347,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.type("/pin buy milk");
       await t.press({ name: "enter" });
       await t.press({ name: "a", ctrl: true });
-      await t.press({ name: "tab" });
+      await t.press({ name: "char", text: "4" });
       expect(await t.shows("buy milk")).toContain("[Pins]");
       const before = started.length;
       await t.press({ name: "char", text: "c" });
@@ -837,7 +837,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.press({ name: "escape" });
       await t.type("/pin first");
       await t.press({ name: "enter" });
-      await t.press({ name: "a", ctrl: true }, { name: "tab" });
+      await t.press({ name: "a", ctrl: true }, { name: "char", text: "4" });
       expect(await t.shows("[Pins]")).toContain("first");
       await t.press({ name: "char", text: "b" });
       const shown = await t.shows("who pinned p1?");
@@ -869,7 +869,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await Bun.sleep(50);
       await t.press({ name: "escape" });
       for (const text of ["/pin first", "/pin second"]) { await t.type(text); await t.press({ name: "enter" }); }
-      await t.press({ name: "a", ctrl: true }, { name: "tab" });
+      await t.press({ name: "a", ctrl: true }, { name: "char", text: "4" });
       expect(await t.shows("[Pins]")).toContain("second");
       await t.press({ name: "char", text: "a" });
       expect(await t.shows("Archived (1)")).toContain("▸ Archived (1)");
@@ -1393,6 +1393,114 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       t.app.stop();
     }, 30_000);
 
+    async function askInBubbles(t: Awaited<ReturnType<typeof app>>, chat: { id: string }, bubble: { id: string; name: string }): Promise<void> {
+      await selectInBubbles(t, chat);
+      const row = (): number => t.app["page"]?.rows.findIndex(shown => shown.id === `bubble:${bubble.id}`) ?? -1;
+      for (let steps = 0; steps < 50 && t.app["page"]?.index !== row(); steps++) await t.press({ name: "up" });
+      await t.press({ name: "char", text: "d" });
+      expect(await t.shows(`Delete bubble ${bubble.name}?`, 5000)).toContain(`Delete bubble ${bubble.name}?`);
+    }
+
+    async function sharedBubble(name: string, chats: { id: string }[]): Promise<{ id: string; name: string }> {
+      const [first, ...rest] = chats;
+      const made = await createBubble(first?.id ?? "", name);
+      if (!made.ok) throw new Error(made.error);
+      for (const chat of rest) expect((await joinBubble(chat.id, made.data.id)).ok).toBe(true);
+      return made.data;
+    }
+
+    test("d on a bubble asks first: d again, Enter, Escape and n delete nothing; y deletes it with the open chat and lands on the folder's next orc, also for a second TUI showing one of its chats", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-bubble-"));
+      const outside = await createConversation(dir, "outside");
+      await sharedBubble("other-bubble", [outside]);
+      const second = await createConversation(dir, "second");
+      const elsewhere = await app(dir);
+      expect(elsewhere.app.conversationId()).toBe(second.id);
+      await Bun.sleep(5);
+      const open = await createConversation(dir, "open-one");
+      const bubble = await sharedBubble("doomed-bubble", [open, second]);
+      const t = await app(dir);
+      expect(t.app.conversationId()).toBe(open.id);
+      const all = (): boolean[] => [paths.bubble(bubble.id), paths.conversation(open.id), paths.conversation(second.id)].map(path => existsSync(path));
+
+      for (const key of [{ name: "enter" }, { name: "escape" }, { name: "char", text: "n" }]) {
+        await askInBubbles(t, open, bubble);
+        expect(t.text()).toMatch(/2 chats with transcripts and data: (open-one, second|second, open-one)/);
+        await t.press({ name: "char", text: "d" }, { name: "char", text: "d" });
+        expect(t.text()).toContain("Delete bubble doomed-bubble?");
+        await t.press(key);
+        expect(await until(() => !t.text().includes("Delete bubble doomed-bubble?"))).toBe(true);
+        await t.press({ name: "escape" });
+        expect(all()).toEqual([true, true, true]);
+      }
+
+      await askInBubbles(t, open, bubble);
+      await t.press({ name: "char", text: "y" });
+      expect(await t.shows("deleted bubble doomed-bubble and 2 chats", 10_000)).toContain("deleted bubble doomed-bubble and 2 chats");
+      expect(all()).toEqual([false, false, false]);
+      expect(await until(() => t.app.conversationId() === outside.id)).toBe(true);
+      expect(await until(() => t.text().includes("other-bubble") && !/─ (open-one|second)/.test(t.text()))).toBe(true);
+      expect((await readConversation(outside.id))?.bubble).not.toBeNull();
+
+      await elsewhere.type("anyone");
+      await elsewhere.press({ name: "enter" });
+      await elsewhere.app.refresh();
+      expect(all()).toEqual([false, false, false]);
+      elsewhere.app.stop();
+      t.app.stop();
+    }, 60_000);
+
+    test("a chat that joins the bubble while the question is open is not deleted by the y: the question comes back with it listed; misc is refused", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-joined-"));
+      const loose = await createConversation(dir, "in-misc");
+      const misc = await joinMisc(loose.id);
+      const late = await createConversation(dir, "latecomer");
+      await Bun.sleep(5);
+      const first = await createConversation(dir, "first-one");
+      const bubble = await sharedBubble("joined-bubble", [first]);
+      const t = await app(dir);
+      await askInBubbles(t, first, bubble);
+      expect((await joinBubble(late.id, bubble.id)).ok).toBe(true);
+      await t.press({ name: "char", text: "y" });
+      expect(await t.shows("its chats changed since you were asked", 5000)).toMatch(/2 chats with transcripts and data: .*latecomer/);
+      await t.press({ name: "enter" });
+      expect([first.id, late.id].map(id => existsSync(paths.meta(id)))).toEqual([true, true]);
+      expect((await readConversation(late.id))?.bubble).toBe(bubble.id);
+
+      await t.press({ name: "escape" });
+      await selectInBubbles(t, loose);
+      const row = t.app["page"]?.rows.findIndex(shown => shown.id === `bubble:${misc.ok ? misc.data.id : ""}`) ?? -1;
+      for (let steps = 0; steps < 50 && t.app["page"]?.index !== row; steps++) await t.press({ name: "up" });
+      await t.press({ name: "char", text: "d" });
+      expect(await t.shows("misc can't be deleted", 5000)).toContain("misc can't be deleted: chats without a project live there");
+      expect(existsSync(paths.meta(loose.id))).toBe(true);
+      t.app.stop();
+    }, 60_000);
+
+    test("the built-in pages come first, then a | and the plugins' pages; keys, digits, chords and opening by id follow that order and never stop on the |", async () => {
+      registerBuiltins([EXAMPLE]);
+      await saveConfig({ plugins: ["example"] });
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-order-")));
+      const head = (): string => (t.text().split("\n")[0] ?? "").replace(/\s+\d+ of \d+$/, "").trimEnd();
+      const shown = async (tab: string): Promise<string> => { await t.shows(`[${tab}]`); return head(); };
+      await t.press({ name: "p", ctrl: true });
+      expect(await shown("Plugins")).toBe("Agents   Bubbles   [Plugins]  |  Pins");
+      const steps: [Key, string][] = [[{ name: "tab" }, "Pins"], [{ name: "tab" }, "Agents"], [{ name: "right" }, "Bubbles"], [{ name: "left" }, "Agents"], [{ name: "left" }, "Pins"],
+        [{ name: "char", text: "2" }, "Bubbles"], [{ name: "char", text: "4" }, "Pins"], [{ name: "char", text: "5" }, "Pins"], [{ name: "char", text: "3" }, "Plugins"]];
+      for (const [key, tab] of steps) {
+        await t.press(key);
+        expect(await shown(tab)).toContain(`[${tab}]`);
+      }
+      await t.press({ name: "escape" });
+      for (const [tab, title] of [["bubbles", "Bubbles"], [t.app["tabs"]().find(x => x.plugin !== null)?.id ?? "", "Pins"]] as const) {
+        await t.act({ kind: "open", tab, index: 0 });
+        expect(await shown(title)).toContain(`[${title}]`);
+      }
+      await saveConfig({ plugins: [] });
+      registerBuiltins([]);
+      t.app.stop();
+    }, 30_000);
+
     test("a long chat opens showing only its last messages; scrolling up loads the earlier ones in chunks under the same keys, and all of them and their folds stay reachable", async () => {
       const dir = mkdtempSync(join(tmpdir(), "orca-tui-long-"));
       const chat = await createConversation(dir, null);
@@ -1804,7 +1912,7 @@ describe("the picker", () => {
 
     test("the work page shows the picker in its detail pane in place of the details", () => {
       const pick = pickStart("answer q-1: which db?", ["postgres", "sqlite"], { current: 1, digits: true });
-      const rows = plain(renderWork({ tabs: [{ id: "questions", title: "Questions", count: 1 }], active: 0, rows: [{ id: "q-1", name: "which db?", status: "open", info: "", tone: "normal" }],
+      const rows = plain(renderWork({ tabs: [{ id: "questions", title: "Questions", count: 1, native: false }], active: 0, rows: [{ id: "q-1", name: "which db?", status: "open", info: "", tone: "normal" }],
         index: 0, top: 0, pick, details: [{ title: "Question", lines: ["hidden while picking"] }], detailTop: 0, status: pickHint(pick), error: null }, 70, 16));
       const at = rows.findIndex(r => r === "answer q-1: which db?");
       expect(at).toBeGreaterThan(0);
@@ -1823,13 +1931,26 @@ describe("the picker", () => {
   });
 });
 
+describe("the pages' tab line", () => {
+  const line = (titles: string[], cols: number): string => Bun.stripANSI(renderWork({ tabs: titles.map(title => ({ id: title, title, count: null, native: ["Agents", "Bubbles", "Plugins"].includes(title) })), active: 1,
+    rows: [], index: 0, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, cols, 24)[0] ?? "").trimEnd();
+  test("a | parts built-in pages from plugin pages only when there are some, and a narrow line is cut", () => {
+    const native = ["Agents", "Bubbles", "Plugins"], cases: [string[], number, string][] = [
+      [native, 80, "Agents   [Bubbles]   Plugins"],
+      [[...native, "PRs", "Processes"], 80, "Agents   [Bubbles]   Plugins  |  PRs   Processes"],
+      [[...native, "PRs", "Processes"], 38, "Agents   [Bubbles]   Plugins  |  PRs …"],
+    ];
+    for (const [titles, cols, wanted] of cases) expect(line(titles, cols)).toBe(wanted);
+  });
+});
+
 describe("the agents list", () => {
   const run = (agent: string, patch: Partial<RunRecord>): RunRecord => ({ ...newRun({ conversation: "c", agent, role: "worker", bundle: "worker", branch: agent, runner: "plain" }), state: "exited", ...patch });
   const clock = (now: string, minutes: number): Clock => ({ now: Date.parse(now), offset: () => minutes });
   const names = (rows: Row[]): string[] => rows.map(row => row.name);
   const listed = (runs: RunRecord[], logs: Record<string, number> = {}): AgentRun[] => runs.map(record => ({ run: record, running: record.agent.startsWith("live"), logAt: logs[record.agent] ?? null }));
   const row = (name: string): Row => ({ id: name, name, status: "exited", info: "", tone: "dim" });
-  const table = (rows: Row[], index: number, top: number, cols = 80, height = 24): string[] => renderWork({ tabs: [{ id: "agents", title: "Agents", count: null }], active: 0, rows, index, top, pick: null,
+  const table = (rows: Row[], index: number, top: number, cols = 80, height = 24): string[] => renderWork({ tabs: [{ id: "agents", title: "Agents", count: null, native: true }], active: 0, rows, index, top, pick: null,
     details: [{ title: "Log", lines: Array.from({ length: 40 }, (_, i) => `line ${i}`) }], detailTop: 0, status: "status", error: null }, cols, height).map(line => Bun.stripANSI(line).slice(0, 16).trim());
   const info = (rows: Row[], id: string): string => rows.find(row => row.id === id)?.info ?? "";
 
@@ -1872,7 +1993,7 @@ describe("the agents list", () => {
     expect(rows.map(row => isHeading(row) ? `[${row.name}]` : row.name)).toEqual(["[Active]", "live-one", "[Today]", "first", "second"]);
     expect([stepRow(rows, 1, 1), stepRow(rows, 3, -1), stepRow(rows, 1, -1), stepRow(rows, 4, 1)]).toEqual([3, 1, 1, 4]);
     expect([settleRow(rows, 0), settleRow(rows, 2), settleRow(rows, 9), settleRow(rows.slice(0, 1), 0), settleRow([], 0)]).toEqual([1, 3, 4, 0, 0]);
-    const shown = renderWork({ tabs: [{ id: "agents", title: "Agents", count: null }], active: 0, rows, index: 3, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, 80, 30).map(row => Bun.stripANSI(row));
+    const shown = renderWork({ tabs: [{ id: "agents", title: "Agents", count: null, native: true }], active: 0, rows, index: 3, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, 80, 30).map(row => Bun.stripANSI(row));
     expect(shown[0]).toContain("2 of 3");
     expect(shown.slice(3, 8).map(row => row.slice(0, 12).trim())).toEqual(["Active", "live-one", "Today", "› first", "second"]);
   });

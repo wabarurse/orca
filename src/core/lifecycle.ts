@@ -5,16 +5,18 @@ import { z } from "zod";
 import { rm } from "node:fs/promises";
 import { hostCall, stopHost } from "./host/client";
 import { socketFile } from "./host/where";
+import { wasRefused } from "./runner/refusal";
 import { stopAgent } from "./runner/runtime";
 import { listRuns, live } from "./runner/runs";
 import { pruneWorktrees } from "./runner/worktree";
 import { errorMessage, fail, ok, type Result } from "../config";
 
-export async function runBackgroundHooks(conversation: string, which: "stop" | "remove", log: (text: string) => void): Promise<void> {
-  if (await readConversation(conversation) === null) return;
+export async function runBackgroundHooks(conversation: string, which: "stop" | "remove", log: (text: string) => void): Promise<Result<null>> {
+  if (await readConversation(conversation) === null) return ok(null);
   const done = await hostCall(conversation, "lifecycle", { which }, z.array(z.string()));
-  if (!done.ok) { log(`plugins ${which}: ${done.error}\n`); return; }
+  if (!done.ok) { log(`plugins ${which}: ${done.error}\n`); return done; }
   for (const note of done.data) log(`${note}\n`);
+  return ok(null);
 }
 
 export const NAME_MAX = 60;
@@ -56,7 +58,7 @@ async function unfinished(conversation: string, error: string): Promise<Result<n
   return fail(left.length === 0 ? error : `${left.join(" and ")} left; finish with: orca delete --conversation ${conversation} (${error})`);
 }
 
-export async function removeConversation(conversation: string, log: (text: string) => void): Promise<Result<null>> {
+export async function removeConversation(conversation: string, log: (text: string) => void, whenRefused: "skip cleanup" | "keep chat" = "skip cleanup"): Promise<Result<null>> {
   const meta = await readConversation(conversation);
   if (meta === null && (await conversationRemains(conversation)).length === 0) return fail(`no conversation ${conversation}`);
   const marked = await markDeleting(conversation);
@@ -64,7 +66,8 @@ export async function removeConversation(conversation: string, log: (text: strin
   try {
     await stopDaemon(conversation);
     for (const run of await listRuns(conversation)) if (live(run)) await stopAgent(conversation, run.agent);
-    await runBackgroundHooks(conversation, "remove", log);
+    const cleaned = await runBackgroundHooks(conversation, "remove", log);
+    if (!cleaned.ok && whenRefused === "keep chat" && wasRefused(cleaned.error)) return cleaned;
     await stopHost(conversation);
     await rm(socketFile(conversation), { force: true });
     const deleted = await deleteConversation(conversation);

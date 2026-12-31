@@ -244,7 +244,7 @@ describe("plugin ui tabs", () => {
     const c = await chat();
     await c.note("buy milk");
     await c.note("ship on friday");
-    await c.press({ name: "a", ctrl: true }, { name: "tab" }, { name: "tab" });
+    await c.press({ name: "a", ctrl: true }, { name: "char", text: "4" }, { name: "tab" });
     const page = await c.until("notes board");
     expect(page).toContain("[Board]");
     expect(page).toContain("notes board · 2 of 10");
@@ -263,7 +263,7 @@ describe("plugin ui tabs", () => {
     expect(await c.until("1 of 10")).not.toContain("ship on friday");
     expect((await tabRows(c.conversation.id, "example-host", "notes")).map(row => row.name)).toEqual(["buy milk"]);
     await c.press({ name: "tab" });
-    const next = await c.until("[Bubbles]");
+    const next = await c.until("[Agents]");
     expect(next).not.toContain("notes board");
     await c.close();
   }, 30_000);

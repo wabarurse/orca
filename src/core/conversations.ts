@@ -70,6 +70,12 @@ export async function listConversations(): Promise<Conversation[]> {
   return found.filter((c): c is Conversation => c !== null).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+export async function listDeleting(): Promise<Conversation[]> {
+  const names = await readdir(paths.conversations).catch((): string[] => []);
+  const found = await Promise.all(names.filter(validId).map(async id => await deleting(id) ? readConversation(id) : null));
+  return found.filter((c): c is Conversation => c !== null);
+}
+
 export async function conversationFor(directory: string): Promise<Conversation> {
   const existing = (await listConversations()).find(c => c.directory === directory);
   return existing ?? createConversation(directory, null);

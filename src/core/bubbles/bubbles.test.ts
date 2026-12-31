@@ -1,20 +1,21 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { cp, lstat, mkdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createBubble, joinBubble, readBubble } from ".";
+import { createBubble, joinBubble, readBubble, recogniseMerged } from ".";
 import { paths } from "../../config";
 import { tempHome } from "../../test/home";
 import { renameNamedBubble } from "../lifecycle";
 import { bubbleChoices, bubbleEntries } from "../../tui/bubbles";
-import { createConversation, readConversation, saveConversation } from "../conversations";
+import { createConversation, listConversations, readConversation, saveConversation } from "../conversations";
 import { behavior, BEHAVIOR, setBehavior } from "./behavior";
 import { ensureDataDirs, pluginData } from "./data";
 import { mergeBubbles, mergeNode, unionBehavior, unionEntries } from "./merge";
-import { type Entry, type MemoryNode, memoryNodes, writeNode } from "./nodes";
+import { type Entry, type MemoryNode, memoryNodes, replaceNodes, writeNode } from "./nodes";
+import * as notebook from "./notebook";
 import { listPages, putPage } from "./notebook";
 import { MISC_ID } from "../sync/items";
-import { bubblesFor, ensureBubble, forgetRetiredMisc, isMisc, joinMisc, listBubbles, miscBubble, retiredMisc, setBubbleDirectory, setBubblePlugin, settleBubble } from "./store";
+import { bubblesFor, ensureBubble, forgetRetiredMisc, isMisc, joinMisc, listBubbles, markMerged, miscBubble, retiredMisc, setBubbleDirectory, setBubblePlugin, settleBubble } from "./store";
 
 describe("bubble records and folders", () => {
   const home = tempHome("bubble-store");
@@ -307,6 +308,70 @@ describe("merging bubbles", () => {
       const forced = await mergeBubbles(from.id, into.id, { ...options, force: true });
       expect(forced.ok && forced.data.behavior.dropped).toEqual(["f"]);
       expect((await behavior({ kind: "bubble", bubble: into.id })).length).toBe(BEHAVIOR.lines);
+    });
+
+    test("a merged source leaves the Bubbles page, the picker and the folder's count, and comes back when a chat joins it", async () => {
+      const from = await bubble("hide-from"), into = await bubble("hide-into");
+      const pageIds = async (): Promise<string[]> => (await bubbleEntries(home.path())).entries.map(e => e.bubble.id);
+      expect(await pageIds()).toContain(from.id);
+      expect((await mergeBubbles(from.id, into.id, options)).ok).toBe(true);
+      expect((await readBubble(from.id))?.mergedInto).toBe(into.id);
+      expect(await pageIds()).not.toContain(from.id);
+      expect(await pageIds()).toContain(into.id);
+      expect((await bubbleChoices(home.path())).options.join("\n")).not.toContain("hide-from");
+      expect((await bubblesFor(home.path())).some(b => b.id === from.id)).toBe(false);
+      expect((await listBubbles()).some(b => b.id === from.id)).toBe(true);
+      const back = await createConversation(home.path(), "back");
+      expect((await joinBubble(back.id, from.id)).ok).toBe(true);
+      expect(await pageIds()).toContain(from.id);
+      const marked = await markMerged(from.id, into.id);
+      expect(marked.ok && marked.data.mergedInto).toBeNull();
+    });
+
+    test("a merged source whose target was deleted since shows again", async () => {
+      const from = await bubble("orphan-from"), into = await bubble("orphan-into");
+      expect((await mergeBubbles(from.id, into.id, options)).ok).toBe(true);
+      const shown = async (): Promise<boolean[]> => [(await bubbleEntries(home.path())).entries.some(e => e.bubble.id === from.id), (await bubblesFor(home.path())).some(b => b.id === from.id)];
+      expect(await shown()).toEqual([false, false]);
+      for (const chat of [from.chat, into.chat]) await rm(paths.conversation(chat), { recursive: true, force: true });
+      await rm(paths.bubble(into.id), { recursive: true, force: true });
+      expect(await shown()).toEqual([true, true]);
+    });
+
+    test("bubbles are compared again when their memory changes, not on every look", async () => {
+      const from = await bubble("late-from"), into = await bubble("late-into");
+      const look = async (): Promise<string | null | undefined> => (await recogniseMerged(await listBubbles(), await listConversations())).find(b => b.id === from.id)?.mergedInto;
+      expect((await writeNode(from.id, { node: "goals/late", title: "Late", summary: "late", keywords: null, add: [{ text: "late fact", sources: [] }], retire: [], revision: null }, "o")).ok).toBe(true);
+      await rm(paths.conversation(from.chat), { recursive: true, force: true });
+      const reads = spyOn(notebook, "pageIndex");
+      try {
+        expect(await look()).toBeNull();
+        const first = reads.mock.calls.length;
+        expect(await look()).toBeNull();
+        expect(reads.mock.calls.length).toBe(first);
+      } finally { reads.mockRestore(); }
+      expect((await replaceNodes(into.id, await memoryNodes(from.id))).ok).toBe(true);
+      expect(await look()).toBe(into.id);
+    });
+
+    test("a source merged before there was a marker is recognised by its contents, never by its name", async () => {
+      const from = await bubble("old-from"), into = await bubble("old-into"), decoy = await bubble("decoy (merged into old-into)");
+      const write = (id: string, text: string) => writeNode(id, { node: "goals/old", title: "Old", summary: "old", keywords: null, add: [{ text, sources: [] }], retire: [], revision: null }, "o");
+      await write(from.id, "from fact");
+      await write(into.id, "into fact");
+      await write(decoy.id, "its own fact");
+      const page = await putPage(from.id, { title: "Log", summary: "a log", content: "hello" }, "o");
+      expect(page.ok).toBe(true);
+      expect((await mergeBubbles(from.id, into.id, options)).ok).toBe(true);
+      const file = join(paths.bubble(from.id), "bubble.json");
+      await writeFile(file, JSON.stringify({ ...await readBubble(from.id), name: "renamed since", mergedInto: undefined }));
+      await rm(paths.conversation(decoy.chat), { recursive: true, force: true });
+      const empty = await bubble("empty (merged into old-into)");
+      await rm(paths.conversation(empty.chat), { recursive: true, force: true });
+
+      const marks = new Map((await recogniseMerged(await listBubbles(), await listConversations())).map(b => [b.id, b.mergedInto]));
+      expect([from, into, decoy, empty].map(b => marks.get(b.id))).toEqual([into.id, null, null, null]);
+      expect((await readBubble(from.id))?.mergedInto).toBe(into.id);
     });
 
     test("a bubble cannot merge into itself", async () => {

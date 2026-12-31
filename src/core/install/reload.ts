@@ -1,10 +1,10 @@
 import { join } from "node:path";
-import { BUILD_ID, errorMessage, fail, paths, type Result } from "../../config";
+import { BUILD_ID, paths, type Result } from "../../config";
 import { listConversations } from "../conversations";
 import { daemonPid, readStatus, request } from "../daemon/channel";
 import { ensureDaemon } from "../daemon/client";
+import { outlastRefusal, pacer } from "../guard/pace";
 import { CHAIN_ENV } from "../runner/chain";
-import { wasRefused } from "../runner/refusal";
 import { pidAlive, tryStorageLock } from "../lock";
 
 export type ReloadOptions = {
@@ -46,26 +46,6 @@ export async function reloadRunningDaemons(options: Partial<ReloadOptions> = {})
   } finally { await release(); }
 }
 
-const REFUSED_FOR_MS = 120_000, REFUSED_EVERY_MS = 5000;
-const AT_ONCE = 10, EACH_MS = 3000;
-
-function pacer(o: ReloadOptions): () => Promise<void> {
-  let restarts = 0;
-  return async () => {
-    const wait = Math.max(0, ++restarts - AT_ONCE) * EACH_MS;
-    if (wait > 0) await o.sleep(wait);
-  };
-}
-
-async function startAgain(conversation: string, o: ReloadOptions): Promise<Result<number>> {
-  const deadline = o.now() + REFUSED_FOR_MS;
-  for (;;) {
-    const started = await o.start(conversation).catch((error: unknown) => fail(errorMessage(error)));
-    if (started.ok || !wasRefused(started.error) || o.now() >= deadline) return started;
-    await o.sleep(REFUSED_EVERY_MS);
-  }
-}
-
 async function reloadOne(conversation: string, o: ReloadOptions, pace: () => Promise<void>): Promise<string | null> {
   const pid = await daemonPid(conversation);
   const old = await readStatus(conversation);
@@ -79,7 +59,7 @@ async function reloadOne(conversation: string, o: ReloadOptions, pace: () => Pro
     await o.sleep(250);
   }
   if (await daemonPid(conversation) === null) {
-    const started = await startAgain(conversation, o);
+    const started = await outlastRefusal(() => o.start(conversation), o);
     if (!started.ok) return `its daemon stopped and did not start again: ${started.error}. Open the chat or run orca pull again to start it`;
   }
   const startedBy = o.now() + o.startWaitMs;

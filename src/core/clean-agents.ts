@@ -31,7 +31,7 @@ const transcriptOf = (conversation: string, agent: string): string => paths.tran
 const logOf = (conversation: string, agent: string): string => join(paths.logs(conversation), `${agent}.log`);
 const recordOf = (conversation: string, agent: string): string => join(paths.runs(conversation), `${agent}.json`);
 const failure = (what: string, result: { code: number; err: string }): string => `${what} failed (exit ${String(result.code)}${result.err.trim().length > 0 ? `: ${result.err.trim().split("\n")[0] ?? ""}` : ""})`;
-const regenerable = (path: string): boolean => path.split("/").some(part => REGENERABLE.has(part));
+export const regenerable = (path: string): boolean => path.split("/").some(part => REGENERABLE.has(part));
 const CHANGED: Record<TreeResult, string> = { removable: "the checkout changed", dirty: "it has uncommitted or ignored files now", unmerged: "its branch is not merged now", skipped: "an agent worked in it since" };
 
 function rotatedTranscripts(conversation: string, agent: string): string[] {

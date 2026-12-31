@@ -18,7 +18,7 @@ import { runSpans } from "./spans";
 import { runTraces } from "./traces";
 import { HEADLESS_FLAGS, MSG_FLAGS, textArgument } from "./text-argument";
 import { runPrompt } from "./prompt";
-import { listBubbles, mergeBubbles, renderMerge, setBubbleDirectory } from "../core/bubbles";
+import { listBubbles, mergeBubbles, mergedAway, recogniseMerged, renderMerge, setBubbleDirectory } from "../core/bubbles";
 import { runBubbleSync, runSync, syncsBubble } from "./sync";
 import { terminalScreen } from "./sync-progress";
 import { runClean } from "./scripts/clean";
@@ -52,6 +52,14 @@ const err = (text: string): void => { process.stderr.write(text); };
 function refuse(error: string): number {
   err(`orca: ${error}\n`);
   return 1;
+}
+
+async function printBubbles(all: boolean, out: (text: string) => void, err: (text: string) => void): Promise<number> {
+  const chats = await listConversations(), bubbles = await recogniseMerged(await listBubbles(), chats);
+  const hidden = all ? [] : bubbles.filter(b => mergedAway(b, bubbles, chats));
+  for (const b of bubbles.filter(entry => !hidden.includes(entry))) out(`${b.id}  ${b.name.padEnd(20)} ${b.directory ?? "(no home folder)"}${b.mergedInto === null ? "" : `  merged into ${b.mergedInto}`}\n`);
+  if (hidden.length > 0) err(`${hidden.length} merged bubble${hidden.length === 1 ? "" : "s"} hidden; orca bubbles --all lists them too\n`);
+  return 0;
 }
 
 const mergeProblem = (unknown: string[]): string => unknown.length > 0 ? `unknown flag ${unknown.join(", ")} for orca bubble merge` : "bubble merge needs two bubbles: <from> <into>";
@@ -103,8 +111,9 @@ export async function main(argv: string[]): Promise<number> {
     return 0;
   }
   if (command === "bubbles") {
-    for (const b of await listBubbles()) out(`${b.id}  ${b.name.padEnd(20)} ${b.directory ?? "(no home folder)"}\n`);
-    return 0;
+    const all = args.includes("--all"), unknown = args.filter(a => a !== "--all");
+    if (unknown.length > 0) return misuse(`unknown argument ${unknown.join(" ")} for orca bubbles`, "orca bubbles [--all]");
+    return printBubbles(all, out, err);
   }
   if (command === "bubble" && args[0] === "merge" && option(args, "--dir") === null) {
     const names = args.slice(1).filter(a => !a.startsWith("--")), unknown = args.slice(1).filter(a => a.startsWith("--") && a !== "--dry-run" && a !== "--force");

@@ -6,8 +6,8 @@ import { bubbleDetails, bubbleRows, type BubbleEntry } from "./bubbles";
 import { plainText } from "./components";
 import { renderWork } from "./work";
 
-const bubble = (id: string, name: string, directory: string): Bubble => ({ id, name, directory, createdAt: "2026-12-19T10:00:00.000Z", plugins: { on: [], off: [] } });
-const entry = (b: Bubble, here: boolean): BubbleEntry => ({ bubble: b, nodes: 3, overview: null, conversations: [], here });
+const bubble = (id: string, name: string, directory: string): Bubble => ({ id, name, directory, createdAt: "2026-12-19T10:00:00.000Z", plugins: { on: [], off: [] }, mergedInto: null });
+const entry = (b: Bubble, here: boolean): BubbleEntry => ({ bubble: b, nodes: 3, overview: null, conversations: [], here, unfinished: null });
 const FOUND = { entries: [entry(bubble("bubble-8b077e7b", "orca", "/work/orca"), true), entry(bubble("bubble-0a1b2c3d", "phoebe-design-system", "/work/phoebe"), false)], loose: [] };
 
 describe("bubbles page", () => {
@@ -30,7 +30,7 @@ describe("bubbles page", () => {
 
   test("the id keeps names whole and the columns aligned at 100 columns", () => {
     const rows = bubbleRows(FOUND, "c-00000001");
-    const screen = renderWork({ tabs: [{ id: "bubbles", title: "Bubbles", count: null }], active: 0, rows, index: 0, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, 100, 24).map(plainText);
+    const screen = renderWork({ tabs: [{ id: "bubbles", title: "Bubbles", count: null, native: true }], active: 0, rows, index: 0, top: 0, pick: null, details: [], detailTop: 0, status: "", error: null }, 100, 24).map(plainText);
     const orca = screen.find(l => l.includes("bubble-8b077e7b")) ?? "";
     const phoebe = screen.find(l => l.includes("bubble-0a1b2c3d")) ?? "";
     expect(phoebe).toContain("phoebe-design-system");
