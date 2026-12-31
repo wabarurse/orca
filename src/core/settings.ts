@@ -7,6 +7,7 @@ import { errorMessage, loadConfig, ok, fail, paths, saveConfig, type Result } fr
 import { busy } from "./daemon/client";
 import { readConversation, saveConversation, type Conversation } from "./conversations";
 import { withStorageLock } from "./lock";
+import { onGoogleOnly } from "./missing-account";
 import { learnCatalog } from "./session";
 import { allAccounts, listedModel, loadRoutes, modelProvider, pluginRoute, pluginRoutes, preferredModel, providerNamed, providerOf, providerWarning, unservedModel } from "./providers";
 
@@ -263,7 +264,10 @@ export async function modelForFirstLogin(chat: Conversation | null): Promise<Res
   const { model } = await loadConfig();
   const signedIn = (await allAccounts(chat?.id ?? null)).filter(account => account.ok);
   const [first] = signedIn;
-  if (first === undefined) return ok(null);
+  if (first === undefined) {
+    if (chat !== null) await onGoogleOnly(chat);
+    return ok(null);
+  }
   const served = async (id: string): Promise<boolean> => {
     const provider = chat === null ? providerFor(id) : await providerOf(chat.id, id);
     return signedIn.some(account => account.provider === provider);

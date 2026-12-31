@@ -208,15 +208,19 @@ What the core is:
   them.
 - Browser sign-ins share `loginOAuth` (`src/api/auth/oauth.ts`). `browserPlace` (`browser-place.ts`) decides whether the
   link opens on this machine or needs the ssh tunnel steps: tmux's session environment first, then `SSH_CONNECTION` /
-  `SSH_TTY`, then a Linux box without a display. A plugin's login runs it in the plugin host, with that process's
-  environment. `missingAccount` (`src/core/missing-account.ts`) is the one check for "no account for this model": the
-  TUI shows it and holds a message until it clears, `orca -p` exits 1 with it.
+  `SSH_TTY`; Linux with neither ssh nor a display gets the link and a port hint. Other multiplexers keep the variables
+  they started with, so those can be stale. A plugin's login runs it in the plugin host, with that process's
+  environment. `missingAccount` (`src/core/missing-account.ts`) is the one check for "no account for this model": it
+  reads saved accounts from disk, asks the plugin host only for a plugin model's provider, and answers "nothing
+  missing" after 1 s, on an error or for an unknown provider. The TUI shows it and holds messages until it clears;
+  `orca -p` exits 1 with it.
 - First run: `enter` (`src/tui/app.ts`) shows `LoginScreen` (`src/tui/login-screen.ts`) before any chat is made or drawn
   when `neverSignedIn` finds no stored account at all. It only looks at files (subscriptions, keys and addresses of any
   provider, Google profiles), so a broken or expired login, or a plugin that is not loaded, never brings it up. "Other
-  ways" makes the chat early, because plugin providers need its host. After the login `modelForFirstLogin`
+  ways" makes the chat early, because plugin providers need its host; going back or quitting removes it. After the login `modelForFirstLogin`
   (`src/core/settings.ts`) moves the default model, and an opened chat's own model, to the account's first model when
-  their provider has no account.
+  their provider has no account. With only a Google account there is no such model, so `onGoogleOnly`
+  (`missing-account.ts`) puts chats made in the TUI on it instead.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% of the window by default (~50k verbatim tail). `[[compaction.overrides]]` in config.toml (`model` exact id,
   optional `account` `<provider>:<name>`, `trigger` 0.05–0.9; `src/config/compaction.ts`, resolved at every boundary by

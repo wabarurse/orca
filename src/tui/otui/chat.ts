@@ -181,8 +181,9 @@ export class ChatView {
       const same = kept.find(old => old.notice.key === notice.key);
       if (same !== undefined) return same;
       const node = this.text(notice.rows, "word");
-      node.flexShrink = 0;
-      if (notice.max !== null) node.maxHeight = notice.max;
+      node.flexShrink = notice.max === null ? 1 : 0;
+      if (notice.max === null) node.minHeight = 1;
+      else node.maxHeight = notice.max;
       this.notices.add(node, index);
       return { notice, node };
     });

@@ -28,7 +28,7 @@ export function apiKeyProfiles(provider: string): string[] {
 
 export function storedProviders(): string[] {
   const root = join(paths.runtime, "auth", "api-keys");
-  return existsSync(root) ? readdirSync(root).filter(name => apiKeyProfiles(name).length > 0) : [];
+  return existsSync(root) ? readdirSync(root).filter(name => providerName(name).ok).sort() : [];
 }
 
 export async function readApiKey(provider: string, profile: string): Promise<string | null> {

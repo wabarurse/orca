@@ -28,6 +28,7 @@ const FIRST: Choice<string>[] = [
   { value: "openai", label: "log in with chatgpt (openai)", detail: "", current: false },
   { value: OTHERS, label: "other ways to log in", detail: "", current: false },
 ];
+const NOTE_ROWS = 4;
 const POLL_MS = 500;
 const FINISH_MS = 3000;
 const QUIT_HINT = "ctrl+c quits";
@@ -38,7 +39,7 @@ const menuOf = (kind: Menu["kind"], choices: Choice<string>[]): Menu =>
 const blank = (count: number): string[] => Array.from({ length: Math.max(0, count) }, () => "");
 const indent = (rows: string[], cols: number): string => " ".repeat(Math.max(0, Math.floor((cols - Math.max(0, ...rows.map(visibleLength))) / 2)));
 const centred = (rows: string[], cols: number): string[] => rows.map(row => `${indent([row], cols)}${row}`);
-const notice = (key: string, rows: string[]): screens.ScreenNotice => ({ key, rows, max: null });
+const notice = (key: string, rows: string[], max: number | null): screens.ScreenNotice => ({ key, rows, max });
 
 export class LoginScreen {
   private stage: Stage = { kind: "menu", menu: menuOf("first", FIRST) };
@@ -46,6 +47,7 @@ export class LoginScreen {
   private created: Conversation | null = null;
   private rowsTop = 0;
   private poll: ReturnType<typeof setInterval> | null = null;
+  private opening: Promise<void> = Promise.resolve();
   private polling = false;
   private ended = false;
   private readonly result = Promise.withResolvers<LoginEnd>();
@@ -90,8 +92,17 @@ export class LoginScreen {
       this.cancel(this.stage.attempt);
       await Promise.race([this.stage.attempt.ended, Bun.sleep(FINISH_MS)]);
     }
-    if (this.created !== null && await neverSignedIn().catch(() => false)) await removeConversation(this.created.id, () => {});
+    await Promise.race([this.opening, Bun.sleep(FINISH_MS)]);
+    if (await neverSignedIn().catch(() => false)) await this.dropCreated();
     this.end({ kind: "quit" });
+  }
+
+  private async dropCreated(): Promise<void> {
+    const chat = this.created;
+    this.created = null;
+    if (chat === null) return;
+    const removed = await removeConversation(chat.id, () => {});
+    if (!removed.ok) this.say(removed.error, true);
   }
 
   private cancel(attempt: Attempt): void {
@@ -120,8 +131,11 @@ export class LoginScreen {
     const step = pickKey(menu.pick, key);
     if (step.kind === "move") menu.pick = step.state;
     if (step.kind !== "done") return;
-    if (step.index === null) this.stage = { kind: "menu", menu: menuOf("first", FIRST) };
-    else await this.choose(menu.values[step.index]);
+    if (step.index === null) {
+      if (menu.kind === "first") return;
+      this.show({ kind: "menu", menu: menuOf("first", FIRST) });
+      await this.dropCreated();
+    } else await this.choose(menu.values[step.index]);
   }
 
   private async action(action: screens.ScreenAction): Promise<void> {
@@ -147,7 +161,7 @@ export class LoginScreen {
   private async choose(value: string | undefined): Promise<void> {
     if (value === undefined) return;
     this.note = null;
-    if (value === OTHERS) { await this.showOthers(); return; }
+    if (value === OTHERS) { this.opening = this.showOthers(); await this.opening; return; }
     const [provider = value, ...flags] = value.split(" ");
     await this.attempt([provider, DEFAULT_PROFILE, ...flags]);
   }
@@ -248,9 +262,9 @@ export class LoginScreen {
       }
       case "attempt": {
         const { question, text } = stage.attempt;
-        if (question === null) return { headline: "", notices: [notice("signing", text.split("\n").map(signInRow))], rows: [], hint: BACK_HINT, cursor: null };
+        if (question === null) return { headline: "", notices: [notice("signing", text.split("\n").map(signInRow), null)], rows: [], hint: BACK_HINT, cursor: null };
         const box = composerRows({ prompt: "› ", input: question.input }, "", "", cols, 3);
-        return { headline: "", notices: [notice("question", [question.prompt])], rows: box.rows, hint: `enter saves · ${BACK_HINT}`, cursor: box.cursor ? { row: box.row, col: box.col } : null };
+        return { headline: "", notices: [notice("question", [question.prompt], NOTE_ROWS)], rows: box.rows, hint: `enter saves · ${BACK_HINT}`, cursor: box.cursor ? { row: box.row, col: box.col } : null };
       }
       case "checking": return { headline: "logged in. checking your models…", notices: [], rows: [], hint: QUIT_HINT, cursor: null };
       case "done": return { headline: "logged in.", notices: [], rows: [], hint: "press enter to continue", cursor: null };
@@ -262,7 +276,7 @@ export class LoginScreen {
     const { terminal } = this.deps;
     const { cols, rows } = terminal;
     const body = this.body(cols, rows);
-    const notes = this.note === null ? [] : [notice("note", centred([this.note.error ? errorText(this.note.text) : dim(this.note.text)], cols))];
+    const notes = this.note === null ? [] : [notice("note", centred([this.note.error ? errorText(this.note.text) : dim(this.note.text)], cols), NOTE_ROWS)];
     const notices = [...body.notices, ...notes];
     const lead = notices.length > 0 ? [""] : [];
     const footer = [...lead, ...body.rows, ...(body.rows.length > 0 ? [""] : []), ...centred([dim(body.hint)], cols)];

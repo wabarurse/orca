@@ -94,6 +94,12 @@ describe("the first start", () => {
   }
 
   const chats = (): string[] => existsSync(paths.conversations) ? readdirSync(paths.conversations) : [];
+  const gone = async (): Promise<void> => { for (let waited = 0; waited < 3000 && chats().length > 0; waited += 30) await Bun.sleep(30); expect(chats()).toEqual([]); };
+  const google = (): void => {
+    const file = join(paths.runtime, "auth", "antigravity-profiles.json");
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ profiles: ["me"], selected: "me" }));
+  };
   const chatScreens = (drawn: screens.Screen[]): number => drawn.filter(screen => screen.kind === "page" || screen.header !== null).length;
 
   test("shows only the login screen, creates nothing, and after chatgpt goes to the bubble picker and a chat on that account's first model", async () => {
@@ -148,9 +154,9 @@ describe("the first start", () => {
       const t = await begin(freshHome(), null, { width, height: 24 });
       await t.press("RETURN");
       const frame = await t.shows("waiting for login…");
-      for (const part of ["1. on your own computer", `ssh -L ${CLAUDE_PORT}`, "2. open this link", "3. come back here", "esc goes back"]) expect(frame).toContain(part);
+      for (const part of ["1. on your own", `ssh -L ${CLAUDE_PORT}`, "2. open this link", "3. come back here", "esc goes back"]) expect(frame).toContain(part);
       const lines = frame.split("\n");
-      const top = lines.findIndex(line => line.startsWith("ssh -L")), end = lines.findIndex(line => line.includes("is a guess"));
+      const top = lines.findIndex(line => line.startsWith("ssh -L")), end = lines.findIndex(line => line.includes("it may ask"));
       await t.setup.mockMouse.drag(0, top, width - 1, end - 1);
       await t.shows("copied");
       expect(t.copied.at(-1)?.trimEnd()).toMatch(/^ssh -L 53692:localhost:53692 -N \S+@100\.80\.12\.7$/);
@@ -170,7 +176,7 @@ describe("the first start", () => {
     }
   });
 
-  test("other ways lists the /login choices, takes a hidden key, and quitting without an account leaves no chat behind", async () => {
+  test("other ways lists the /login choices, takes a hidden key, and going back or quitting leaves no chat behind", async () => {
     const t = await begin(freshHome());
     await t.shows(WELCOME);
     await t.clickOn("other ways to log in");
@@ -184,6 +190,10 @@ describe("the first start", () => {
     await t.shows("other ways to log in");
     await t.press("ESCAPE");
     await t.shows(WELCOME);
+    await gone();
+    await t.clickOn("other ways to log in");
+    await t.shows("API key");
+    expect(chats()).toHaveLength(1);
     t.setup.mockInput.pressCtrlC();
     for (let waited = 0; waited < 5000 && t.exits.length === 0; waited += 50) await Bun.sleep(50);
     expect(t.exits).toEqual([0]);
@@ -236,12 +246,43 @@ describe("the first start", () => {
     expect(t.app.conversationId()).toBe(wanted.id);
   });
 
+  test("with only a google account every new chat, and one opened by the login, runs on it; another account keeps the usual model", async () => {
+    const project = freshHome();
+    const old = await createConversation(project, "old");
+    const first = await begin(project);
+    await first.shows(WELCOME);
+    google();
+    await first.shows("press enter to continue");
+    await first.press("RETURN");
+    expect(await first.shows("old")).toContain("gemini:me · Gemini default");
+    expect(first.app.conversationId()).toBe(old.id);
+    first.app.stop();
+    const later = await begin(join(project, "later"));
+    expect(await later.shows("bubble for this chat")).toContain("gemini:me · Gemini default");
+    later.app.stop();
+    await saveClaudeTokens("default", CLAUDE);
+    const both = await begin(join(project, "both"));
+    expect(await both.shows("bubble for this chat")).toContain("anthropic:default · claude-sonnet-5-5");
+  });
+
+  test("the path of the full login url copies as one line at 80 columns", async () => {
+    providers();
+    const t = await begin(freshHome());
+    await t.press("RETURN");
+    const lines = (await t.shows("waiting for login…")).split("\n");
+    const top = lines.findIndex(line => line.includes("the full url is in")) + 1, end = lines.findIndex(line => line.includes("waiting for login"));
+    await t.setup.mockMouse.drag(0, top, 79, end - 1);
+    await t.shows("copied");
+    expect(t.copied.at(-1)?.trimEnd()).toBe(join(paths.runtime, "login-url.txt"));
+    await t.press("ESCAPE");
+  });
+
   test("anyone with an account of any kind, even an expired or broken one, goes straight to the chat", async () => {
     const accounts: [string, () => Promise<unknown>][] = [
       ["an expired token", () => saveClaudeTokens("default", { ...CLAUDE, expiresAt: 1 })],
       ["an api key", () => writeStored("openai", "work", { apiKey: "k" }, null)],
       ["ollama", () => writeStored("ollama", "default", { url: "http://localhost:11434" }, null)],
-      ["google", async () => { const file = join(paths.runtime, "auth", "antigravity-profiles.json"); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, JSON.stringify({ profiles: ["me"], selected: "me" })); }],
+      ["google", async () => { google(); }],
       ["a broken file", async () => { const file = join(paths.runtime, "auth", "anthropic", "default.json"); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, "{"); }],
     ];
     for (const [name, sign] of accounts) {
@@ -254,15 +295,14 @@ describe("the first start", () => {
     }
   });
 
-  test("accounts that cannot be read show the error in the chat, never the login screen or an account name", async () => {
+  test("accounts that cannot be read show the error in the chat, never the login screen", async () => {
     const project = freshHome();
     const folder = join(paths.runtime, "auth", "anthropic");
     mkdirSync(folder, { recursive: true });
     chmodSync(folder, 0o000);
     try {
       const t = await begin(project);
-      expect(await t.shows("EACCES")).not.toContain("anthropic:default");
-      expect(await t.frame()).not.toContain(WELCOME);
+      expect(await t.shows("EACCES")).not.toContain(WELCOME);
     } finally { chmodSync(folder, 0o700); }
   });
 

@@ -14,7 +14,8 @@ import { beginBubbleDelete, previewBubbleDelete, type DeletePreview, type Remova
 import { removeConversation, renameConversation, renameNamedBubble } from "../core/lifecycle";
 import { ensureDaemon, say, unsay } from "../core/daemon/client";
 import { readLive } from "../core/daemon/live";
-import { missingAccount, missingAccountText, neverSignedIn, type MissingAccount } from "../core/missing-account";
+import { browserPlace, thisMachine } from "../api/auth/browser-place";
+import { missingAccount, missingAccountText, neverSignedIn, onGoogleOnly, type MissingAccount } from "../core/missing-account";
 import { saveImage } from "../core/images";
 import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type CommandContext, type CoreCommand, type Run } from "../core/commands";
 import { readInputHistory, recordInput, remember } from "../core/input-history";
@@ -150,6 +151,12 @@ const POLL_MS = 250;
 const FRAME_MS = 40;
 const NOTE_ROWS = 4;
 const NOT_SIGNED_IN = "not signed in";
+const QUESTION_ROWS = 6;
+type Unsent = { text: string; images: string[] };
+const joined = (first: Unsent, then: Unsent): Unsent => ({
+  text: [first.text, then.text].filter(text => text.trim().length > 0).join("\n\n"),
+  images: [...new Set([...first.images, ...then.images])],
+});
 const SLOW_MS = 2000;
 const WAKE_AGAIN_MS = 30_000;
 const PLUGIN_WAIT_MS = 1000;
@@ -166,10 +173,16 @@ async function chatToOpen({ conversation, directory }: Pick<AppDeps, "conversati
   return asked ?? (await listConversations()).find(c => c.directory === directory) ?? null;
 }
 
+async function newChat(directory: string): Promise<Conversation> {
+  const chat = await createConversation(directory, null);
+  return onGoogleOnly(chat).catch(() => chat);
+}
+
 export async function enter(app: App, deps: AppDeps): Promise<void> {
-  if (!await neverSignedIn().catch(() => false)) { await app.start(); return; }
+  const signedOut = await neverSignedIn().then(ok, (error: unknown) => fail(errorMessage(error)));
+  if (!signedOut.ok || !signedOut.data) { await app.start(false, signedOut.ok ? null : signedOut.error); return; }
   const login = await new LoginScreen(deps, await chatToOpen(deps)).run();
-  if (login.kind === "in") { await app.start(login.created); return; }
+  if (login.kind === "in") { await app.start(login.created, null); return; }
   app.stop();
   deps.exit(0);
 }
@@ -201,7 +214,7 @@ export class App {
   private noteError = false;
   private copied = "";
   private missing: MissingAccount | null = null;
-  private held: { input: TextInput; text: string } | null = null;
+  private readonly held = new Map<TextInput, Unsent>();
   private signing: { controller: AbortController; text: string } | null = null;
   private shownError: string | null = null;
   private open = new Set<string>();
@@ -291,9 +304,9 @@ export class App {
 
   private failed(error: unknown): void { this.flash(errorMessage(error), true); }
 
-  async start(created = false): Promise<void> {
+  async start(created = false, problem: string | null = null): Promise<void> {
     const existing = await chatToOpen(this.deps);
-    this.switchTo(existing ?? await createConversation(this.deps.directory, null), "close");
+    this.switchTo(existing ?? await newChat(this.deps.directory), "close");
     const fresh = created || existing === null;
     this.deps.terminal.onKey(key => { this.key(key).catch((error: unknown) => { this.failed(error); }); });
     this.deps.terminal.onResize(() => { this.draw(); });
@@ -302,8 +315,9 @@ export class App {
     this.deps.terminal.open();
     this.timer = setInterval(() => { if (this.polling === null) this.poll().catch((error: unknown) => { this.failed(error); }); }, POLL_MS);
     this.frame = setInterval(() => { if (this.animating()) this.draw(); }, FRAME_MS);
-    await this.poll().catch((error: unknown) => { this.failed(error); });
+    await this.poll();
     await this.settling;
+    if (problem !== null) this.flash(problem, true);
     if (fresh) this.offerBubble().catch((error: unknown) => { this.failed(error); });
   }
 
@@ -808,6 +822,12 @@ export class App {
 
   private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.copied = ""; this.draw(); }
 
+  private async copySelection(text: string): Promise<void> {
+    const done = await this.copyText(text);
+    if (done.ok) this.noteCopied(`copied ${text.length} character${text.length === 1 ? "" : "s"}`);
+    else this.flash(`copy failed: ${done.error}`, true);
+  }
+
   private noteCopied(text: string): void {
     if (this.page !== null || this.palette !== null) { this.flash(text); return; }
     this.copied = text;
@@ -955,29 +975,38 @@ export class App {
     if (text.length > 0) await this.remember(text);
     else this.history = browsing(this.history.entries);
     if (text.startsWith("/")) { await this.command(text); return; }
-    try {
-      if (await this.holdWithoutAccount(text)) return;
-      await say(this.conversation.id, text, this.images, delivery);
-    } catch (error) { this.input.setValue(text); this.failed(error); return; }
+    const id = this.conversation.id, input = this.input, images = this.images;
     this.images = [];
+    try {
+      if (await this.holdWithoutAccount(id, input, { text, images })) return;
+      await say(id, text, images, delivery);
+    } catch (error) { this.putBack(input, { text, images }); this.failed(error); return; }
     this.deps.terminal.scroll("end");
-    await this.startDaemon(this.conversation.id);
+    await this.startDaemon(id);
     await this.poll();
   }
 
-  private async holdWithoutAccount(text: string): Promise<boolean> {
-    const input = this.input;
-    this.missing = await this.deps.missingAccount(this.conversation.id);
-    if (this.missing === null) return false;
-    this.held = { input, text };
+  private async holdWithoutAccount(id: string, input: TextInput, message: Unsent): Promise<boolean> {
+    const missing = await this.deps.missingAccount(id);
+    if (this.conversation.id === id) this.missing = missing;
+    if (missing === null) return false;
+    const held = this.held.get(input);
+    this.held.set(input, held === undefined ? message : joined(held, message));
     this.draw();
     return true;
   }
 
   private giveBackHeld(): void {
-    if (this.held === null || this.missing !== null) return;
-    if (this.held.input.value.length === 0) this.held.input.setValue(this.held.text);
-    this.held = null;
+    const held = this.held.get(this.input);
+    if (held === undefined || this.missing !== null) return;
+    this.held.delete(this.input);
+    this.putBack(this.input, held);
+  }
+
+  private putBack(input: TextInput, message: Unsent): void {
+    const draft = joined(message, { text: input.value, images: input === this.input ? this.images : [] });
+    input.setValue(draft.text);
+    this.images = input === this.input ? draft.images : [...new Set([...this.images, ...message.images])];
   }
 
   private async takeBack(): Promise<void> {
@@ -1095,7 +1124,7 @@ export class App {
   private async newConversation(bubble: string | null = null): Promise<void> {
     const choice = bubble !== null ? { kind: "join" as const, id: bubble } : await this.chooseBubble("bubble for the new chat");
     if (choice === null) return;
-    const created = await createConversation(this.folder(), null);
+    const created = await newChat(this.folder());
     const applied = await this.applyBubble(created.id, choice);
     if (!applied) return;
     this.page = null;
@@ -1206,7 +1235,7 @@ export class App {
 
   private async leave(gone: Conversation, progress: { text: string; error: boolean }): Promise<void> {
     const other = await this.nextOrc(gone);
-    this.switchTo(other ?? await createConversation(gone.directory, null), "keep");
+    this.switchTo(other ?? await newChat(gone.directory), "keep");
     await this.loading;
     this.flash(progress.text, progress.error);
   }
@@ -1418,9 +1447,7 @@ export class App {
     } else if (action.kind === "wheel") {
       this.inputWheel(action.dir, action.row);
     } else if (action.kind === "copy") {
-      const text = action.text;
-      this.copyText(text).then(done => { if (done.ok) this.noteCopied(`copied ${text.length} character${text.length === 1 ? "" : "s"}`); else this.flash(`copy failed: ${done.error}`, true); },
-        (error: unknown) => { this.failed(error); });
+      this.copySelection(action.text).catch((error: unknown) => { this.failed(error); });
     } else if (action.kind === "hover") {
       this.current?.chat.components.hover(action.url);
     } else {
@@ -1710,7 +1737,7 @@ export class App {
   private accountRows(): string[] {
     if (this.missing === null || this.signing !== null) return [];
     const needed = dim(missingAccountText(this.missing, "tui"));
-    return this.held?.input === this.input ? [needed, errorText("your message was not sent. it comes back here once that's done.")] : [needed];
+    return this.held.has(this.input) ? [needed, errorText("your message was not sent. it comes back here once that's done.")] : [needed];
   }
 
   private notices(cols: number): screens.ScreenNotice[] {
@@ -1721,11 +1748,11 @@ export class App {
       shown("account", this.accountRows()),
       shown("signing", this.signing === null ? [] : this.signing.text.split("\n").map(signInRow)),
       shown("note", this.note.length === 0 ? [] : [this.noteError ? errorText(this.note) : dim(this.note)], NOTE_ROWS),
-      shown("copied", this.copied.length === 0 ? [] : [dim(this.copied)]),
-      shown("queued", waiting.map(m => dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols)))),
-      shown("images", this.images.length === 0 ? [] : [dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached · ctrl+x remove`)]),
-      shown("others", others === null ? [] : [others]),
-      shown("question", this.modal?.kind === "confirm" ? [this.modalLine(this.modal)] : []),
+      shown("copied", this.copied.length === 0 ? [] : [dim(this.copied)], 1),
+      shown("queued", waiting.map(m => dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols))), 4),
+      shown("images", this.images.length === 0 ? [] : [dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached · ctrl+x remove`)], 1),
+      shown("others", others === null ? [] : [others], 1),
+      shown("question", this.modal?.kind === "confirm" ? [this.modalLine(this.modal)] : [], QUESTION_ROWS),
     ].filter(notice => notice.rows.length > 0);
   }
 
@@ -1770,7 +1797,7 @@ export function contextLine(used: number | null, model: string): string {
 }
 
 async function openUrl(url: string): Promise<Result<null>> {
-  if (process.env.SSH_CONNECTION !== undefined) return fail("over ssh, open it yourself");
+  if ((await browserPlace(thisMachine())).kind === "elsewhere") return fail("over ssh, open it yourself");
   const opener = process.platform === "darwin" ? "/usr/bin/open" : process.platform === "linux" ? Bun.which("xdg-open") : null;
   if (opener === null) return fail("no browser opener (xdg-open) found");
   try {

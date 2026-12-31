@@ -1,17 +1,20 @@
-import { hostname, userInfo } from "node:os";
+import { userInfo } from "node:os";
 
 export type Machine = {
   env: Record<string, string | undefined>;
   platform: string;
   user: string;
-  host: string;
   tmuxConnection: () => Promise<string | null>;
 };
 export type SshTarget = { login: string; port: string | null };
-export type BrowserPlace = { kind: "here" } | { kind: "elsewhere"; ssh: SshTarget };
+export type BrowserPlace = { kind: "here" } | { kind: "no-browser" } | { kind: "elsewhere"; ssh: SshTarget };
+
+export const UNKNOWN_LOGIN = "you@your-server";
 
 const TMUX_WAIT_MS = 1000;
 const PRIVATE_ADDRESS = /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|f[cd][0-9a-f]{2}:)/i;
+const SAFE_USER = /^[\w][\w.-]*$/;
+const SAFE_ADDRESS = /^[0-9a-f][0-9a-f.:]*$/i;
 const LOCAL_ONLY_ADDRESS = /^(?:127\.|::1$|fe80:)/i;
 
 const present = (value: string | undefined): value is string => value !== undefined && value !== "";
@@ -25,10 +28,10 @@ async function tmuxConnection(): Promise<string | null> {
 }
 
 function userName(): string {
-  try { return userInfo().username; } catch { return process.env.USER ?? "you"; }
+  try { return userInfo().username; } catch { return process.env.USER ?? ""; }
 }
 
-export const thisMachine = (): Machine => ({ env: process.env, platform: process.platform, user: userName(), host: hostname(), tmuxConnection });
+export const thisMachine = (): Machine => ({ env: process.env, platform: process.platform, user: userName(), tmuxConnection });
 
 async function sshSession({ env, tmuxConnection: ask }: Machine): Promise<{ ssh: boolean; connection: string }> {
   const attached = present(env.TMUX) ? await ask() : null;
@@ -44,14 +47,14 @@ function hasBrowser({ env, platform }: Machine): boolean {
 function sshTarget(connection: string, machine: Machine): SshTarget {
   const [client = "", , server = "", port = "22"] = connection.split(" ").map(part => part.replace(/^::ffff:/i, ""));
   const behindNat = PRIVATE_ADDRESS.test(server) && !PRIVATE_ADDRESS.test(client);
-  const reachable = server !== "" && !behindNat && !LOCAL_ONLY_ADDRESS.test(server);
-  return { login: `${machine.user}@${reachable ? server : machine.host}`, port: port === "22" ? null : port };
+  const known = SAFE_USER.test(machine.user) && SAFE_ADDRESS.test(server) && !behindNat && !LOCAL_ONLY_ADDRESS.test(server);
+  return { login: known ? `${machine.user}@${server}` : UNKNOWN_LOGIN, port: port === "22" || !/^\d+$/.test(port) ? null : port };
 }
 
 export async function browserPlace(machine: Machine): Promise<BrowserPlace> {
   const session = await sshSession(machine);
-  if (!session.ssh && hasBrowser(machine)) return { kind: "here" };
-  return { kind: "elsewhere", ssh: sshTarget(session.connection, machine) };
+  if (session.ssh) return { kind: "elsewhere", ssh: sshTarget(session.connection, machine) };
+  return { kind: hasBrowser(machine) ? "here" : "no-browser" };
 }
 
 export function tunnelCommand(port: string, target: SshTarget): string {
