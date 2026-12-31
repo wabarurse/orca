@@ -13,7 +13,7 @@ import { agentEnv } from "../tools/bash";
 import { ensureDataDirs } from "../bubbles";
 import { trustState } from "../trust";
 import { plainRunner } from "./plain";
-import { beginRun, held, listRuns, live, liveNow, newRun, pidPatch, readRun, running, updateOwnRun, type RunRecord } from "./runs";
+import { beginRun, held, listRuns, live, liveNow, newRun, pidPatch, readRun, running, updateOwnRun, whileSpawning, type RunRecord } from "./runs";
 import { slug, workspaceFor } from "./worktree";
 import { z } from "zod";
 
@@ -123,13 +123,15 @@ export function runtimeFor(conversation: string, self: string, confirm: (questio
         await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
         return { ...toInfo(existing), state: "running", delivered: true };
       }
-      const available = await runnerNames(conversation);
-      if (request.runner !== null && !available.includes(request.runner)) throw new Error(`unknown runner ${request.runner}; this bubble has ${available.join(", ")}`);
-      if (wanted.model !== null || wanted.effort !== null) settled(await checkAgentModel(conversation, chosen));
-      const cwd = settled(await workspaceFor(conversation, meta.directory, request.branch));
-      await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
-      const record = { ...newRun({ conversation, agent, role: shape.bundle.role, bundle: shape.bundle.name, branch: request.branch, runner: request.runner ?? (await selectedRunner(conversation)).name }), ...chosen };
-      const begun = await beginRun(record);
+      const { record, cwd, begun } = await whileSpawning(conversation, agent, async () => {
+        const available = await runnerNames(conversation);
+        if (request.runner !== null && !available.includes(request.runner)) throw new Error(`unknown runner ${request.runner}; this bubble has ${available.join(", ")}`);
+        if (wanted.model !== null || wanted.effort !== null) settled(await checkAgentModel(conversation, chosen));
+        const cwd = settled(await workspaceFor(conversation, meta.directory, request.branch));
+        await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
+        const record = { ...newRun({ conversation, agent, role: shape.bundle.role, bundle: shape.bundle.name, branch: request.branch, runner: request.runner ?? (await selectedRunner(conversation)).name }), ...chosen };
+        return { record, cwd, begun: await beginRun(record) };
+      });
       if (begun.run !== record.run) return { ...toInfo(begun), state: "running", delivered: true };
       const started = settled(await launch(record, cwd, ["--bundle", shape.bundle.name, "--branch", request.branch, "--cwd", cwd, ...(request.fresh ? ["--fresh"] : [])]));
       return { ...toInfo(started), delivered: false };

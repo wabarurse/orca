@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -22,6 +22,8 @@ import { write } from "./write";
 import { behaviorTool } from "./behavior";
 import { memory } from "./memory";
 import { subagent } from "./subagent";
+import { paths } from "../../config";
+import { applyPlan, scanStorage } from "../clean";
 import { createConversation } from "../conversations";
 import { leaveBubbles } from "../bubbles";
 import { ensureBuiltinSkills } from "../builtin-skills";
@@ -460,14 +462,14 @@ describe("the inbox tool", () => {
     return { result, queued: (await pending(conversation, to)).map(row => `${row.message.from}: ${row.message.text}`) };
   }
 
-  test("a message to an agent whose process is alive, to one that started a moment ago, to the orchestrator or to an unknown agent is answered with sent to", async () => {
+  test("a message to an agent whose process is alive, to one that started a moment ago, to the orchestrator or to the user is answered with sent to", async () => {
     const chat = await createConversation(home.path(), "running");
     const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
     try {
       await record(chat.id, "live", { state: "running", pid: child.pid });
       await record(chat.id, "answered", { state: "reported", reported: true, pid: child.pid });
       await record(chat.id, "starting", {});
-      for (const to of ["worker-live", "worker-answered", "worker-starting", "orchestrator", "worker-unknown"])
+      for (const to of ["worker-live", "worker-answered", "worker-starting", "orchestrator", "user"])
         expect([to, await send(chat.id, to)]).toEqual([to, { result: `sent to ${to}`, queued: ["worker-sender: are you there"] }]);
     } finally {
       child.kill();
@@ -494,5 +496,35 @@ describe("the inbox tool", () => {
     const last: [string, string][] = [["crashed", "running"], ["killed", "reported"], ["unstarted", "starting"]];
     for (const [branch, state] of last)
       expect(await send(chat.id, `worker-${branch}`)).toEqual({ result: queuedFor(branch, `no live process, last state ${state}`), queued: ["worker-sender: are you there"] });
+  });
+
+  test("a message to an ended agent is still queued after orca clean ran", async () => {
+    const chat = await createConversation(home.path(), "cleaned");
+    await record(chat.id, "old", { state: "exited", endedAt: ENDED });
+    await applyPlan(await scanStorage());
+    expect(await send(chat.id, "worker-old")).toEqual({ result: queuedFor("old", `exited at ${ENDED}`), queued: ["worker-sender: are you there"] });
+  });
+
+  test("a message to a name that is no agent of this chat is refused with the running agents and the way to another chat, and no file is written in any chat", async () => {
+    const chat = await createConversation(home.path(), "here"), quiet = await createConversation(home.path(), "quiet"), other = await createConversation(home.path(), "other"), twin = await createConversation(home.path(), "twin");
+    for (const [n, branch] of ["a", "b", "c", "d", "e", "fix"].entries()) await record(chat.id, branch, { startedAt: new Date(Date.now() - 10_000 + n).toISOString() });
+    await record(chat.id, "sender", {});
+    await record(chat.id, "gone", { state: "exited", endedAt: ENDED });
+    await record(other.id, "theirs", {});
+    for (const id of [other.id, twin.id]) await record(id, "shared", {});
+    const here = "running here: worker-fix, worker-e, worker-d, worker-c, worker-b and 1 more";
+    const refusals: [string, string, string][] = [
+      [chat.id, "worker-fxi", `not sent: no agent worker-fxi in this chat (${here})`],
+      [quiet.id, "worker-fxi", "not sent: no agent worker-fxi in this chat (no other agent is running here)"],
+      [chat.id, chat.id, `not sent: no agent ${chat.id} in this chat (${here})`],
+      [chat.id, other.id, `not sent: no agent ${other.id} in this chat (${here}); it is another chat, reach it with orca msg "text" --conversation ${other.id}`],
+      [chat.id, "worker-theirs", `not sent: no agent worker-theirs in this chat (${here}); an agent of that name belongs to ${other.id}, reach that chat's orchestrator with orca msg "text" --conversation ${other.id}`],
+    ];
+    for (const [from, to, error] of refusals) await expect(send(from, to)).rejects.toThrow(new Error(error));
+    const shared = await send(chat.id, "worker-shared").then(() => "sent", (error: unknown) => String(error));
+    expect(shared).toContain(other.id);
+    expect(shared).toContain(twin.id);
+    expect(shared).toEndWith("--conversation <id>");
+    expect([chat, quiet, other, twin].filter(c => existsSync(paths.inboxes(c.id)))).toEqual([]);
   });
 });

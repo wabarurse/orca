@@ -3,7 +3,7 @@ import { mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { parseJson, paths } from "../../config";
 import { writeAtomic } from "../conversations";
-import { lockOwner, ownerAlive, pidAlive, processStart, withStorageLock, type LockOwner } from "../lock";
+import { lockHeld, lockOwner, ownerAlive, pidAlive, processStart, tryStorageLock, withStorageLock, type LockOwner } from "../lock";
 import type { AgentInfo } from "../tools/registry";
 import { z } from "zod";
 import { RoleRecord } from "../roles";
@@ -111,6 +111,15 @@ export async function holder(conversation: string, agent: string): Promise<LockO
 
 export async function held(record: RunRecord): Promise<boolean> {
   return live(record) || (active(record) && await holder(record.conversation, record.agent) !== null);
+}
+
+const spawningPath = (conversation: string, agent: string): string => join(paths.runs(conversation), `${agent}.spawning`);
+
+export const spawning = (conversation: string, agent: string): Promise<boolean> => lockHeld(spawningPath(conversation, agent));
+
+export async function whileSpawning<T>(conversation: string, agent: string, action: () => Promise<T>): Promise<T> {
+  const release = await tryStorageLock(spawningPath(conversation, agent), conversation);
+  try { return await action(); } finally { if (release !== null) await release(); }
 }
 
 export const STARTING_GRACE_MS = 30_000;

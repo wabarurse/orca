@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fail, paths, saveConfig, type Result } from "../../config";
 import { fakeProvider } from "../../test/fake-provider";
@@ -14,6 +14,7 @@ import { pluginHash, registerBuiltins } from "../plugins/loader";
 import { noLinks } from "../plugins/testing";
 import { defineBackground, definePlugin, noHooks, type Launch, type Runner } from "../plugins/types";
 import type { ToolContext } from "../tools/registry";
+import { inbox } from "../tools/inbox";
 import { subagent } from "../tools/subagent";
 import { openTranscript } from "../transcript";
 import { launchCommand } from "./launch";
@@ -94,7 +95,7 @@ describe("an agent is started once", () => {
       const transcript = openTranscript(paths.transcript(c.id, agent));
       return transcript.all().flatMap(e => e.type === "message" ? e.inbox.map(m => m.text) : []);
     };
-    return { c, agent, repo, runtime, spawn, seen, inGate, briefs, open: (): void => { writeFileSync(gate, ""); } };
+    return { c, agent, repo, ctx, runtime, spawn, seen, inGate, briefs, open: (): void => { writeFileSync(gate, ""); } };
   }
 
   const orders: Order[] = ["the agent writes its pid before the runner returns", "the runner returns before the agent boots"];
@@ -116,6 +117,24 @@ describe("an agent is started once", () => {
         second: `${s.agent} got the brief as a message (bundle worker, log ${log})`, starts: 1, ended: true, briefs: ["first brief", "second brief"] });
     }, 90_000);
   }
+
+  test("a message sent while the agent's worktree is still being made is accepted and the agent reads it", async () => {
+    const s = await stage("early", "the agent writes its pid before the runner returns", [[text("done")]]);
+    const reached = join(home.path(), "checkout.reached"), checkout = join(home.path(), "checkout.gate");
+    gates.push(checkout);
+    mkdirSync(join(s.repo, ".git", "hooks"), { recursive: true });
+    writeFileSync(join(s.repo, ".git", "hooks", "post-checkout"), `#!/bin/sh\ntouch '${reached}'\ni=0\nwhile [ ! -e '${checkout}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\n`, { mode: 0o755 });
+    const spawned = s.spawn("the brief");
+    const waiting = await until(() => existsSync(reached));
+    const recorded = await readRun(s.c.id, s.agent);
+    const sent = await inbox.run({ to: s.agent, text: "early word" }, { ...s.ctx, agent: "worker-sender", role: "worker" }).catch(String);
+    writeFileSync(checkout, "");
+    await spawned;
+    const booted = await s.inGate();
+    s.open();
+    await until(async () => (await readRun(s.c.id, s.agent))?.state === "exited");
+    expect({ waiting, recorded, sent, booted, briefs: s.briefs() }).toEqual({ waiting: true, recorded: null, sent: `sent to ${s.agent}`, booted: true, briefs: ["early word", "the brief"] });
+  }, 90_000);
 
   test("a second process for an agent that is alive refuses to start: the record and the transcript stay as they were, and its inbox reaches the live agent", async () => {
     const s = await stage("twice", "the agent writes its pid before the runner returns", [[text("done")]]);
