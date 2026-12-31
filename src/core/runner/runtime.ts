@@ -125,6 +125,18 @@ function refuseWhileHeld(agent: string): void {
   if (held !== null) throw new Error(heldText(agent, held));
 }
 
+type Preparing = { conversation: string; agent: string; self: string; directory: string; bundle: Pick<RunRecord, "role"> & { name: string }; chosen: Pick<RunRecord, "model" | "effort">; request: SpawnRequest };
+
+async function prepareRun({ conversation, agent, self, directory, bundle, chosen, request }: Preparing): Promise<{ record: RunRecord; made: string; begun: RunRecord }> {
+  const available = await runnerNames(conversation);
+  if (request.runner !== null && !available.includes(request.runner)) throw new Error(`unknown runner ${request.runner}; this bubble has ${available.join(", ")}`);
+  if (request.model !== null || request.effort !== null) settled(await checkAgentModel(conversation, chosen));
+  const made = settled(await workspaceFor(conversation, directory, request.branch));
+  await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
+  const record = { ...newRun({ conversation, agent, role: bundle.role, bundle: bundle.name, branch: request.branch, runner: request.runner ?? (await selectedRunner(conversation)).name }), ...chosen, trace: spawnTrace() };
+  return { record, made, begun: await beginRun(record) };
+}
+
 export function runtimeFor(conversation: string, self: string, confirm: (question: string) => Promise<boolean>): Runtime {
   return {
     async spawn(request: SpawnRequest): Promise<Spawned> {
@@ -145,15 +157,7 @@ export function runtimeFor(conversation: string, self: string, confirm: (questio
         return { ...toInfo(existing), state: "running", delivered: true };
       }
       refuseWhileHeld(agent);
-      const { record, made, begun } = await whileSpawning(conversation, agent, async () => {
-        const available = await runnerNames(conversation);
-        if (request.runner !== null && !available.includes(request.runner)) throw new Error(`unknown runner ${request.runner}; this bubble has ${available.join(", ")}`);
-        if (wanted.model !== null || wanted.effort !== null) settled(await checkAgentModel(conversation, chosen));
-        const made = settled(await workspaceFor(conversation, meta.directory, request.branch));
-        await put(conversation, agent, self, request.brief, { images: request.images, delivery: "steer" });
-        const record = { ...newRun({ conversation, agent, role: shape.bundle.role, bundle: shape.bundle.name, branch: request.branch, runner: request.runner ?? (await selectedRunner(conversation)).name }), ...chosen, trace: spawnTrace() };
-        return { record, made, begun: await beginRun(record) };
-      });
+      const { record, made, begun } = await whileSpawning(conversation, agent, () => prepareRun({ conversation, agent, self, directory: meta.directory, bundle: shape.bundle, chosen, request }));
       if (begun.run !== record.run) return { ...toInfo(begun), state: "running", delivered: true };
       const cwd = await workspaceStill(conversation, meta.directory, request.branch, made);
       const started = settled(await launch(record, cwd, ["--bundle", shape.bundle.name, "--branch", request.branch, "--cwd", cwd, ...(request.fresh ? ["--fresh"] : [])]));

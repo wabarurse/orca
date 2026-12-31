@@ -7,7 +7,6 @@ import type { Tool, ToolContext } from "./registry";
 const ADDRESS = /^(orchestrator|user|[a-z][a-z0-9]*-[\w.-]+)$/;
 
 const NAMES_SHOWN = 5;
-const CHATS_SHOWN = 3;
 
 async function runningNames(ctx: ToolContext): Promise<string> {
   const others = (await listRuns(ctx.conversation)).filter(run => run.agent !== "orchestrator" && run.agent !== ctx.agent);
@@ -17,18 +16,14 @@ async function runningNames(ctx: ToolContext): Promise<string> {
   return `running here: ${names.slice(0, NAMES_SHOWN).join(", ")}${left > 0 ? ` and ${left} more` : ""}`;
 }
 
-async function elsewhere(ctx: ToolContext, to: string): Promise<string> {
-  const chats = (await listConversations()).map(chat => chat.id).filter(id => id !== ctx.conversation);
-  if (chats.includes(to)) return `; it is another chat, reach it with orca msg "text" --conversation ${to}`;
-  const owners = chats.filter(id => agentNames(id).has(to)).slice(0, CHATS_SHOWN);
-  const [first] = owners;
-  if (first === undefined) return "";
-  return `; an agent of that name belongs to ${owners.join(", ")}, reach that chat's orchestrator with orca msg "text" --conversation ${owners.length === 1 ? first : "<id>"}`;
+async function otherChat(ctx: ToolContext, to: string): Promise<string> {
+  if (to === ctx.conversation || !(await listConversations()).some(chat => chat.id === to)) return "";
+  return `; it is another chat: only if the user wants that chat messaged, use orca msg "text" --conversation ${to}`;
 }
 
 async function refuseUnknown(ctx: ToolContext, to: string): Promise<void> {
   if (await spawning(ctx.conversation, to) || agentNames(ctx.conversation).has(to)) return;
-  throw new Error(`not sent: no agent ${to} in this chat (${await runningNames(ctx)})${await elsewhere(ctx, to)}`);
+  throw new Error(`not sent: no agent ${to} in this chat (${await runningNames(ctx)})${await otherChat(ctx, to)}`);
 }
 
 async function notRunning(conversation: string, agent: string): Promise<{ state: string; branch: string } | null> {

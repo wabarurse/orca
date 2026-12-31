@@ -117,7 +117,7 @@ export function forgetRun(conversation: string, agent: string, still: (current: 
     const current = await readRun(conversation, agent);
     if (current === null || current.agent === "orchestrator" || !await still(current)) return false;
     await appendFile(cleanedPath(conversation), `${agent}\t${current.branch}\n`, { mode: 0o600 });
-    await Promise.all([file(conversation, agent), holderPath(conversation, agent), ...files].map(path => rm(path, { force: true })));
+    await Promise.all([file(conversation, agent), holderPath(conversation, agent), spawningPath(conversation, agent), ...files].map(path => rm(path, { recursive: true, force: true })));
     return true;
   });
 }

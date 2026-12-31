@@ -541,31 +541,29 @@ describe("the inbox tool", () => {
   test("a message to an agent whose record orca clean removed is queued like one to an ended agent, naming its branch", async () => {
     const chat = await createConversation(home.path(), "cleaned");
     await writeRun({ ...newRun({ conversation: chat.id, agent: "worker-feat-old", role: "worker", bundle: "worker", branch: "feat/old", runner: "plain" }), state: "exited", endedAt: ENDED });
+    const leftover = join(paths.runs(chat.id), "worker-feat-old.spawning");
+    mkdirSync(leftover);
     expect(await forgetRun(chat.id, "worker-feat-old", async () => true, [])).toBe(true);
+    expect(existsSync(leftover)).toBe(false);
     const result = await send(chat.id, "worker-feat-old");
     expect(result.result).toBe("queued for worker-feat-old, which is not running (ended; orca clean removed its old transcript and record): it reads the message only when subagent spawn on its branch feat/old continues it");
   });
 
-  test("a message to a name that is no agent of this chat is refused with the running agents and the way to another chat, and no file is written in any chat", async () => {
-    const chat = await createConversation(home.path(), "here"), quiet = await createConversation(home.path(), "quiet"), other = await createConversation(home.path(), "other"), twin = await createConversation(home.path(), "twin");
+  test("a message to a name that is no agent of this chat is refused with the running agents and another chat's id also with the command for that chat, and no file is written in any chat", async () => {
+    const chat = await createConversation(home.path(), "here"), quiet = await createConversation(home.path(), "quiet"), other = await createConversation(home.path(), "other");
     for (const [n, branch] of ["a", "b", "c", "d", "e", "fix"].entries()) await record(chat.id, branch, { startedAt: new Date(Date.now() - 10_000 + n).toISOString() });
     await record(chat.id, "sender", {});
     await record(chat.id, "gone", { state: "exited", endedAt: ENDED });
     await record(other.id, "theirs", {});
-    for (const id of [other.id, twin.id]) await record(id, "shared", {});
     const here = "running here: worker-fix, worker-e, worker-d, worker-c, worker-b and 1 more";
     const refusals: [string, string, string][] = [
       [chat.id, "worker-fxi", `not sent: no agent worker-fxi in this chat (${here})`],
       [quiet.id, "worker-fxi", "not sent: no agent worker-fxi in this chat (no other agent is running here)"],
       [chat.id, chat.id, `not sent: no agent ${chat.id} in this chat (${here})`],
-      [chat.id, other.id, `not sent: no agent ${other.id} in this chat (${here}); it is another chat, reach it with orca msg "text" --conversation ${other.id}`],
-      [chat.id, "worker-theirs", `not sent: no agent worker-theirs in this chat (${here}); an agent of that name belongs to ${other.id}, reach that chat's orchestrator with orca msg "text" --conversation ${other.id}`],
+      [chat.id, other.id, `not sent: no agent ${other.id} in this chat (${here}); it is another chat: only if the user wants that chat messaged, use orca msg "text" --conversation ${other.id}`],
+      [chat.id, "worker-theirs", `not sent: no agent worker-theirs in this chat (${here})`],
     ];
     for (const [from, to, error] of refusals) await expect(send(from, to)).rejects.toThrow(new Error(error));
-    const shared = await send(chat.id, "worker-shared").then(() => "sent", (error: unknown) => String(error));
-    expect(shared).toContain(other.id);
-    expect(shared).toContain(twin.id);
-    expect(shared).toEndWith("--conversation <id>");
-    expect([chat, quiet, other, twin].filter(c => existsSync(paths.inboxes(c.id)))).toEqual([]);
+    expect([chat, quiet, other].filter(c => existsSync(paths.inboxes(c.id)))).toEqual([]);
   });
 });
