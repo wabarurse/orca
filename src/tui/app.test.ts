@@ -429,8 +429,9 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
         await t.shows("waiting for login");
         const screen = t.screen();
         const lines = screen?.kind === "chat" ? screen.notices.find(n => n.key === "signing")?.rows.map(row => Bun.stripANSI(row)) ?? [] : [];
-        expect(lines[2]).toMatch(/^ssh -L 53692:localhost:53692 -N \S+@192\.168\.1\.9$/);
-        expect(lines[5]).toMatch(/^http:\/\/localhost:53692\/login\/[\w-]+$/);
+        expect(lines).toHaveLength(16);
+        expect(lines[4]).toMatch(/^     ssh -NL 53692:localhost:53692 \S+@192\.168\.1\.9$/);
+        expect(lines[8]).toMatch(/^     http:\/\/localhost:53692\/login\/[\w-]+$/);
         expect(lines.at(-1)).toBe("waiting for login…   esc cancels");
         await t.press({ name: "paste", text: "pasted while waiting" });
         await t.act({ kind: "copy", text: "abc" });
@@ -523,6 +524,30 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await openOrc(t, t.app, first);
       await t.app.refresh();
       expect(t.app["input"].value).toBe("for the first chat");
+      t.app.stop();
+    });
+
+    test("a message that fails to send after a chat switch waits for its own chat, images included", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "orca-tui-switched-"));
+      const other = await createConversation(dir, "other");
+      await Bun.sleep(5);
+      await createConversation(dir, "first");
+      const gate = Promise.withResolvers<null>();
+      const checks = { held: false };
+      const t = await app(dir, 0, NO_TAB.newTab, null, async () => checks.held ? gate.promise : null);
+      const first = t.app.conversationId();
+      t.app["images"] = ["/tmp/first.png"];
+      checks.held = true;
+      await t.command("for the first chat");
+      checks.held = false;
+      await openOrc(t, t.app, other.id);
+      gate.reject(new Error("could not send"));
+      expect(await t.shows("could not send")).not.toContain("image attached");
+      expect(t.app["images"]).toEqual([]);
+      await openOrc(t, t.app, first);
+      await t.app.refresh();
+      expect(t.app["input"].value).toBe("for the first chat");
+      expect(t.app["images"]).toEqual(["/tmp/first.png"]);
       t.app.stop();
     });
 

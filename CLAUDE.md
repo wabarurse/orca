@@ -207,9 +207,12 @@ What the core is:
   storage helpers (`readStored`, `writeStored`, `serverAddress`, `loginOAuth`) are exported from `orca/plugin` for
   them.
 - Browser sign-ins share `loginOAuth` (`src/api/auth/oauth.ts`). `browserPlace` (`browser-place.ts`) decides whether the
-  link opens on this machine or needs the ssh tunnel steps: tmux's session environment first, then `SSH_CONNECTION` /
-  `SSH_TTY`; Linux with neither ssh nor a display gets the link and a port hint. Other multiplexers keep the variables
-  they started with, so those can be stale. A plugin's login runs it in the plugin host, with that process's
+  link opens on this machine (orca opens it, `open-browser.ts`) or needs the ssh tunnel steps, where no browser is
+  opened: tmux's session environment first, then `SSH_CONNECTION` / `SSH_TTY`; Linux with neither ssh nor a display
+  gets the steps with a placeholder address. Other multiplexers keep the variables they started with, so those can be
+  stale. The words are in `login-text.ts`: `loginLines` builds typed lines (title, step, code, note, wait, blank),
+  `loginText` is what `write` and a plugin's `ui.say` carry, `readLoginText` gets the lines back for drawing
+  (`signInRows`, `src/tui/view.ts`). A plugin's login runs it in the plugin host, with that process's
   environment. `missingAccount` (`src/core/missing-account.ts`) is the one check for "no account for this model": it
   reads saved accounts from disk, asks the plugin host only for a plugin model's provider, and answers "nothing
   missing" after 1 s, on an error or for an unknown provider. The TUI shows it and holds messages until it clears;

@@ -14,7 +14,7 @@ import { beginBubbleDelete, previewBubbleDelete, type DeletePreview, type Remova
 import { removeConversation, renameConversation, renameNamedBubble } from "../core/lifecycle";
 import { ensureDaemon, say, unsay } from "../core/daemon/client";
 import { readLive } from "../core/daemon/live";
-import { browserPlace, thisMachine } from "../api/auth/browser-place";
+import { openInBrowser } from "../api/auth/open-browser";
 import { missingAccount, missingAccountText, type MissingAccount } from "../core/missing-account";
 import { saveImage } from "../core/images";
 import { COMMANDS, command as coreCommand, readViewClear, rejectsArguments, type CommandContext, type CoreCommand, type Run } from "../core/commands";
@@ -34,7 +34,7 @@ import { wasRefused } from "../core/runner/refusal";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
-import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, LINK_CLOSE, linkOpen, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, deletePanel, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
@@ -44,7 +44,7 @@ import { loadUis, type BoundUi, type ToolViews } from "./plugins";
 import { ChatComponents, type UserTools } from "./plugin-ui/components";
 import type { UiActions } from "./plugin-ui/api";
 import type { MountedTab } from "./plugin-ui/mount";
-import { blocks, composerRows, earlierItem, ItemCache, noBlockView, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox } from "./view";
+import { blocks, composerRows, earlierItem, ItemCache, noBlockView, type Piece, pieces, tail, userItem, type Block, type BlockView, type ComposerBox, noticeHeight, signInRows } from "./view";
 import { browsing, newer, older, onRecalled, sinceClear, type Browse, type Step } from "./history";
 import { renderWork, settleRow, stepRow, wheelWork, workTop, type WorkTab, type WorkView } from "./work";
 import { pickFilter, pickHint, pickKey, pickRows, pickStart, searchHint, searchKey, type PickState } from "./pick";
@@ -156,9 +156,6 @@ const joined = (first: Unsent, then: Unsent): Unsent => ({
   text: [first.text, then.text].filter(text => text.trim().length > 0).join("\n\n"),
   images: [...new Set([...first.images, ...then.images])],
 });
-const signInRow = (line: string): string => /^https?:\/\/\S+$/.test(line) ? `${linkOpen(line)}${line}${LINK_CLOSE}` : line.startsWith("ssh ") ? line : dim(line);
-const noticeHeight = (notice: screens.ScreenNotice, cols: number): number =>
-  Math.min(notice.max ?? Number.MAX_SAFE_INTEGER, notice.rows.flatMap(row => wordWrap(row, cols)).length);
 const SLOW_MS = 2000;
 const WAKE_AGAIN_MS = 30_000;
 const PLUGIN_WAIT_MS = 1000;
@@ -972,10 +969,14 @@ export class App {
     const missing = await this.deps.missingAccount(id);
     if (this.conversation.id === id) this.missing = missing;
     if (missing === null) return false;
-    const held = this.held.get(input);
-    this.held.set(input, held === undefined ? message : joined(held, message));
+    this.hold(input, message);
     this.draw();
     return true;
+  }
+
+  private hold(input: TextInput, message: Unsent): void {
+    const held = this.held.get(input);
+    this.held.set(input, held === undefined ? message : joined(held, message));
   }
 
   private giveBackHeld(): void {
@@ -986,9 +987,10 @@ export class App {
   }
 
   private putBack(input: TextInput, message: Unsent): void {
-    const draft = joined(message, { text: input.value, images: input === this.input ? this.images : [] });
+    if (input !== this.input) { this.hold(input, message); return; }
+    const draft = joined(message, { text: input.value, images: this.images });
     input.setValue(draft.text);
-    this.images = input === this.input ? draft.images : [...new Set([...this.images, ...message.images])];
+    this.images = draft.images;
   }
 
   private async takeBack(): Promise<void> {
@@ -1292,7 +1294,7 @@ export class App {
       ensureDaemon: conversation => this.ensureDaemon(conversation),
       stopAgents: conversation => this.deps.stopAgents(conversation),
       write,
-      openBrowser: async url => { await this.deps.openUrl(url); },
+      openBrowser: async url => (await this.deps.openUrl(url)).ok,
       handOver: async argv => ok(await this.handingOver(() => this.deps.terminal.handOver(argv, fallback.directory))),
       secret: async prompt => {
         const typed = await this.ask({ kind: "input", prompt, initial: "", secret: true });
@@ -1697,7 +1699,6 @@ export class App {
     if (this.drewComponent()) return;
     if (this.page !== null) { this.drawPage(this.page); return; }
     const cols = t.cols;
-    const notices = this.notices(cols);
     const footer: string[] = [];
     let cursor: { row: number; col: number } | null = null;
     if (this.modal?.kind === "pick") footer.push(fit(this.modalLine(this.modal), cols), ...pickRows(this.modal.state, cols, PICK_ROWS + 1));
@@ -1711,6 +1712,7 @@ export class App {
     footer.push(...box.rows);
     const header: screens.ScreenHeader = { name: this.conversation.name, directory: shortFolder(this.conversation.directory), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
       account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null };
+    const notices = this.notices(cols, t.rows - headerHeight(header, cols) - footer.length - 1);
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
     t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy, chat.components.links),
       welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length - notices.reduce((sum, notice) => sum + noticeHeight(notice, cols), 0)), notices, footer, cursor, overlay: this.overlay() });
@@ -1722,13 +1724,12 @@ export class App {
     return this.held.has(this.input) ? [needed, errorText("your message was not sent. it comes back here once that's done.")] : [needed];
   }
 
-  private notices(cols: number): screens.ScreenNotice[] {
+  private notices(cols: number, room: number): screens.ScreenNotice[] {
     const waiting = this.busy ? this.queued.slice(-4) : [];
     const others = waitingLine(this.orcs, this.conversation.id, cols);
     const shown = (key: string, rows: string[], max: number | null = null): screens.ScreenNotice => ({ key, rows, max });
-    return [
+    const list = [
       shown("account", this.accountRows()),
-      shown("signing", this.signing === null ? [] : this.signing.text.split("\n").map(signInRow)),
       shown("note", this.note.length === 0 ? [] : [this.noteError ? errorText(this.note) : dim(this.note)], NOTE_ROWS),
       shown("copied", this.copied.length === 0 ? [] : [dim(this.copied)], 1),
       shown("queued", waiting.map(m => dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols))), 4),
@@ -1736,6 +1737,9 @@ export class App {
       shown("others", others === null ? [] : [others], 1),
       shown("question", this.modal?.kind === "confirm" ? [this.modalLine(this.modal)] : [], QUESTION_ROWS),
     ].filter(notice => notice.rows.length > 0);
+    if (this.signing === null) return list;
+    const left = room - list.filter(notice => notice.key !== "copied").reduce((sum, notice) => sum + noticeHeight(notice, cols), 0);
+    return [shown("signing", signInRows(this.signing.text, cols, left)), ...list];
   }
 
   private overlay(): screens.ScreenOverlay | null {
@@ -1778,16 +1782,6 @@ export function contextLine(used: number | null, model: string): string {
   return ` · ctx ${used === null ? "-" : tokens(used)}/${window.estimated ? "~" : ""}${tokens(window.limit)}`;
 }
 
-async function openUrl(url: string): Promise<Result<null>> {
-  if ((await browserPlace(thisMachine())).kind === "elsewhere") return fail("over ssh, open it yourself");
-  const opener = process.platform === "darwin" ? "/usr/bin/open" : process.platform === "linux" ? Bun.which("xdg-open") : null;
-  if (opener === null) return fail("no browser opener (xdg-open) found");
-  try {
-    const exited = await Bun.spawn([opener, url], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exited;
-    return exited === 0 ? ok(null) : fail(`${opener} exited ${exited}`);
-  } catch (error) { return fail(errorMessage(error)); }
-}
-
 export async function startTui(directory: string, conversation: string | null): Promise<number> {
   const { openTuiTerminal } = await import("./otui");
   const opened = openTuiTerminal();
@@ -1802,7 +1796,7 @@ export async function startTui(directory: string, conversation: string | null): 
       clipboard: async () => { const image = await readClipboardImage(); return image.ok ? ok(image.data.bytes) : image; },
       copy: text => writeClipboardText(text),
       pasteText: () => readClipboardText(),
-      openUrl,
+      openUrl: openInBrowser,
       stopAgents,
       missingAccount: id => missingAccount(id, null),
       conversation,

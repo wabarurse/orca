@@ -2,8 +2,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { errorMessage, fail, ok, paths, type Result } from "../../config";
-import { browserPlace, thisMachine, tunnelCommand, UNKNOWN_LOGIN, type SshTarget } from "./browser-place";
+import { errorMessage, fail, ok, type Result } from "../../config";
+import { browserPlace, thisMachine, UNKNOWN_LOGIN } from "./browser-place";
+import { loginLines, loginText, type LoginWay } from "./login-text";
+import { openInBrowser } from "./open-browser";
+
+const OPEN_WAIT_MS = 3000;
 
 export class CredentialError extends Error {
   constructor(readonly reason: "credentials-invalid" | "credential-lock" | "oauth-connection" | "oauth-http" | "oauth-response",
@@ -100,23 +104,17 @@ export async function withCredentialLock<T>(path: string, action: () => Promise<
 
 export type LoginOptions = {
   write: (text: string) => void;
-  openBrowser?: (url: string) => void | Promise<void>;
+  openBrowser?: (url: string) => void | boolean | Promise<void | boolean>;
   signal?: AbortSignal;
   port?: number;
   fetcher?: Fetch;
 };
 
-function openBrowser(url: string): void {
-  const command = process.platform === "darwin" ? ["open", url]
-    : process.platform === "win32" ? ["rundll32", "url.dll,FileProtocolHandler", url] : ["xdg-open", url];
-  try { Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref(); } catch { }
-}
-
 export type AuthorizeRequest = { challenge: string; state: string; redirectUri: string };
 
 export type OAuthLoginConfig = {
   label: string;
-  prompt: string;
+  prompt?: string;
   authorizeURL: string;
   query: (request: AuthorizeRequest) => Record<string, string>;
   denialOmitsState: boolean;
@@ -124,8 +122,6 @@ export type OAuthLoginConfig = {
   callbackPath: string;
   exchange: (body: Record<string, string>, fetcher: Fetch, signal: AbortSignal) => Promise<Result<null>>;
 };
-
-export const subscriptionPrompt = (label: string): string => `sign in with your ${label} subscription in your browser:`;
 
 export function standardQuery(clientId: string, scope: string, extraParams: Record<string, string>): OAuthLoginConfig["query"] {
   return ({ challenge, state, redirectUri }) => ({
@@ -138,43 +134,18 @@ function isShortLink(request: Request, url: URL, nonce: string): boolean {
   return request.method === "GET" && url.pathname === `/login/${nonce}`;
 }
 
-async function writeLoginUrlFile(path: string, url: string): Promise<boolean> {
-  try {
-    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    await rm(path, { force: true });
-    const file = await open(path, "wx", 0o600);
-    try { await file.writeFile(url + "\n"); } finally { await file.close(); }
-    return true;
-  } catch {
-    await rm(path, { force: true }).catch(() => {});
-    return false;
-  }
+async function openedBrowser(url: string, options: LoginOptions): Promise<boolean> {
+  const open = options.openBrowser ?? (async (target: string) => (await openInBrowser(target)).ok);
+  const opened = Promise.resolve().then(() => open(url)).then(answer => answer !== false, () => false);
+  return Promise.race([opened, Bun.sleep(OPEN_WAIT_MS).then(() => true)]);
 }
 
-async function linkSteps(link: string, urlFile: string, authorizeURL: string): Promise<string[]> {
-  const saved = await writeLoginUrlFile(urlFile, authorizeURL);
-  return [link, ...(saved ? [`if the link does not work, the full url is in ${urlFile}`] : [])];
-}
-
-function tunnelSteps(link: string, ssh: SshTarget): string[] {
-  const guess = ssh.login === UNKNOWN_LOGIN ? "" : " (it's a guess)";
-  return [
-    `1. on your own computer, open a new terminal and run the command below. replace ${ssh.login}${guess} with what you normally type after "ssh" to get here:`,
-    tunnelCommand(new URL(link).port, ssh),
-    "it may ask for your password, then it stays silent, that's fine. leave it open.",
-    "2. open this link in that computer's browser:",
-    link,
-    "3. come back here and leave this open, it finishes by itself.",
-  ];
-}
-
-async function signInSteps(link: string, urlFile: string, authorizeURL: string): Promise<string[]> {
+async function loginWay(url: string, options: LoginOptions): Promise<LoginWay> {
   const place = await browserPlace(thisMachine());
   switch (place.kind) {
-    case "here": return linkSteps(link, urlFile, authorizeURL);
-    case "no-browser": return [...await linkSteps(link, urlFile, authorizeURL),
-      `no browser found on this machine. to use another computer's, forward its port ${new URL(link).port} to this machine first.`];
-    case "elsewhere": return tunnelSteps(link, place.ssh);
+    case "here": return { kind: await openedBrowser(url, options) ? "opened" : "open-it" };
+    case "no-browser": return { kind: "tunnel", ssh: { login: UNKNOWN_LOGIN, port: null }, detected: false };
+    case "elsewhere": return { kind: "tunnel", ssh: place.ssh, detected: true };
   }
 }
 
@@ -222,8 +193,6 @@ export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions
   url.search = new URLSearchParams(config.query({ challenge, state, redirectUri })).toString();
   authorizeURL = url.toString();
   const shortLink = `http://localhost:${server.port}/login/${nonce}`;
-  const urlFile = join(paths.runtime, "login-url.txt");
-  let urlFileAttempted = false;
   const abandon = (message: string): void => {
     cancellation.abort(new Error(message));
     result.resolve(fail(message));
@@ -234,16 +203,13 @@ export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions
   try {
     if (options.signal?.aborted === true) cancel();
     else {
-      urlFileAttempted = true;
-      const steps = await signInSteps(shortLink, urlFile, authorizeURL);
-      options.write([config.prompt, ...steps, "waiting for login…"].join("\n"));
-      void Promise.resolve().then(() => (options.openBrowser ?? openBrowser)(authorizeURL)).catch(() => {});
+      const way = await loginWay(authorizeURL, options);
+      options.write(loginText(loginLines(config.label, shortLink, way)));
     }
     return await result.promise;
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", cancel);
     await server.stop();
-    if (urlFileAttempted) await rm(urlFile, { force: true }).catch(() => {});
   }
 }

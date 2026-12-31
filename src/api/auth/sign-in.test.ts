@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -15,7 +15,8 @@ import type { CompleteRequest, Provider } from "../provider";
 import { accounts } from "./accounts";
 import { apiKeyPath, forgetApiKey, readApiKey, readStored, saveApiKey, writeStored } from "./api-keys";
 import { serverAddress } from "./server-address";
-import { browserPlace, tunnelCommand, type Machine } from "./browser-place";
+import { browserPlace, type Machine } from "./browser-place";
+import { loginLines, loginText, readLoginText, tunnelCommand, type LoginWay } from "./login-text";
 import { runAntigravity } from "./antigravity";
 import { loginAntigravityBrowser, logoutAntigravity } from "./antigravity-browser";
 import { checkAntigravityProfile, forgetAntigravityProfile, readAntigravityProfiles, selectAntigravityProfile } from "./antigravity-profiles";
@@ -179,14 +180,11 @@ describe("Claude credentials", () => {
     access_token: access, refresh_token: refresh, expires_in: 3600, token_type: "Bearer",
   });
 
-  async function expectShortLink(output: string, port: string, full: string, file: string) {
+  async function expectShortLink(output: string, port: string, full: string) {
     const link = output.match(/http:\/\/localhost:\d+\/login\/[\w-]+/)?.[0];
     expect(link).toBeDefined();
     expect(required(link).length).toBeLessThan(50);
     expect(output).not.toContain(full);
-    expect(output).toContain(file);
-    expect(statSync(file).mode & 0o777).toBe(0o600);
-    expect(readFileSync(file, "utf8").trim()).toBe(full);
     const short = new URL(required(link));
     short.hostname = "127.0.0.1";
     expect(short.port).toBe(port);
@@ -213,7 +211,8 @@ describe("Claude credentials", () => {
           expect(authorization.searchParams.get("scope")).toContain("user:inference");
           const target = new URL(required(authorization.searchParams.get("redirect_uri")));
           target.hostname = "127.0.0.1";
-          await expectShortLink(written, target.port, authorization.toString(), join(home, ".runtime", "login-url.txt"));
+          while (written === "") await Bun.sleep(1);
+          await expectShortLink(written, target.port, authorization.toString());
           target.search = new URLSearchParams({ code: "test-code", state: "wrong-state" }).toString();
           expect((await fetch(target)).status).toBe(400);
           expect(await readClaudeTokens("personal")).toBeNull();
@@ -263,38 +262,25 @@ describe("Claude credentials", () => {
     expect(claudeProfiles()).toEqual([]);
   });
 
-  test("login prints an ssh tunnel hint only over ssh and removes the URL file when cancelled", async () => {
+  test("login prints an ssh tunnel hint only over ssh, where it opens no browser", async () => {
     const saved = { c: process.env.SSH_CONNECTION, t: process.env.SSH_TTY };
     try {
       for (const ssh of [false, true]) {
         delete process.env.SSH_CONNECTION; delete process.env.SSH_TTY;
         if (ssh) process.env.SSH_CONNECTION = "1.2.3.4 5 6.7.8.9 22";
         const abort = new AbortController();
-        let written = "";
+        let written = "", opened = 0;
         expect(refused(await loginClaude("default", {
-          port: 0, signal: abort.signal, write(text) { written += text; },
-          openBrowser() { abort.abort(); },
+          port: 0, signal: abort.signal, write(text) { written += text; abort.abort(); },
+          openBrowser() { opened++; },
         }))).toContain("cancelled");
-        expect(written.includes("ssh -L")).toBe(ssh);
-        expect(existsSync(join(home, ".runtime", "login-url.txt"))).toBe(false);
+        expect(written.includes("ssh -NL")).toBe(ssh);
+        expect(opened).toBe(ssh ? 0 : 1);
       }
     } finally {
       if (saved.c === undefined) delete process.env.SSH_CONNECTION; else process.env.SSH_CONNECTION = saved.c;
       if (saved.t === undefined) delete process.env.SSH_TTY; else process.env.SSH_TTY = saved.t;
     }
-  });
-
-  test("login still works with just the short link when the URL file cannot be written", async () => {
-    mkdirSync(join(home, ".runtime", "login-url.txt"), { recursive: true });
-    const abort = new AbortController();
-    let written = "";
-    expect(refused(await loginClaude("default", {
-      port: 0, signal: abort.signal, write(text) { written += text; },
-      openBrowser() { abort.abort(); },
-    }))).toContain("cancelled");
-    expect(written).toMatch(/http:\/\/localhost:\d+\/login\//);
-    expect(written).not.toContain("login-url.txt");
-    expect(statSync(join(home, ".runtime", "login-url.txt")).isDirectory()).toBe(true);
   });
 
   test("cancelling a code exchange aborts the request and preserves the previous login", async () => {
@@ -465,14 +451,11 @@ describe("Codex credentials", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  async function expectShortLink(output: string, port: string, full: string, file: string) {
+  async function expectShortLink(output: string, port: string, full: string) {
     const link = output.match(/http:\/\/localhost:\d+\/login\/[\w-]+/)?.[0];
     expect(link).toBeDefined();
     expect(required(link).length).toBeLessThan(50);
     expect(output).not.toContain(full);
-    expect(output).toContain(file);
-    expect(statSync(file).mode & 0o777).toBe(0o600);
-    expect(readFileSync(file, "utf8").trim()).toBe(full);
     const short = new URL(required(link));
     short.hostname = "127.0.0.1";
     expect(short.port).toBe(port);
@@ -501,7 +484,8 @@ describe("Codex credentials", () => {
           const target = new URL(required(authorization.searchParams.get("redirect_uri")));
           expect(target.pathname).toBe("/auth/callback");
           target.hostname = "127.0.0.1";
-          await expectShortLink(output, target.port, authorization.toString(), join(home, ".runtime", "login-url.txt"));
+          while (output === "") await Bun.sleep(1);
+          await expectShortLink(output, target.port, authorization.toString());
           target.search = new URLSearchParams({ code: "test-code", state: "wrong" }).toString();
           expect((await fetch(target)).status).toBe(400);
           expect(await readCodexTokens("personal")).toBeNull();
@@ -1157,18 +1141,18 @@ describe("where the sign-in link has to be opened", () => {
     ["a linux desktop", { platform: "linux", env: { DISPLAY: ":0" } }, null],
     ["a wayland desktop", { platform: "linux", env: { WAYLAND_DISPLAY: "wayland-0" } }, null],
     ["wsl", { platform: "linux", env: { WSL_DISTRO_NAME: "Ubuntu" } }, null],
-    ["ssh to a lan address", { env: ssh(LAN) }, "ssh -L 5:localhost:5 -N dev@192.168.1.9"],
-    ["ssh to a public address on another port", { env: ssh("9.9.9.9 50000 8.8.8.8 2222") }, "ssh -L 5:localhost:5 -N -p 2222 dev@8.8.8.8"],
-    ["ssh over tailscale", { env: ssh("100.70.1.1 50000 100.80.1.1 22") }, "ssh -L 5:localhost:5 -N dev@100.80.1.1"],
-    ["ssh to a cloud server that only sees its private address", { env: ssh("9.9.9.9 50000 10.0.0.4 22") }, "ssh -L 5:localhost:5 -N you@your-server"],
-    ["ssh through a proxy on the server itself", { env: ssh("127.0.0.1 50000 127.0.0.1 22") }, "ssh -L 5:localhost:5 -N you@your-server"],
-    ["ssh with only SSH_TTY left", { env: { SSH_TTY: "/dev/pts/1" } }, "ssh -L 5:localhost:5 -N you@your-server"],
-    ["ssh with x forwarding", { platform: "linux", env: { ...ssh(LAN), DISPLAY: "localhost:10.0" } }, "ssh -L 5:localhost:5 -N dev@192.168.1.9"],
-    ["a user name a shell would read differently", { env: ssh(LAN), user: "dev; rm x" }, "ssh -L 5:localhost:5 -N you@your-server"],
-    ["ssh variables that are not addresses", { env: ssh("a b $(id) 22") }, "ssh -L 5:localhost:5 -N you@your-server"],
+    ["ssh to a lan address", { env: ssh(LAN) }, "ssh -NL 5:localhost:5 dev@192.168.1.9"],
+    ["ssh to a public address on another port", { env: ssh("9.9.9.9 50000 8.8.8.8 2222") }, "ssh -NL 5:localhost:5 -p 2222 dev@8.8.8.8"],
+    ["ssh over tailscale", { env: ssh("100.70.1.1 50000 100.80.1.1 22") }, "ssh -NL 5:localhost:5 dev@100.80.1.1"],
+    ["ssh to a cloud server that only sees its private address", { env: ssh("9.9.9.9 50000 10.0.0.4 22") }, "ssh -NL 5:localhost:5 you@your-server"],
+    ["ssh through a proxy on the server itself", { env: ssh("127.0.0.1 50000 127.0.0.1 22") }, "ssh -NL 5:localhost:5 you@your-server"],
+    ["ssh with only SSH_TTY left", { env: { SSH_TTY: "/dev/pts/1" } }, "ssh -NL 5:localhost:5 you@your-server"],
+    ["ssh with x forwarding", { platform: "linux", env: { ...ssh(LAN), DISPLAY: "localhost:10.0" } }, "ssh -NL 5:localhost:5 dev@192.168.1.9"],
+    ["a user name a shell would read differently", { env: ssh(LAN), user: "dev; rm x" }, "ssh -NL 5:localhost:5 you@your-server"],
+    ["ssh variables that are not addresses", { env: ssh("a b $(id) 22") }, "ssh -NL 5:localhost:5 you@your-server"],
     ["tmux started over ssh, attached at the desk", { env: { ...ssh(LAN), SSH_TTY: "/dev/pts/1", TMUX: "/tmp/t,1,0" }, tmuxConnection: async () => "-SSH_CONNECTION" }, null],
-    ["tmux started at the desk, attached over ssh", { env: { TMUX: "/tmp/t,1,0" }, tmuxConnection: async () => `SSH_CONNECTION=${LAN}` }, "ssh -L 5:localhost:5 -N dev@192.168.1.9"],
-    ["tmux that does not answer", { env: { ...ssh(LAN), TMUX: "/tmp/t,1,0" } }, "ssh -L 5:localhost:5 -N dev@192.168.1.9"],
+    ["tmux started at the desk, attached over ssh", { env: { TMUX: "/tmp/t,1,0" }, tmuxConnection: async () => `SSH_CONNECTION=${LAN}` }, "ssh -NL 5:localhost:5 dev@192.168.1.9"],
+    ["tmux that does not answer", { env: { ...ssh(LAN), TMUX: "/tmp/t,1,0" } }, "ssh -NL 5:localhost:5 dev@192.168.1.9"],
   ])("%s", async (_name, changes, command) => {
     const place = await browserPlace(machine(changes));
     expect(place.kind === "elsewhere" ? tunnelCommand("5", place.ssh) : null).toBe(command);
@@ -1176,31 +1160,75 @@ describe("where the sign-in link has to be opened", () => {
   });
 
   type Login = (profile: string, options: Parameters<typeof loginClaude>[1]) => Promise<Result<null>>;
-  const cancelled = async (login: Login): Promise<string[]> => {
+  const shown = async (login: Login, openBrowser: () => boolean): Promise<string> => {
     const abort = new AbortController();
     let written = "";
-    const result = await login("default", { port: 0, signal: abort.signal, write(text) { written += text; }, openBrowser() { abort.abort(); } });
+    const result = await login("default", { port: 0, signal: abort.signal, write(text) { written += text; abort.abort(); }, openBrowser });
     expect(result.ok).toBe(false);
-    return written.split("\n");
+    return written.replace(/localhost:\d+/g, "localhost:5").replace(/L \d+:/g, "L 5:").replace(/login\/[\w-]+/g, "login/x").replace(/\S+@192/g, "dev@192");
   };
+  const never = (): boolean => { throw new Error("no browser may be opened here"); };
+  const tunnel = (name: string, first: string, address: string, last: string): string => `log in with ${name}
 
-  test.each<[string, Login]>([["claude", loginClaude], ["chatgpt", loginCodex]])("%s: over ssh the steps come in order with a command to copy whole; at the desk there are none", async (label, login) => {
-    const local = await cancelled(login);
-    expect(local.join("\n")).not.toContain("ssh");
-    expect(local).toHaveLength(4);
-    process.env.SSH_CONNECTION = LAN;
+${first}  1. on your own computer, open a new terminal and run:
+
+     ssh -NL 5:localhost:5 ${address}
+
+  2. keep it open, then open this link in your browser:
+
+     http://localhost:5/login/x
+
+  3. log in there, then come back here
+
+  the command shows nothing when it works.
+  ${last}
+
+waiting for login…`;
+
+  test.each<[string, Login]>([["claude", loginClaude], ["chatgpt", loginCodex]])("%s: at the desk orca opens the browser and says so, or says to open the link when that failed", async (name, login) => {
+    expect(await shown(login, () => true)).toBe(`log in with ${name}
+
+  opened your browser, log in there.
+
+  didn't open? use this link:
+  http://localhost:5/login/x
+
+waiting for login…`);
+    const failed = `log in with ${name}
+
+  open this link in your browser:
+
+  http://localhost:5/login/x
+
+waiting for login…`;
+    expect(await shown(login, () => false)).toBe(failed);
+    expect(await shown(login, () => { throw new Error("no opener"); })).toBe(failed);
+  });
+
+  test.each<[string, Login]>([["claude", loginClaude], ["chatgpt", loginCodex]])("%s: over ssh three steps and no browser, with the address or a placeholder to replace", async (name, login) => {
     try {
-      const steps = await cancelled(login);
-      expect(steps[0]).toContain(label);
-      expect(steps[1]).toMatch(/^1\. on your own computer, open a new terminal .* replace \S+@192\.168\.1\.9 \(it's a guess\) with what you normally type after "ssh" to get here:$/);
-      expect(steps[2]).toMatch(/^ssh -L (\d+):localhost:\1 -N \S+@192\.168\.1\.9$/);
-      expect(steps[3]).toContain("it stays silent, that's fine. leave it open.");
-      expect(steps[4]).toBe("2. open this link in that computer's browser:");
-      expect(steps[5]).toMatch(/^http:\/\/localhost:\d+\/login\/[\w-]+$/);
-      expect(steps[2]).toContain(`-L ${new URL(steps[5] ?? "").port}:`);
-      expect(steps[6]).toStartWith("3. come back here and leave this open");
-      expect(steps[7]).toBe("waiting for login…");
+      process.env.SSH_CONNECTION = LAN;
+      expect(await shown(login, never)).toBe(tunnel(name, "", "dev@192.168.1.9", "can't connect? swap dev@192.168.1.9 for whatever you normally ssh with."));
+      process.env.SSH_CONNECTION = "9.9.9.9 50000 10.0.0.4 22";
+      expect(await shown(login, never)).toBe(tunnel(name, "", "you@your-server", "replace you@your-server with whatever you normally ssh with."));
     } finally { delete process.env.SSH_CONNECTION; }
+  });
+
+  test("without a display and without ssh it says there is no browser, then the same steps", async () => {
+    const platform = process.platform, display = process.env.DISPLAY;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    delete process.env.DISPLAY;
+    try { expect(await shown(loginClaude, never)).toBe(tunnel("claude", "  no browser on this machine.\n", "you@your-server", "replace you@your-server with whatever you normally ssh with.")); }
+    finally { Object.defineProperty(process, "platform", { value: platform }); if (display !== undefined) process.env.DISPLAY = display; }
+  });
+
+  test("the text alone gives back every line's kind, so a login that only passes text looks the same", () => {
+    const ways: LoginWay[] = [{ kind: "opened" }, { kind: "open-it" }, ...["dev@1.2.3.4", "you@your-server"].flatMap(login => [true, false].map((detected): LoginWay => ({ kind: "tunnel", ssh: { login, port: "2222" }, detected })))];
+    for (const way of ways) {
+      const lines = loginLines("OpenRouter", "http://localhost:5/login/x", way);
+      expect(readLoginText(loginText(lines))).toEqual(lines);
+    }
+    expect(readLoginText("Checking the key…")).toEqual([{ kind: "wait", indent: 0, text: "Checking the key…" }]);
   });
 
   test("a machine without a display and without ssh is told apart: no ssh steps", async () => {
@@ -1212,7 +1240,7 @@ describe("where the sign-in link has to be opened", () => {
     await writeFile(join(bin, "tmux"), "#!/bin/sh\necho \"-$2\"\n", { mode: 0o755 });
     const path = process.env.PATH;
     Object.assign(process.env, { PATH: `${bin}:${path ?? ""}`, TMUX: "/tmp/t,1,0", SSH_CONNECTION: LAN });
-    try { expect((await cancelled(loginClaude)).join("\n")).not.toContain("ssh -L"); }
+    try { expect(await shown(loginClaude, () => true)).not.toContain("ssh"); }
     finally { if (path !== undefined) process.env.PATH = path; delete process.env.TMUX; delete process.env.SSH_CONNECTION; }
   });
 });

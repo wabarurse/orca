@@ -227,7 +227,7 @@ export type LoginIo = {
   input: (prompt: string, initial: string) => Promise<Result<string>>;
   secret: (prompt: string) => Promise<Result<string>>;
   write: (text: string) => void;
-  openBrowser: (url: string) => Promise<void>;
+  openBrowser: (url: string) => Promise<boolean>;
   signal: AbortSignal | null;
 };
 
@@ -242,7 +242,7 @@ export async function pluginLogin(conversation: string, route: PluginRoute, logi
   if (!key.ok) return key;
   const frontend: Frontend = async ask => {
     if (ask.kind === "note" || ask.kind === "say") io.write(ask.text);
-    if (ask.kind === "browse") await io.openBrowser(ask.url);
+    if (ask.kind === "browse") return io.openBrowser(ask.url);
     return null;
   };
   const answer = await call(conversation, route, "login", { profile: login.profile, kind: login.kind, url: url.data, key: key.data, settings: login.settings }, ResultRecord, { signal: io.signal, frontend, stream: null });
