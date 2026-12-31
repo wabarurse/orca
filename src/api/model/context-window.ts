@@ -28,6 +28,8 @@ const standardWindows: Readonly<Record<string, number>> = {
   "claude-sonnet-4-5": 200000,
   "claude-haiku-4-5": 200000,
 };
+export const builtInModels = (): string[] => Object.keys(standardWindows);
+
 const catalogLimits = new Map<string, number>();
 const catalogIds = new Map<string, string[]>();
 const fetching = new Map<string, Promise<void>>();

@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { appendFile, mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { markSeen, saveViewer, viewerHere } from "../core/viewer";
-import { errorMessage, fail, loadConfig, ok, paths, type Result } from "../config";
+import { errorMessage, fail, loadConfig, ok, paths, type Config, type Result } from "../config";
 import { readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import { configuredProfile, DEFAULT_PROFILE } from "../api/auth";
 import { contextWindow, modelNameProblem, UNROUTED } from "../api/model";
@@ -214,6 +214,8 @@ export class App {
   private noteError = false;
   private copied = "";
   private missing: MissingAccount | null = null;
+  private asked = 0;
+  private answered = 0;
   private readonly held = new Map<TextInput, Unsent>();
   private signing: { controller: AbortController; text: string } | null = null;
   private shownError: string | null = null;
@@ -723,9 +725,8 @@ export class App {
     const subscription = meta?.antigravity ?? null;
     const profiles = subscription === null ? null : await readAntigravityProfiles();
     const viewClear = await readViewClear(id);
-    const missing = await this.deps.missingAccount(id);
+    await this.askMissing(id);
     if (this.conversation.id !== id) return;
-    this.missing = missing;
     this.giveBackHeld();
     if (viewClear !== null && viewClear.at > (this.viewClears.get(id) ?? this.openedAt)) {
       this.viewClears.set(id, viewClear.at);
@@ -742,15 +743,33 @@ export class App {
     this.settings = subscription === null ? settingsLabel(meta) : "";
     this.bubbleName = bubbleName;
     this.noBubble = meta?.noBubble === true;
-    if (subscription === null || profiles === null) {
-      const name = await providerOf(this.conversation.id, this.model), profile = configuredProfile(config, name);
-      const readable = await neverSignedIn().then(() => true, () => false);
-      this.account = !readable ? "accounts unreadable" : name === UNROUTED || modelNameProblem(this.model) !== null ? "no provider"
-        : missing === null ? `${name}:${profile.length > 0 ? profile : "default"}` : NOT_SIGNED_IN;
-    } else {
+    this.account = await this.accountLabel(config, subscription, profiles);
+  }
+
+  private accountLine(): string | null {
+    if (this.missing?.kind === "none") return NOT_SIGNED_IN;
+    if (this.account.length === 0) return null;
+    const context = this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : "";
+    return `${this.account} · ${this.model}${this.settings}${context}`;
+  }
+
+  private async accountLabel(config: Config, subscription: Conversation["antigravity"], profiles: Awaited<ReturnType<typeof readAntigravityProfiles>> | null): Promise<string> {
+    if (subscription !== null && profiles !== null) {
       const status = profiles.selected === subscription.profile ? "" : profiles.profiles.includes(subscription.profile) ? " (inactive)" : " (signed out)";
-      this.account = `gemini:${subscription.profile}${status}`;
+      return `gemini:${subscription.profile}${status}`;
     }
+    const name = await providerOf(this.conversation.id, this.model), profile = configuredProfile(config, name);
+    if (!await neverSignedIn().then(() => true, () => false)) return "accounts unreadable";
+    if (name === UNROUTED || modelNameProblem(this.model) !== null) return "no provider";
+    return this.missing === null ? `${name}:${profile.length > 0 ? profile : "default"}` : NOT_SIGNED_IN;
+  }
+
+  private async askMissing(id: string): Promise<MissingAccount | null> {
+    const turn = this.asked += 1;
+    const missing = await this.deps.missingAccount(id);
+    if (this.conversation.id !== id) return missing;
+    if (turn > this.answered) { this.answered = turn; this.missing = missing; }
+    return this.missing;
   }
 
   private async answerConfirms(): Promise<void> {
@@ -988,9 +1007,7 @@ export class App {
   }
 
   private async holdWithoutAccount(id: string, input: TextInput, message: Unsent): Promise<boolean> {
-    const missing = await this.deps.missingAccount(id);
-    if (this.conversation.id === id) this.missing = missing;
-    if (missing === null) return false;
+    if (await this.askMissing(id) === null) return false;
     this.hold(input, message);
     this.draw();
     return true;
@@ -1733,7 +1750,7 @@ export class App {
     cursor = box.cursor ? { row: footer.length + box.row, col: box.col } : null;
     footer.push(...box.rows);
     const header: screens.ScreenHeader = { name: this.conversation.name, directory: shortFolder(this.conversation.directory), bubble: this.noBubble ? "no bubble" : this.bubbleName === null ? null : `bubble ${this.bubbleName}`,
-      account: this.missing?.kind === "none" ? NOT_SIGNED_IN : this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null };
+      account: this.accountLine() };
     const notices = this.notices(cols, t.rows - headerHeight(header, cols) - footer.length - 1);
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
     t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy, chat.components.links),

@@ -28,7 +28,7 @@ const FIRST: Choice<string>[] = [
   { value: "openai", label: "log in with chatgpt (openai)", detail: "", current: false },
   { value: OTHERS, label: "other ways to log in", detail: "", current: false },
 ];
-const NOTE_ROWS = 4;
+const NOTE_ROWS = 8;
 const FRAME_ROWS = 3;
 const POLL_MS = 500;
 const FINISH_MS = 3000;
@@ -52,7 +52,9 @@ export class LoginScreen {
   private created: Conversation | null = null;
   private rowsTop = 0;
   private poll: ReturnType<typeof setInterval> | null = null;
-  private opening: Promise<void> = Promise.resolve();
+  private opening: Promise<void> | null = null;
+  private dropping: Promise<void> = Promise.resolve();
+  private loggedIn: string | null = null;
   private polling = false;
   private ended = false;
   private readonly result = Promise.withResolvers<LoginEnd>();
@@ -98,14 +100,18 @@ export class LoginScreen {
       await Promise.race([this.stage.attempt.ended, Bun.sleep(FINISH_MS)]);
     }
     await Promise.race([this.opening, Bun.sleep(FINISH_MS)]);
-    if (await neverSignedIn().catch(() => false)) await this.dropCreated();
+    if (await neverSignedIn().catch(() => false)) this.dropCreated();
+    await this.dropping;
     this.end({ kind: "quit" });
   }
 
-  private async dropCreated(): Promise<void> {
+  private dropCreated(): void {
     const chat = this.created;
     this.created = null;
-    if (chat === null) return;
+    if (chat !== null) this.dropping = Promise.all([this.dropping, this.drop(chat)]).then(() => undefined);
+  }
+
+  private async drop(chat: Conversation): Promise<void> {
     const removed = await removeConversation(chat.id, () => {});
     if (!removed.ok) this.say(removed.error, true);
   }
@@ -139,7 +145,8 @@ export class LoginScreen {
     if (step.index === null) {
       if (menu.kind === "first") return;
       this.show({ kind: "menu", menu: menuOf("first", FIRST) });
-      await this.dropCreated();
+      this.dropCreated();
+      await this.dropping;
     } else await this.choose(menu.values[step.index]);
   }
 
@@ -166,7 +173,11 @@ export class LoginScreen {
   private async choose(value: string | undefined): Promise<void> {
     if (value === undefined) return;
     this.note = null;
-    if (value === OTHERS) { this.opening = this.showOthers(); await this.opening; return; }
+    if (value === OTHERS) {
+      this.opening ??= this.showOthers().finally(() => { this.opening = null; });
+      await this.opening;
+      return;
+    }
     const [provider = value, ...flags] = value.split(" ");
     await this.attempt([provider, DEFAULT_PROFILE, ...flags]);
   }
@@ -189,6 +200,7 @@ export class LoginScreen {
     const attempt: Attempt = { controller: new AbortController(), text: "starting the login…", question: null, ended: ended.promise };
     this.show({ kind: "attempt", attempt });
     const done = await login(args, this.context(attempt)).catch((error: unknown) => fail(errorMessage(error)));
+    if (done.ok) this.loggedIn = done.data;
     ended.resolve();
     if (this.ended) return;
     if (!await neverSignedIn()) { await this.signedIn(); return; }
@@ -217,7 +229,8 @@ export class LoginScreen {
     this.show({ kind: "checking" });
     const chat = this.chat();
     const settled = await modelForFirstLogin(chat === null ? null : await readConversation(chat.id)).catch((error: unknown) => fail(errorMessage(error)));
-    if (!settled.ok) this.note = { text: settled.error, error: true };
+    const text = [this.loggedIn, settled.ok ? settled.data : settled.error].filter(part => part !== null).join(" · ");
+    if (text.length > 0) this.note = { text: text.replace(/\s+/g, " ").trim(), error: !settled.ok };
     this.show({ kind: "done" });
   }
 

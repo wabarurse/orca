@@ -100,6 +100,21 @@ for await (const line of console) {
     return { terminal, press, type, text, shows, act, dismiss, header, command, titles, directories, screen: (): screens.Screen | null => state.screen };
   }
 
+  function pickerOf(a: App): (t: { shows: (wanted: string, ms: number) => Promise<string>; press: (...keys: Key[]) => Promise<void> }) => Promise<void> {
+    const offer = a["offerBubble"].bind(a);
+    let offered: Promise<void> | null = null;
+    a["offerBubble"] = () => { offered = offer(); return offered; };
+    return async t => {
+      if (offered === null) return;
+      if ((await t.shows("bubble for this chat", 5000)).includes("bubble for this chat")) await t.press({ name: "escape" });
+      await offered;
+    };
+  }
+
+  async function eventually(ready: () => boolean | Promise<boolean>, ms = 5000): Promise<void> {
+    for (let waited = 0; waited < ms && !await ready(); waited += 20) await Bun.sleep(20);
+  }
+
   async function app(dir: string, now = 0, newTab: AppDeps["newTab"] = NO_TAB.newTab, tab: AppDeps["tab"] = null, missing: AppDeps["missingAccount"] = NO_TAB.missingAccount) {
     const t = fakeTerminal();
     const started: string[] = [];
@@ -108,8 +123,9 @@ for await (const line of console) {
     const copied: string[] = [];
     const a = new App({ terminal: t.terminal, directory: dir, now: () => now, ensureDaemon: async c => { started.push(c); return { ok: true, data: 0 }; }, clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; }, pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {},
       stopAgents: async c => { stopped.push(c); return []; }, exit: code => { exits.push(code); }, conversation: null, newTab, tab, missingAccount: missing });
+    const leavePicker = pickerOf(a);
     await a.start();
-    await t.dismiss();
+    await leavePicker(t);
     return { ...t, app: a, started, stopped, exits, copied };
   }
 
@@ -459,6 +475,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const t = await app(home.path(), 0, NO_TAB.newTab, null, id => missingAccount(id, null));
       try {
         const id = t.app.conversationId();
+        await eventually(async () => { await t.app.refresh(); return t.text().includes("no account is signed in yet"); });
         expect(t.text()).toContain("no account is signed in yet. run /login first.");
         await t.command("fix the build");
         const refused = await t.shows("was not sent");
@@ -471,6 +488,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
         expect(t.text()).toContain("› fix the build");
         expect(t.text()).not.toContain("no account");
         await t.press({ name: "enter" });
+        await eventually(async () => (await pending(id, "orchestrator")).length > 0);
         expect((await pending(id, "orchestrator")).map(item => item.message.text)).toEqual(["fix the build"]);
 
         await saveConfig({ model: "gpt-5.5" });
@@ -504,6 +522,22 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await Bun.sleep(100);
       expect((await pending(id, "orchestrator")).map(item => [item.message.text, item.message.images]))
         .toEqual([["first\n\nsecond\n\nstill typing", ["/tmp/one.png", "/tmp/two.png", "/tmp/three.png"]]]);
+      t.app.stop();
+    });
+
+    test("an account check that answers after a newer one changes nothing: the message goes out and no notice comes back", async () => {
+      const older = Promise.withResolvers<{ kind: "none" }>();
+      const checks = { slow: false };
+      const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-older-")), 0, NO_TAB.newTab, null, async () => checks.slow ? older.promise : null);
+      checks.slow = true;
+      await t.command("send me");
+      checks.slow = false;
+      await t.app.refresh();
+      older.resolve({ kind: "none" });
+      await eventually(async () => (await pending(t.app.conversationId(), "orchestrator")).length > 0, 1000);
+      expect((await pending(t.app.conversationId(), "orchestrator")).map(item => item.message.text)).toEqual(["send me"]);
+      expect(t.text()).not.toContain("no account is signed in");
+      expect(t.header()).toContain("anthropic:default");
       t.app.stop();
     });
 
@@ -1026,8 +1060,6 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       registerBuiltins([EXAMPLE]);
       await saveConfig({ plugins: ["example"] });
       const t = await app(mkdtempSync(join(tmpdir(), "orca-tui-archive-")));
-      await Bun.sleep(50);
-      await t.press({ name: "escape" });
       for (const text of ["/pin first", "/pin second"]) { await t.type(text); await t.press({ name: "enter" }); }
       await t.press({ name: "a", ctrl: true }, { name: "char", text: "4" });
       expect(await t.shows("[Pins]")).toContain("second");
@@ -1162,9 +1194,9 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const a = new App({ terminal: t.terminal, directory: mkdtempSync(join(tmpdir(), "orca-tui-code-")), now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }),
         clipboard: async () => ({ ok: false, error: "clipboard is empty." }), copy: async text => { copied.push(text); return { ok: true, data: null }; },
         pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
+      const leavePicker = pickerOf(a);
       await a.start();
-      await Bun.sleep(50);
-      await t.press({ name: "escape" });
+      await leavePicker(t);
       await t.press({ name: "o", ctrl: true });
       expect(await t.shows("no code block")).toContain("no code block in this chat to copy");
       const long = "rm -rf /Applications/Tourbillon.app && cp -R ~/Documents/github/tourbillon/build/Tourbillon.app /Applications/ && open /Applications/Tourbillon.app";
@@ -1187,12 +1219,15 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const t = fakeTerminal();
       const a = new App({ terminal: t.terminal, directory: dir, now: () => 0, ensureDaemon: async () => ({ ok: true, data: 0 }), clipboard: async () => ({ ok: false, error: "clipboard is empty." }),
         copy: async () => ({ ok: true, data: null }), pasteText: async () => ({ ok: false, error: "clipboard is empty." }), openUrl: async () => ({ ok: true, data: null }), open: async () => {}, stopAgents: async () => [], exit: () => {}, ...NO_TAB });
+      const offer = a["offerBubble"].bind(a);
+      const offered = Promise.withResolvers<void>();
+      a["offerBubble"] = async () => { await offer(); offered.resolve(); };
       await a.start();
       expect(await t.shows("bubble for this chat")).toContain("misc (no project)");
       await t.press({ name: "down" }, { name: "enter" });
       expect(t.text()).toContain(`name the new bubble: ${basename(dir)}`);
       await t.press({ name: "enter" });
-      await Bun.sleep(50);
+      await offered.promise;
       const first = await readConversation(a.conversationId());
       const made = first === null || first.bubble === null ? null : await readBubble(first.bubble);
       expect(made?.name).toBe(basename(dir));
@@ -1203,8 +1238,9 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
 
       await t.press({ name: "n", ctrl: true });
       expect(await t.shows("bubble for the new chat")).toContain(basename(dir));
+      const beforeNone = a.conversationId();
       await t.press({ name: "enter" });
-      await Bun.sleep(50);
+      await eventually(() => a.conversationId() !== beforeNone);
       const none = await readConversation(a.conversationId());
       expect(none?.noBubble).toBe(false);
       const misc = none === null || none.bubble === null ? null : await readBubble(none.bubble);
@@ -1216,8 +1252,9 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
 
       await t.press({ name: "n", ctrl: true });
       expect(await t.shows("bubble for the new chat")).not.toContain("misc ·");
+      const beforeAgain = a.conversationId();
       await t.press({ name: "enter" });
-      await Bun.sleep(50);
+      await eventually(() => a.conversationId() !== beforeAgain);
       const again = await readConversation(a.conversationId());
       expect(again?.id).not.toBe(none?.id);
       expect(again?.bubble).toBe(misc?.id ?? "");

@@ -2,8 +2,8 @@ import { antigravityModels } from "../api/antigravity-models";
 import { checkAntigravityProfile, readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import type { Provider } from "../api";
 import { accountPatch, configuredProfile, readApiKey, type Account, type ProviderName } from "../api/auth";
-import { isNative, UNROUTED, modelCapabilities, modelContextLimit, modelNameProblem, offersModel, providerFor, someOf } from "../api/model";
-import { errorMessage, loadConfig, ok, fail, paths, saveConfig, type Result } from "../config";
+import { builtInModels, isNative, UNROUTED, modelCapabilities, modelContextLimit, modelNameProblem, offersModel, providerFor, someOf } from "../api/model";
+import { defaults, errorMessage, loadConfig, ok, fail, paths, saveConfig, type Result } from "../config";
 import { busy } from "./daemon/client";
 import { readConversation, saveConversation, type Conversation } from "./conversations";
 import { withStorageLock } from "./lock";
@@ -260,7 +260,18 @@ async function firstModel(conversation: string, account: Account, model: string)
   return next === undefined ? fail(noModels(account, model)) : ok(next);
 }
 
-export async function modelForFirstLogin(chat: Conversation | null): Promise<Result<null>> {
+const builtInModel = (provider: ProviderName): string | null => [defaults.model, ...builtInModels()].find(id => providerFor(id) === provider) ?? null;
+
+async function modelsToMove(chat: Conversation | null, model: string, signedIn: Account[]): Promise<{ chat: boolean; config: boolean }> {
+  const unserved = async (id: string): Promise<boolean> => {
+    const provider = chat === null ? providerFor(id) : await providerOf(chat.id, id);
+    return !signedIn.some(account => account.provider === provider);
+  };
+  const own = chat?.antigravity === null ? chat.model : null;
+  return { chat: own !== null && await unserved(own), config: await unserved(model) };
+}
+
+export async function modelForFirstLogin(chat: Conversation | null): Promise<Result<string | null>> {
   const { model } = await loadConfig();
   const signedIn = (await allAccounts(chat?.id ?? null)).filter(account => account.ok);
   const [first] = signedIn;
@@ -268,20 +279,14 @@ export async function modelForFirstLogin(chat: Conversation | null): Promise<Res
     if (chat !== null) await onGoogleOnly(chat);
     return ok(null);
   }
-  const served = async (id: string): Promise<boolean> => {
-    const provider = chat === null ? providerFor(id) : await providerOf(chat.id, id);
-    return signedIn.some(account => account.provider === provider);
-  };
-  const own = chat?.antigravity === null ? chat.model : null;
-  if (chat !== null && own !== null && !await served(own)) {
-    const used = await useAccount(chat, first);
-    if (!used.ok) return used;
-  }
-  if (await served(model)) return ok(null);
-  const next = await firstModel(chat?.id ?? "", first, model);
-  if (!next.ok) return next;
-  await saveConfig({ model: next.data, ...accountPatch(first.provider, first.profile) });
-  return ok(null);
+  const moves = await modelsToMove(chat, model, signedIn);
+  if (!moves.chat && !moves.config) return ok(null);
+  const found = await firstModel(chat?.id ?? "", first, model);
+  const next = found.ok ? found.data : builtInModel(first.provider);
+  if (next === null) return found.ok ? ok(null) : found;
+  if (chat !== null && moves.chat) await setModel(chat, next);
+  await saveConfig({ ...(moves.config ? { model: next } : {}), ...accountPatch(first.provider, first.profile) });
+  return ok(found.ok ? null : `couldn't load your models. you start on ${next}, /model changes it.`);
 }
 
 export async function useAccount(conversation: Conversation, account: Account): Promise<Result<{ conversation: Conversation; note: string }>> {

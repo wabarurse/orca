@@ -6,7 +6,9 @@ import { saveClaudeTokens } from "../api/auth/claude";
 import { saveCodexTokens } from "../api/auth/codex";
 import { writeStored } from "../api/auth";
 import { loadConfig, ok, paths, saveConfig } from "../config";
+import { command } from "../core/commands";
 import { createConversation, readConversation, saveConversation } from "../core/conversations";
+import { MODEL_LIST_WAIT_MS } from "../core/settings";
 import { missingAccount } from "../core/missing-account";
 import { fakeCodexTokens } from "../test/codex";
 import { tempHome } from "../test/home";
@@ -27,12 +29,14 @@ describe("the first start", () => {
     for (const cleanup of cleanups.splice(0)) cleanup();
   });
 
-  function providers(refuse = false): void {
+  function providers(refuse = false, lists: "listed" | "refused" | "silent" = "listed"): void {
     const fake = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = input instanceof Request ? input.url : String(input);
       if (url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost")) return realFetch(input, init);
       if (url.includes("/oauth/token")) return refuse ? new Response("no", { status: 403 })
         : Response.json({ access_token: url.includes("openai") ? fakeCodexTokens().accessToken : "test-access", refresh_token: "test-refresh", expires_in: 3600, token_type: "Bearer" });
+      if (url.includes("/models") && lists === "refused") return new Response("no", { status: 403 });
+      if (url.includes("/models") && lists === "silent") return new Promise<Response>(() => undefined);
       if (url.includes("chatgpt.com")) return Response.json({ models: ["gpt-first", "gpt-second"].map((slug, priority) => ({ slug, priority, visibility: "list" })) });
       if (url.includes("api.anthropic.com/v1/models")) return Response.json({ data: [], has_more: false });
       return new Response("not found", { status: 404 });
@@ -256,6 +260,64 @@ describe("the first start", () => {
       t.app.stop();
     }
   }, 15_000);
+
+  for (const [failure, lists] of [["is refused", "refused"], ["never answers", "silent"]] as const) {
+    test(`when the model list ${failure}, the chat still opens on a built-in model of the provider that signed in`, async () => {
+      const wait = globalThis.setTimeout;
+      globalThis.setTimeout = new Proxy(wait, { apply: (target, self, args: unknown[]): unknown => Reflect.apply(target, self, args[1] === MODEL_LIST_WAIT_MS ? [args[0], 50] : args) });
+      cleanups.push(() => { globalThis.setTimeout = wait; });
+      const cases = [
+        { before: "claude-sonnet-5-5", sign: () => saveCodexTokens("default", fakeCodexTokens()), account: "openai:default", model: "gpt-6-astra" },
+        { before: "gpt-5.5", sign: () => saveClaudeTokens("default", CLAUDE), account: "anthropic:default", model: "claude-sonnet-5-5" },
+      ];
+      for (const { before, sign, account, model } of cases) for (const given of [false, true]) {
+        providers(false, lists);
+        const project = freshHome();
+        await saveConfig({ model: before });
+        if (given) await saveConversation({ ...await createConversation(project, "given"), model: before });
+        const t = await begin(project);
+        await t.shows(WELCOME);
+        await sign();
+        expect((await t.shows("press enter to continue"))).toContain(`start on ${model},`);
+        await t.press("RETURN");
+        await t.entered;
+        expect(await t.shows(`${account} · ${model}`)).not.toContain("not signed in");
+        expect((await loadConfig()).model).toBe(model);
+        t.app.stop();
+      }
+    }, 30_000);
+  }
+
+  test("what the login command says, like a warning, is shown before the chat opens", async () => {
+    const t = await begin(freshHome());
+    await t.shows(WELCOME);
+    const login = command("login");
+    if (login === null) throw new Error("no login command");
+    const { run } = login;
+    cleanups.push(() => { login.run = run; });
+    login.run = async () => { await saveClaudeTokens("default", CLAUDE); return ok("ollama:default saved. its context is small, set OLLAMA_CONTEXT_LENGTH"); };
+    await t.press("RETURN");
+    await t.shows("press enter to continue");
+    await t.shows("set OLLAMA_CONTEXT_LENGTH");
+  });
+
+  test("two quick enters on other ways make one chat, and ctrl+c right after esc waits until it is gone", async () => {
+    const t = await begin(freshHome());
+    await t.shows(WELCOME);
+    await t.press("ARROW_DOWN");
+    await t.press("ARROW_DOWN");
+    t.setup.mockInput.pressKey("RETURN");
+    t.setup.mockInput.pressKey("RETURN");
+    await t.shows("API key");
+    await Bun.sleep(200);
+    expect(chats()).toHaveLength(1);
+    t.setup.mockInput.pressKey("ESCAPE");
+    await t.shows(WELCOME);
+    t.setup.mockInput.pressCtrlC();
+    for (let waited = 0; waited < 5000 && t.exits.length === 0; waited += 5) await Bun.sleep(5);
+    expect(t.exits).toEqual([0]);
+    expect(chats()).toEqual([]);
+  });
 
   test("a given chat opens after the login, moved off a model whose provider is not signed in", async () => {
     providers();
