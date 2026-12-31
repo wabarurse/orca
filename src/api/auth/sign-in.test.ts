@@ -1148,7 +1148,7 @@ describe("Google subscription accounts", () => {
 
 describe("where the sign-in link has to be opened", () => {
   const home = tempHome("browser-place");
-  const machine = (changes: Partial<Machine>): Machine => ({ env: {}, platform: "darwin", user: "dev", host: "devbox", tmuxConnection: async () => null, ...changes });
+  const machine = (changes: Partial<Machine>): Machine => ({ env: {}, platform: "darwin", user: "dev", tmuxConnection: async () => null, ...changes });
   const ssh = (connection: string): Machine["env"] => ({ SSH_CONNECTION: connection });
   const LAN = "192.168.1.5 50000 192.168.1.9 22";
 
@@ -1160,17 +1160,19 @@ describe("where the sign-in link has to be opened", () => {
     ["ssh to a lan address", { env: ssh(LAN) }, "ssh -L 5:localhost:5 -N dev@192.168.1.9"],
     ["ssh to a public address on another port", { env: ssh("9.9.9.9 50000 8.8.8.8 2222") }, "ssh -L 5:localhost:5 -N -p 2222 dev@8.8.8.8"],
     ["ssh over tailscale", { env: ssh("100.70.1.1 50000 100.80.1.1 22") }, "ssh -L 5:localhost:5 -N dev@100.80.1.1"],
-    ["ssh to a cloud server that only sees its private address", { env: ssh("9.9.9.9 50000 10.0.0.4 22") }, "ssh -L 5:localhost:5 -N dev@devbox"],
-    ["ssh through a proxy on the server itself", { env: ssh("127.0.0.1 50000 127.0.0.1 22") }, "ssh -L 5:localhost:5 -N dev@devbox"],
-    ["ssh with only SSH_TTY left", { env: { SSH_TTY: "/dev/pts/1" } }, "ssh -L 5:localhost:5 -N dev@devbox"],
+    ["ssh to a cloud server that only sees its private address", { env: ssh("9.9.9.9 50000 10.0.0.4 22") }, "ssh -L 5:localhost:5 -N you@your-server"],
+    ["ssh through a proxy on the server itself", { env: ssh("127.0.0.1 50000 127.0.0.1 22") }, "ssh -L 5:localhost:5 -N you@your-server"],
+    ["ssh with only SSH_TTY left", { env: { SSH_TTY: "/dev/pts/1" } }, "ssh -L 5:localhost:5 -N you@your-server"],
     ["ssh with x forwarding", { platform: "linux", env: { ...ssh(LAN), DISPLAY: "localhost:10.0" } }, "ssh -L 5:localhost:5 -N dev@192.168.1.9"],
-    ["a multiplexer on a server that lost the ssh variables", { platform: "linux", env: { REX_SESSION: "x" } }, "ssh -L 5:localhost:5 -N dev@devbox"],
+    ["a user name a shell would read differently", { env: ssh(LAN), user: "dev; rm x" }, "ssh -L 5:localhost:5 -N you@your-server"],
+    ["ssh variables that are not addresses", { env: ssh("a b $(id) 22") }, "ssh -L 5:localhost:5 -N you@your-server"],
     ["tmux started over ssh, attached at the desk", { env: { ...ssh(LAN), SSH_TTY: "/dev/pts/1", TMUX: "/tmp/t,1,0" }, tmuxConnection: async () => "-SSH_CONNECTION" }, null],
     ["tmux started at the desk, attached over ssh", { env: { TMUX: "/tmp/t,1,0" }, tmuxConnection: async () => `SSH_CONNECTION=${LAN}` }, "ssh -L 5:localhost:5 -N dev@192.168.1.9"],
     ["tmux that does not answer", { env: { ...ssh(LAN), TMUX: "/tmp/t,1,0" } }, "ssh -L 5:localhost:5 -N dev@192.168.1.9"],
   ])("%s", async (_name, changes, command) => {
     const place = await browserPlace(machine(changes));
-    expect(place.kind === "here" ? null : tunnelCommand("5", place.ssh)).toBe(command);
+    expect(place.kind === "elsewhere" ? tunnelCommand("5", place.ssh) : null).toBe(command);
+    if (command === null) expect(place.kind).toBe("here");
   });
 
   type Login = (profile: string, options: Parameters<typeof loginClaude>[1]) => Promise<Result<null>>;
@@ -1190,15 +1192,19 @@ describe("where the sign-in link has to be opened", () => {
     try {
       const steps = await cancelled(login);
       expect(steps[0]).toContain(label);
-      expect(steps[1]).toStartWith("1. on your own computer, open a new terminal and run this.");
+      expect(steps[1]).toMatch(/^1\. on your own computer, open a new terminal .* replace \S+@192\.168\.1\.9 \(it's a guess\) with what you normally type after "ssh" to get here:$/);
       expect(steps[2]).toMatch(/^ssh -L (\d+):localhost:\1 -N \S+@192\.168\.1\.9$/);
-      expect(steps[3]).toContain("use the name you normally ssh with");
+      expect(steps[3]).toContain("it stays silent, that's fine. leave it open.");
       expect(steps[4]).toBe("2. open this link in that computer's browser:");
       expect(steps[5]).toMatch(/^http:\/\/localhost:\d+\/login\/[\w-]+$/);
       expect(steps[2]).toContain(`-L ${new URL(steps[5] ?? "").port}:`);
       expect(steps[6]).toStartWith("3. come back here and leave this open");
       expect(steps[7]).toBe("waiting for login…");
     } finally { delete process.env.SSH_CONNECTION; }
+  });
+
+  test("a machine without a display and without ssh is told apart: no ssh steps", async () => {
+    expect(await browserPlace(machine({ platform: "linux", env: { REX_SESSION: "x" } }))).toEqual({ kind: "no-browser" });
   });
 
   test("inside tmux the attached client decides, not the variables the pane was started with", async () => {

@@ -3,7 +3,7 @@ import { mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { errorMessage, fail, ok, paths, type Result } from "../../config";
-import { browserPlace, thisMachine, tunnelCommand, type SshTarget } from "./browser-place";
+import { browserPlace, thisMachine, tunnelCommand, UNKNOWN_LOGIN, type SshTarget } from "./browser-place";
 
 export class CredentialError extends Error {
   constructor(readonly reason: "credentials-invalid" | "credential-lock" | "oauth-connection" | "oauth-http" | "oauth-response",
@@ -151,20 +151,31 @@ async function writeLoginUrlFile(path: string, url: string): Promise<boolean> {
   }
 }
 
-function localSteps(prompt: string, link: string, urlFile: string | null): string[] {
-  return [prompt, link, ...(urlFile === null ? [] : [`if the link does not work, the full url is in ${urlFile}`])];
+async function linkSteps(link: string, urlFile: string, authorizeURL: string): Promise<string[]> {
+  const saved = await writeLoginUrlFile(urlFile, authorizeURL);
+  return [link, ...(saved ? [`if the link does not work, the full url is in ${urlFile}`] : [])];
 }
 
-function remoteSteps(prompt: string, link: string, ssh: SshTarget): string[] {
+function tunnelSteps(link: string, ssh: SshTarget): string[] {
+  const guess = ssh.login === UNKNOWN_LOGIN ? "" : " (it's a guess)";
   return [
-    prompt,
-    "1. on your own computer, open a new terminal and run this. it may ask for your password, then it stays silent, that's fine. leave it open:",
+    `1. on your own computer, open a new terminal and run the command below. replace ${ssh.login}${guess} with what you normally type after "ssh" to get here:`,
     tunnelCommand(new URL(link).port, ssh),
-    `(${ssh.login} is a guess. if it doesn't connect, use the name you normally ssh with)`,
+    "it may ask for your password, then it stays silent, that's fine. leave it open.",
     "2. open this link in that computer's browser:",
     link,
     "3. come back here and leave this open, it finishes by itself.",
   ];
+}
+
+async function signInSteps(link: string, urlFile: string, authorizeURL: string): Promise<string[]> {
+  const place = await browserPlace(thisMachine());
+  switch (place.kind) {
+    case "here": return linkSteps(link, urlFile, authorizeURL);
+    case "no-browser": return [...await linkSteps(link, urlFile, authorizeURL),
+      `no browser found on this machine. to use another computer's, forward its port ${new URL(link).port} to this machine first.`];
+    case "elsewhere": return tunnelSteps(link, place.ssh);
+  }
 }
 
 export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions): Promise<Result<null>> {
@@ -223,11 +234,9 @@ export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions
   try {
     if (options.signal?.aborted === true) cancel();
     else {
-      const place = await browserPlace(thisMachine());
       urlFileAttempted = true;
-      const steps = place.kind === "elsewhere" ? remoteSteps(config.prompt, shortLink, place.ssh)
-        : localSteps(config.prompt, shortLink, await writeLoginUrlFile(urlFile, authorizeURL) ? urlFile : null);
-      options.write([...steps, "waiting for login…"].join("\n"));
+      const steps = await signInSteps(shortLink, urlFile, authorizeURL);
+      options.write([config.prompt, ...steps, "waiting for login…"].join("\n"));
       void Promise.resolve().then(() => (options.openBrowser ?? openBrowser)(authorizeURL)).catch(() => {});
     }
     return await result.promise;
