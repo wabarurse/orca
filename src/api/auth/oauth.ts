@@ -3,6 +3,7 @@ import { mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { errorMessage, fail, ok, paths, type Result } from "../../config";
+import { browserPlace, thisMachine, tunnelCommand, type SshTarget } from "./browser-place";
 
 export class CredentialError extends Error {
   constructor(readonly reason: "credentials-invalid" | "credential-lock" | "oauth-connection" | "oauth-http" | "oauth-response",
@@ -150,14 +151,20 @@ async function writeLoginUrlFile(path: string, url: string): Promise<boolean> {
   }
 }
 
-const present = (value: string | undefined): boolean => value !== undefined && value !== "";
+function localSteps(prompt: string, link: string, urlFile: string | null): string[] {
+  return [prompt, link, ...(urlFile === null ? [] : [`if the link does not work, the full url is in ${urlFile}`])];
+}
 
-function loginMessage(prompt: string, shortLink: string, port: number | undefined, urlFile?: string): string {
-  const lines = [prompt, shortLink];
-  if (present(process.env.SSH_CONNECTION) || present(process.env.SSH_TTY)) lines.push(`over ssh, first run: ssh -L ${port}:localhost:${port} <this-host>`);
-  if (urlFile !== undefined && urlFile !== "") lines.push(`if the link does not work, the full url is in ${urlFile}`);
-  lines.push("waiting for login…");
-  return lines.join("\n");
+function remoteSteps(prompt: string, link: string, ssh: SshTarget): string[] {
+  return [
+    prompt,
+    "1. on your own computer, open a new terminal and run this. it may ask for your password, then it stays silent, that's fine. leave it open:",
+    tunnelCommand(new URL(link).port, ssh),
+    `(${ssh.login} is a guess. if it doesn't connect, use the name you normally ssh with)`,
+    "2. open this link in that computer's browser:",
+    link,
+    "3. come back here and leave this open, it finishes by itself.",
+  ];
 }
 
 export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions): Promise<Result<null>> {
@@ -216,9 +223,11 @@ export async function loginOAuth(config: OAuthLoginConfig, options: LoginOptions
   try {
     if (options.signal?.aborted === true) cancel();
     else {
+      const place = await browserPlace(thisMachine());
       urlFileAttempted = true;
-      const savedUrl = await writeLoginUrlFile(urlFile, authorizeURL);
-      options.write(loginMessage(config.prompt, shortLink, server.port, savedUrl ? urlFile : undefined));
+      const steps = place.kind === "elsewhere" ? remoteSteps(config.prompt, shortLink, place.ssh)
+        : localSteps(config.prompt, shortLink, await writeLoginUrlFile(urlFile, authorizeURL) ? urlFile : null);
+      options.write([...steps, "waiting for login…"].join("\n"));
       void Promise.resolve().then(() => (options.openBrowser ?? openBrowser)(authorizeURL)).catch(() => {});
     }
     return await result.promise;
