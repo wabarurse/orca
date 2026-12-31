@@ -32,7 +32,7 @@ import { wasRefused } from "../core/runner/refusal";
 import { agentNames, listRuns, live } from "../core/runner/runs";
 import { openTranscript, type Transcript } from "../core/transcript";
 import type { AgentEvent, Entry, Message } from "../core/types";
-import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
+import { codeBlocks, dim, editor, fit, headerHeight, keyLog, keyLogRedacted, LINK_CLOSE, linkOpen, noColour, redactKeyLog, OPENABLE, pastel, inRex, tabTitle, readClipboardImage, readClipboardText, type screens, TextInput, writeClipboardText, whaleRows, wordWrap, type InputClipboard, type Key, type Terminal } from "./components";
 import { bubbleChoices, bubbleDetails, bubbleEntries, bubbleRows, bubbleTarget, deletePanel, type BubbleChoice } from "./bubbles";
 import { agentRows, localClock, type AgentRun } from "./agents";
 import { archivedSection, isHeading, shelved } from "./archive";
@@ -146,8 +146,10 @@ export type TabName = Pick<Holder, "hold" | "pause" | "resume">;
 const POLL_MS = 250;
 const FRAME_MS = 40;
 const NOTE_ROWS = 4;
-const SIGN_IN_ROWS = 8;
 const errorText = (line: string): string => noColour() ? line : `\x1b[${pastel.red}m${line}\x1b[0m`;
+const signInRow = (line: string): string => /^https?:\/\/\S+$/.test(line) ? `${linkOpen(line)}${line}${LINK_CLOSE}` : line.startsWith("ssh ") ? line : dim(line);
+const noticeHeight = (notice: screens.ScreenNotice, cols: number): number =>
+  Math.min(notice.max ?? Number.MAX_SAFE_INTEGER, notice.rows.flatMap(row => wordWrap(row, cols)).length);
 const SLOW_MS = 2000;
 const WAKE_AGAIN_MS = 30_000;
 const PLUGIN_WAIT_MS = 1000;
@@ -184,6 +186,7 @@ export class App {
   private confirms: Confirm[] = [];
   private note = "";
   private noteError = false;
+  private copied = "";
   private signing: { controller: AbortController; text: string } | null = null;
   private shownError: string | null = null;
   private open = new Set<string>();
@@ -785,7 +788,13 @@ export class App {
     learnModel(this.conversation.id, model).then(learned => { if (learned) this.draw(); }, () => undefined);
   }
 
-  private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.draw(); }
+  private flash(text: string, error = false): void { this.note = text.replace(/\s+/g, " ").trim(); this.noteError = error; this.copied = ""; this.draw(); }
+
+  private noteCopied(text: string): void {
+    if (this.page !== null || this.palette !== null) { this.flash(text); return; }
+    this.copied = text;
+    this.draw();
+  }
 
   private async escape(): Promise<void> {
     if (this.signing !== null) this.signing.controller.abort();
@@ -798,6 +807,7 @@ export class App {
     if (key.ctrl === true && key.name === "c") { await this.interrupt(); return; }
     if (await this.layerKey(key)) return;
     this.note = "";
+    this.copied = "";
     this.focusComposer();
     if (key.ctrl === true && await this.chord(key)) { this.draw(); return; }
     const handled = await this.input.key(key);
@@ -927,8 +937,9 @@ export class App {
     if (text.length > 0) await this.remember(text);
     else this.history = browsing(this.history.entries);
     if (text.startsWith("/")) { await this.command(text); return; }
-    try { await say(this.conversation.id, text, this.images, delivery); }
-    catch (error) { this.input.setValue(text); this.failed(error); return; }
+    try {
+      await say(this.conversation.id, text, this.images, delivery);
+    } catch (error) { this.input.setValue(text); this.failed(error); return; }
     this.images = [];
     this.deps.terminal.scroll("end");
     await this.startDaemon(this.conversation.id);
@@ -1374,7 +1385,7 @@ export class App {
       this.inputWheel(action.dir, action.row);
     } else if (action.kind === "copy") {
       const text = action.text;
-      this.copyText(text).then(done => { this.flash(done.ok ? `copied ${text.length} character${text.length === 1 ? "" : "s"}` : `copy failed: ${done.error}`, !done.ok); },
+      this.copyText(text).then(done => { if (done.ok) this.noteCopied(`copied ${text.length} character${text.length === 1 ? "" : "s"}`); else this.flash(`copy failed: ${done.error}`, true); },
         (error: unknown) => { this.failed(error); });
     } else if (action.kind === "hover") {
       this.current?.chat.components.hover(action.url);
@@ -1643,19 +1654,10 @@ export class App {
     if (this.drewComponent()) return;
     if (this.page !== null) { this.drawPage(this.page); return; }
     const cols = t.cols;
+    const notices = this.notices(cols);
     const footer: string[] = [];
-    if (this.signing !== null) for (const line of this.signing.text.split("\n").flatMap(row => wordWrap(row, cols)).slice(0, SIGN_IN_ROWS)) footer.push(dim(line));
-    if (this.note.length > 0) for (const line of wordWrap(this.note, cols).slice(0, NOTE_ROWS)) footer.push(this.noteError ? errorText(line) : dim(line));
-    const waiting = this.busy ? this.queued : [];
-    for (const m of waiting.slice(-4)) footer.push(dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols)));
-    if (this.images.length > 0) footer.push(dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached · ctrl+x remove`));
-    const others = waitingLine(this.orcs, this.conversation.id, cols);
-    if (others !== null) footer.push(others);
     let cursor: { row: number; col: number } | null = null;
-    if (this.modal !== null && this.modal.kind !== "input") {
-      footer.push(fit(this.modalLine(this.modal), cols));
-      if (this.modal.kind === "pick") footer.push(...pickRows(this.modal.state, cols, PICK_ROWS + 1));
-    }
+    if (this.modal?.kind === "pick") footer.push(fit(this.modalLine(this.modal), cols), ...pickRows(this.modal.state, cols, PICK_ROWS + 1));
     const composing = this.modal?.kind === "input" ? { prompt: this.modal.prompt, input: this.modal.input }
       : this.modal?.kind === "pick" && this.modal.search !== null ? { prompt: "/ ", input: this.modal.search } : { prompt: "› ", input: this.input };
     const chat = this.opened;
@@ -1668,7 +1670,22 @@ export class App {
       account: this.account.length > 0 ? `${this.account} · ${this.model}${this.settings}${this.conversation.antigravity === null ? contextLine(this.status?.contextTokens ?? null, this.model) : ""}` : null };
     const sent = this.busy ? [] : this.queued.map(m => userItem(m.text, `sent-${m.id}`, { cols, open: this.open }));
     t.show({ kind: "chat", header, items: [...chat.items, ...sent], tail: tail(this.events, chat.lastText, cols, this.deps.now(), this.busy, chat.components.links),
-      welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length), footer, cursor, overlay: this.overlay() });
+      welcome: whaleRows(cols, t.rows - headerHeight(header, cols) - footer.length - notices.reduce((sum, notice) => sum + noticeHeight(notice, cols), 0)), notices, footer, cursor, overlay: this.overlay() });
+  }
+
+  private notices(cols: number): screens.ScreenNotice[] {
+    const waiting = this.busy ? this.queued.slice(-4) : [];
+    const others = waitingLine(this.orcs, this.conversation.id, cols);
+    const shown = (key: string, rows: string[], max: number | null = null): screens.ScreenNotice => ({ key, rows, max });
+    return [
+      shown("signing", this.signing === null ? [] : this.signing.text.split("\n").map(signInRow)),
+      shown("note", this.note.length === 0 ? [] : [this.noteError ? errorText(this.note) : dim(this.note)], NOTE_ROWS),
+      shown("copied", this.copied.length === 0 ? [] : [dim(this.copied)]),
+      shown("queued", waiting.map(m => dim(fit(`queued (${m.delivery === "follow" ? "after the work" : "next"}): ${m.text.replace(/\s+/g, " ")}`, cols)))),
+      shown("images", this.images.length === 0 ? [] : [dim(`${this.images.length} image${this.images.length === 1 ? "" : "s"} attached · ctrl+x remove`)]),
+      shown("others", others === null ? [] : [others]),
+      shown("question", this.modal?.kind === "confirm" ? [this.modalLine(this.modal)] : []),
+    ].filter(notice => notice.rows.length > 0);
   }
 
   private overlay(): screens.ScreenOverlay | null {

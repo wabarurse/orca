@@ -206,6 +206,10 @@ What the core is:
   `{"provider": ...}` that the Anthropic client drops and `estimate` skips, images, retries and deadlines) and the
   storage helpers (`readStored`, `writeStored`, `serverAddress`, `loginOAuth`) are exported from `orca/plugin` for
   them.
+- Browser sign-ins share `loginOAuth` (`src/api/auth/oauth.ts`). `browserPlace` (`browser-place.ts`) decides whether the
+  link opens on this machine or needs the ssh tunnel steps: tmux's session environment first, then `SSH_CONNECTION` /
+  `SSH_TTY`, then a Linux box without a display. A plugin's login runs it in the plugin host, with that process's
+  environment.
 - Memory: workers compact in the foreground at 90% of the window; the orchestrator keeps background rolling memory
   from 25% of the window by default (~50k verbatim tail). `[[compaction.overrides]]` in config.toml (`model` exact id,
   optional `account` `<provider>:<name>`, `trigger` 0.05–0.9; `src/config/compaction.ts`, resolved at every boundary by
@@ -299,6 +303,9 @@ What the core is:
   messages); Ctrl+O there opens `orca open <id>` in a new tmux or Rex window (`src/tui/new-tab.ts`) or copies that
   command. An orc waits on you when it has pending confirms or its transcript changed after `seen.json`, which the TUI
   showing it rewrites (`markSeen`, `src/core/viewer.ts`).
+- What shows above the composer (login steps, notes, queued messages) is `ChatScreen.notices`: whole logical lines that
+  wrap on screen, so a selection copies them unbroken; a notice is redrawn only when its rows change. `footer` (pick
+  lists, the composer) is not selectable: its mouse events go to the input.
 - The composer is one `TextInput` (`src/tui/components/text-input.ts`; pure model `editor.ts`, `undo.ts`).
   `ORCA_KEYLOG=/tmp/orca-keys.log bun run dev` logs what each key delivers. Terminal notifications (OSC 9/99/777,
   7501 tab status, 9;4 progress) are written only by the visible TUI through OpenTUI's `NativeSession.write`.

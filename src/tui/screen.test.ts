@@ -92,7 +92,7 @@ describe("the conversation view", () => {
 });
 
 describe("drawing the chat", () => {
-  const chat = (rows: string[]): screens.ChatScreen => ({ kind: "chat", header: null, items: [{ kind: "rows", key: "r", gap: false, rows }], tail: [], welcome: [], footer: ["› "], cursor: null, overlay: null });
+  const chat = (rows: string[]): screens.ChatScreen => ({ kind: "chat", header: null, items: [{ kind: "rows", key: "r", gap: false, rows }], tail: [], welcome: [], notices: [], footer: ["› "], cursor: null, overlay: null });
 
   test("hovering a link underlines it, clicking it asks to open it, and a finished drag selection asks to copy", async () => {
     const setup = await createTestRenderer({ width: 60, height: 10 });
@@ -191,6 +191,54 @@ describe("drawing the chat", () => {
     const y = frame.findIndex(line => line.startsWith("see "));
     await setup.mockMouse.click(5, y + 1);
     expect(actions).toContainEqual({ kind: "link", url });
+    await setup.dispose();
+  });
+
+  test("a notice above the input copies like chat text: a wrapped command or link comes out whole, and redraws keep the selection", async () => {
+    const command = "ssh -L 53692:localhost:53692 -N dev@a-rather-long-host-name.example.com";
+    const url = "http://localhost:53692/login/WgwfYhas-a-long-one-that-wraps-too";
+    const notice = (key: string, rows: string[]): screens.ScreenNotice => ({ key, rows, max: null });
+    const shown = (streamed: string, extra: screens.ScreenNotice[]): screens.ChatScreen =>
+      ({ ...chat(["hello"]), tail: [streamed], notices: [notice("signing", ["run this:", command, "then open", url, "waiting"]), ...extra], footer: ["┌──┐", "│› │", "└──┘"] });
+    const setup = await createTestRenderer({ width: 40, height: 20 });
+    const actions: screens.ScreenAction[] = [];
+    const display = new Display(setup.renderer, action => { actions.push(action); }, () => {});
+    display.show(shown("a", []));
+    await setup.renderOnce();
+    const row = (text: string): number => setup.captureCharFrame().split("\n").findIndex(line => line.includes(text));
+    const copies = (): string[] => actions.flatMap(a => a.kind === "copy" ? [a.text] : []);
+
+    await setup.mockMouse.drag(0, row("ssh -L"), 39, row("then open") - 1);
+    expect(copies()).toEqual([command]);
+    await setup.mockMouse.drag(0, row("http://"), 39, row("waiting") - 1);
+    expect(copies()).toEqual([command, url]);
+
+    display.show(shown("a b", [notice("copied", ["copied 63 characters"])]));
+    await setup.renderOnce();
+    display.show(shown("a b c", [notice("copied", ["copied 63 characters"])]));
+    await setup.renderOnce();
+    expect(setup.captureCharFrame()).toContain("copied 63 characters");
+    expect(display.selection()).toBe(url);
+
+    const wrapped = row("waiting") - 1;
+    await setup.mockMouse.click(2, wrapped);
+    expect(actions).toContainEqual({ kind: "link", url });
+    await setup.dispose();
+  });
+
+  test("a long note stays within its rows, and notices never push the input off a short screen", async () => {
+    const setup = await createTestRenderer({ width: 30, height: 10 });
+    const display = new Display(setup.renderer, () => {}, () => {});
+    const frame = async (notices: screens.ScreenNotice[]): Promise<string[]> => {
+      display.show({ ...chat(["hello"]), notices, footer: ["[input]"] });
+      await setup.renderOnce();
+      return setup.captureCharFrame().split("\n").map(line => line.trimEnd());
+    };
+    const long = await frame([{ key: "note", rows: ["word ".repeat(60)], max: 4 }]);
+    expect(long.filter(line => line.startsWith("word"))).toHaveLength(4);
+    const many = await frame([{ key: "signing", rows: Array.from({ length: 30 }, (_, i) => `step ${i}`), max: null }]);
+    expect(many.filter(line => line.length > 0).at(-1)).toBe("[input]");
+    expect(many).toContain("step 0");
     await setup.dispose();
   });
 
@@ -348,7 +396,7 @@ describe("the orcs palette over the chat", () => {
     const orcs = [orc("c-1", "acme-web", 1, "idle", true), orc("c-2", "checkout redesign", 4, "waiting", false), orc("c-3", "migrate the settings page from legacy forms", 1500, "idle", false)];
     const overlay = paletteOverlay({ input: new TextInput({ multiline: false }), orcs, directory: "/w", index: 0, query: "" }, 100, 30, now, null, true);
     display.show({ kind: "chat", header: null, items: Array.from({ length: 30 }, (_, i): screens.ScreenItem => ({ kind: "rows", key: `r${i}`, gap: false, rows: ["x".repeat(98)] })),
-      tail: [], welcome: [], footer: ["› "], cursor: null, overlay });
+      tail: [], welcome: [], notices: [], footer: ["› "], cursor: null, overlay });
     await setup.renderOnce();
     const frame = setup.captureCharFrame().split("\n");
     const covered = frame.slice(overlay.top, overlay.top + overlay.rows.length);
@@ -368,7 +416,7 @@ describe("a page", () => {
     const keys: Key[] = [];
     const display = new Display(setup.renderer, () => {}, key => { keys.push(key); }, () => 0);
     const chat: screens.ChatScreen = { kind: "chat", header: null, items: Array.from({ length: 40 }, (_, i): screens.ScreenItem => ({ kind: "rows", key: `p-${i}`, gap: false, rows: [`line ${i}`] })),
-      tail: [], welcome: [], footer: ["› "], cursor: null, overlay: null };
+      tail: [], welcome: [], notices: [], footer: ["› "], cursor: null, overlay: null };
     display.show(chat);
     await setup.renderOnce();
     expect(setup.captureCharFrame()).toContain("line 39");
@@ -405,7 +453,7 @@ describe("a plugin block in the chat", () => {
     const view = { displays: new Map([["example/pinned", card]]), cache: new Map<string, string[]>() };
     const list = items(pieces(entries, new Set()), { cols: 50, open: new Set(), folds: new Map<string, Fold>() }, view);
     expect(list.map(i => i.kind)).toEqual(["user", "rows", "block", "rows"]);
-    display.show({ kind: "chat", header: null, items: list, tail: [], welcome: [], footer: ["› "], cursor: null, overlay: null });
+    display.show({ kind: "chat", header: null, items: list, tail: [], welcome: [], notices: [], footer: ["› "], cursor: null, overlay: null });
     await setup.renderOnce();
     const frame = setup.captureCharFrame().split("\n").map(line => line.trimEnd());
     const top = frame.findIndex(line => line.includes("from plugin example"));
@@ -447,7 +495,7 @@ describe("the header", () => {
   const header: screens.ScreenHeader = { name: "checkout redesign", directory: "~/dev/checkout", bubble: "bubble checkout", account: "anthropic:default · claude-sonnet-5-5 · ctx 12k/1M" };
   const long: screens.ScreenHeader = { ...header, directory: "~/dev/clients/acme/web/packages/checkout-redesign" };
   const chat = (shown: screens.ScreenHeader, footer: string[] = ["› "]): screens.ChatScreen =>
-    ({ kind: "chat", header: shown, items: [{ kind: "rows", key: "r", gap: false, rows: ["message here"] }], tail: [], welcome: [], footer, cursor: null, overlay: null });
+    ({ kind: "chat", header: shown, items: [{ kind: "rows", key: "r", gap: false, rows: ["message here"] }], tail: [], welcome: [], notices: [], footer, cursor: null, overlay: null });
   const bar = (frame: string): string[] => {
     const lines = frame.split("\n");
     return lines.slice(0, lines.findIndex(line => line.startsWith("└"))).map(line => line.slice(1, -1).trim());

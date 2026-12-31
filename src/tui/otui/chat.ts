@@ -94,6 +94,8 @@ export class ChatView {
   private readonly tail: BoxRenderable;
   private readonly welcome: BoxRenderable;
   private readonly welcomeArt: TextRenderable;
+  private readonly notices: BoxRenderable;
+  private noticed: { notice: screens.ScreenNotice; node: TextRenderable }[] = [];
   private readonly footer: TextRenderable;
   private footerHeight = 1;
   private built: { key: string; item: Built }[] = [];
@@ -129,6 +131,11 @@ export class ChatView {
     this.welcome = new BoxRenderable(ctx, { flexGrow: 1, justifyContent: "center", alignItems: "center", visible: false });
     this.welcomeArt = new TextRenderable(ctx, { content: "", wrapMode: "none", fg: COLOURS.muted });
     this.welcome.add(this.welcomeArt);
+    this.notices = new BoxRenderable(ctx, { flexDirection: "column", flexShrink: 0, overflow: "hidden" });
+    this.notices.onMouseScroll = (event: MouseEvent) => {
+      const direction = event.scroll?.direction;
+      if (direction === "up" || direction === "down") this.scroll(direction);
+    };
     this.footer = new TextRenderable(ctx, { content: "", wrapMode: "none", flexShrink: 0, selectable: false });
     this.footer.onMouseDown = (event: MouseEvent) => { this.footerMouse("down", event); };
     this.footer.onMouseDrag = (event: MouseEvent) => { this.footerMouse("drag", event); };
@@ -142,6 +149,7 @@ export class ChatView {
     this.root.add(this.header);
     this.root.add(this.body);
     this.root.add(this.welcome);
+    this.root.add(this.notices);
     this.root.add(this.footer);
     this.root.add(this.overlay);
   }
@@ -160,7 +168,24 @@ export class ChatView {
     const margin = this.ctx.height >= 8 ? 1 : 0;
     this.body.marginBottom = margin;
     if (screen.header !== null) this.header.height = Math.min(headerHeight(screen.header, cols), Math.max(2, this.ctx.height - this.footerHeight - margin - 1));
+    const above = screen.header === null ? 0 : headerHeight(screen.header, cols);
+    this.showNotices(screen.notices, Math.max(1, this.ctx.height - this.footerHeight - above - 1));
     this.nearTop();
+  }
+
+  private showNotices(next: screens.ScreenNotice[], maxRows: number): void {
+    this.notices.maxHeight = maxRows;
+    const kept = this.noticed.filter(({ notice }) => next.some(n => n.key === notice.key && n.max === notice.max && sameRows(n.rows, notice.rows)));
+    for (const old of this.noticed) if (!kept.includes(old)) old.node.destroyRecursively();
+    this.noticed = next.map((notice, index) => {
+      const same = kept.find(old => old.notice.key === notice.key);
+      if (same !== undefined) return same;
+      const node = this.text(notice.rows, "word");
+      node.flexShrink = 0;
+      if (notice.max !== null) node.maxHeight = notice.max;
+      this.notices.add(node, index);
+      return { notice, node };
+    });
   }
 
   private footerMouse(phase: "down" | "drag" | "up", event: MouseEvent): void {
@@ -303,8 +328,8 @@ export class ChatView {
     if (url !== null) this.events.action({ kind: "hover", url });
   }
 
-  private text(rows: string[]): TextRenderable {
-    const text = new TextRenderable(this.ctx, { content: styledRows(rows), wrapMode: "char", selectable: true });
+  private text(rows: string[], wrapMode: "char" | "word" = "char"): TextRenderable {
+    const text = new TextRenderable(this.ctx, { content: styledRows(rows), wrapMode, selectable: true });
     let hovered: Spot | null = null;
     const hover = (next: Spot | null): void => {
       if (sameSpot(next, hovered)) return;

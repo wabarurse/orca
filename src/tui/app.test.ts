@@ -84,7 +84,7 @@ for await (const line of console) {
       const s = state.screen;
       if (s === null) return "";
       const plain = (rows: string[]): string => Bun.stripANSI(rows.join("\n"));
-      return s.kind === "page" ? plain(s.rows) : plain([...s.items.flatMap(i => i.kind === "fold" ? [i.title, ...i.rows] : i.rows), ...s.tail, ...s.footer, ...(s.overlay?.rows ?? [])]);
+      return s.kind === "page" ? plain(s.rows) : plain([...s.items.flatMap(i => i.kind === "fold" ? [i.title, ...i.rows] : i.rows), ...s.tail, ...s.notices.flatMap(n => n.rows), ...s.footer, ...(s.overlay?.rows ?? [])]);
     };
     const shows = async (wanted: string, ms = 1000): Promise<string> => {
       for (let waited = 0; waited < ms && !text().includes(wanted); waited += 20) await Bun.sleep(20);
@@ -416,6 +416,37 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       await t.type("/accounts");
       await t.press({ name: "enter" });
       expect(await t.shows("no accounts")).toContain("/accounts: no accounts; login signs in");
+    });
+
+    test("over ssh /login shows the steps with the command and the link on their own lines, and pasting into the input still works", async () => {
+      process.env.SSH_CONNECTION = "192.168.1.5 50000 192.168.1.9 22";
+      const t = await app(home.path());
+      try {
+        await t.command("/login anthropic work");
+        await t.shows("waiting for login");
+        const screen = t.screen();
+        const lines = screen?.kind === "chat" ? screen.notices.find(n => n.key === "signing")?.rows.map(row => Bun.stripANSI(row)) ?? [] : [];
+        expect(lines[2]).toMatch(/^ssh -L 53692:localhost:53692 -N \S+@192\.168\.1\.9$/);
+        expect(lines[5]).toMatch(/^http:\/\/localhost:53692\/login\/[\w-]+$/);
+        expect(lines.at(-1)).toBe("waiting for login…   esc cancels");
+        await t.press({ name: "paste", text: "pasted while waiting" });
+        await t.act({ kind: "copy", text: "abc" });
+        const after = await t.shows("copied 3 characters");
+        expect(after).toContain("pasted while waiting");
+        expect(after).toContain("waiting for login…");
+        expect(t.copied).toEqual(["abc"]);
+        await t.press({ name: "escape" });
+        await t.shows("login cancelled");
+      } finally { delete process.env.SSH_CONNECTION; t.app.stop(); }
+    });
+
+    test("copying from a note leaves the note on the screen", async () => {
+      const t = await app(home.path());
+      await t.command("/nonsense");
+      expect(await t.shows("unknown command /nonsense")).toContain("unknown command /nonsense");
+      await t.act({ kind: "copy", text: "nonsense" });
+      expect(await t.shows("copied 8 characters")).toContain("unknown command /nonsense");
+      t.app.stop();
     });
 
     test("an API key is typed into a hidden field that the screen and the key log never show", async () => {
@@ -1199,7 +1230,7 @@ export default defineUi({ tabs: [], counts: [], toolLines: {}, folds: {}, comman
       const t = await app(dir);
       expect(t.app.conversationId()).toBe(open.id);
       await t.app.refresh();
-      const footer = (): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI(screen.footer.join("\n")) : ""; };
+      const footer = (): string => { const screen = t.screen(); return screen?.kind === "chat" ? Bun.stripANSI([...screen.notices.flatMap(n => n.rows), ...screen.footer].join("\n")) : ""; };
       expect(footer()).toContain("◆ asks-a-question is waiting on you · Ctrl+K");
       expect(footer()).not.toContain("quiet");
       expect(footer()).toContain("3 orcs · Ctrl+K");
