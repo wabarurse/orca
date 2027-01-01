@@ -32,21 +32,24 @@ Rules:
   another one, on every command with a conversation or bubble scope; for `orca plugin` commands it means that
   conversation's bubble. `--bubble <id>` names a bubble; `--global` only when the user asks for a global change.
   `orca plugin update`, `new` and `check` take no scope (an installed plugin is one copy for every bubble).
-- A rejected flag or argument exits 2 and says why on stderr, before the usage. Read that line; do not guess again.
+- A rejected flag or argument exits 2 and says why on stderr, before the usage. Read it; do not guess.
 - `--yes` only for an install or update the user requested; then verify with `orca plugin list --json`.
-- After changing an installed plugin use `update`, not `enable`, then `orca reload` so the running chat loads it.
-  `orca reload` is allowed on your own conversation: it restarts the chat's plugin host (the one process that runs
-  plugin code) at once, even during your turn; the daemon, transcript, queued inbox, memory and running agents stay.
-  A plugin call in flight answers "plugin host stopped ...; retry". New prompt lines and tool specs reach agents at
-  their next session or turn.
+- After changing an installed plugin use `update`, not `enable`, then `orca reload`. It is allowed on your own
+  conversation: it restarts the chat's plugin host at once, even during your turn; the daemon, transcript, queued
+  inbox, memory and running agents stay. A plugin call in flight answers "plugin host stopped ...; retry". New prompt
+  lines and tool specs reach agents at their next session or turn.
 - Never run `delete`, `stop`, `kill`, `daemon stop`, `clean`, `pull`, `login`, `logout`, `trust` or `untrust` unless
-  the user asked for exactly that (`reload` is not on this list).
+  the user asked for exactly that.
 - The TUI's slash commands that change something (`/model`, `/effort`, `/fast`, `/mux`, `/compact`, ...) are orca
-  commands too, with the same code; run them only when the user asks for that change.
+  commands too; run them only when the user asks for that change.
 - There is one default model, the chat's; every agent follows it. A single agent gets another model or effort only
-  through `subagent` spawn's `model`/`effort`, when the user asks for it. `orca model list` prints the models of the
-  signed-in accounts (at most 40 per account; `text` filters) and changes nothing; `orca model <id>` refuses an id no
-  account offers with exit code 2.
+  through `subagent` spawn's `model`/`effort`, when the user asks. `orca model list` shows at most 40 models
+  per signed-in account (`text` filters); `orca model <id>` refuses an id no account offers with exit code 2.
+- Logins: the user types `/login` in the chat. Google (`gemini`) needs the `agy` CLI
+  (https://antigravity.google/docs/install/). OpenRouter, Ollama and OpenAI-compatible servers are provider plugins:
+  turn one on, then `/login <provider> [name]`.
+- Ctrl+K lists this folder's chats (orcs); typing searches every folder. Enter opens one here, Ctrl+O in a new
+  terminal tab, Ctrl+N starts one, Ctrl+R renames, Ctrl+D deletes.
 - Compaction: the orchestrator (only it) compacts in the background from 25% of the window. When the user asks, change
   that in `~/.orca/config.toml`: `[[compaction.overrides]]` with `model` (exact id, with any `external:`/`ollama:`
   prefix), `trigger` (0.05-0.9) and optional `account` (`<provider>:<name>`, while selected). Low values wait for ~16k
@@ -54,13 +57,12 @@ Rules:
 - Bubbles: `orca bubble rename <name|id> <new name>`, `orca bubble merge` and `orca bubble <name|id> --dir <folder>`
   change them, only when the user asks; `orca bubble remove` only on an explicit request (the next sync
   deletes it on the other devices too; `--here`: only here).
-- Sync: `orca sync` pushes and pulls every bubble and `~/.orca/system-prompt.md` with the user's sync server and lists
-  only bubbles that changed; pulled plugin code is installed only after the user confirms (the prompt lists each
-  plugin and any git repos it pins; nothing is fetched before that, and without `--yes` a non-interactive run never
-  clones). Run `orca sync`, `orca sync off|on <bubble|user>`, `orca sync plugins off|on <name>` or
-  `orca bubble join <name|id>` (link a chat to a pulled bubble) only when the user asks; never `orca sync setup` or
-  `logout`. The server is `server/` in the orca repo (`server/README.md`).
-- Your system prompt is orca's built-in prompt, then the user's `~/.orca/system-prompt.md` (orca creates it with one
-  comment line and never overwrites it; `orca prompt path` prints its path), then the bubble's behavior lines (rules
-  for this bubble only), then plugin prompt lines. Agents use an `orca prompt add` line from their next request.
+- Sync: `orca sync` pushes and pulls every bubble and `~/.orca/system-prompt.md` with the user's sync server; pulled
+  plugin code is installed only after the user confirms (nothing is fetched before that). Run `orca sync`, `orca sync
+  off|on <bubble|user>`, `orca sync plugins off|on <name>` or `orca bubble join <name|id>` (link a chat to a pulled
+  bubble) only when the user asks; never `orca sync setup` or `logout`. Server docs: `server/README.md` in the orca
+  repo.
+- Your system prompt is orca's built-in prompt, then the user's `~/.orca/system-prompt.md` (never overwritten; `orca
+  prompt path`), then the bubble's behavior lines (rules for this bubble only), then plugin prompt lines. Agents use
+  an `orca prompt add` line from their next request.
 - To write or change a plugin, load the `orca-plugin` skill.
