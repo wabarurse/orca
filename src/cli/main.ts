@@ -2,7 +2,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { BUILD_ID, errorMessage, fail, ok, paths, type Result } from "../config";
 import { conversationFor, deleting, listConversations, readConversation } from "../core/conversations";
-import { removeConversation, renameNamedBubble } from "../core/lifecycle";
+import { createNamedBubble, removeConversation, renameNamedBubble } from "../core/lifecycle";
 import { runDaemon } from "../core/daemon/daemon";
 import { runHost } from "../core/host/server";
 import { runCliPluginCommand } from "./plugin-commands";
@@ -11,12 +11,15 @@ import { runHeadless } from "../core/headless";
 import { agentProcess } from "../core/process/agent";
 import { command as coreCommand } from "../core/commands";
 import { runCommand } from "./commands";
+import { runAsk } from "./ask";
 import { runMcp } from "./mcp";
-import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_RENAME_USAGE, HEADLESS_USAGE, OPEN_USAGE, USAGE } from "./guide";
+import { runNotebook } from "./notebook";
+import { parseToolLock } from "../core/tools/lock";
+import { agentGuide, BUBBLE_MERGE_USAGE, BUBBLE_CREATE_USAGE, BUBBLE_RENAME_USAGE, HEADLESS_USAGE, OPEN_USAGE, USAGE } from "./guide";
 import { runPlugin } from "./plugin";
 import { runSpans } from "./spans";
 import { runTraces } from "./traces";
-import { HEADLESS_FLAGS, MSG_FLAGS, textArgument } from "./text-argument";
+import { HEADLESS_FLAGS, MSG_FLAGS, option, optionList, textArgument, textOrStdin } from "./text-argument";
 import { runPrompt } from "./prompt";
 import { listBubbles, mergeBubbles, mergedAway, recogniseMerged, renderMerge, setBubbleDirectory } from "../core/bubbles";
 import { runBubbleSync, runSync, syncsBubble } from "./sync";
@@ -26,11 +29,6 @@ import { pull } from "./scripts/pull";
 import { reloadRunningDaemons } from "../core/install";
 
 const out = (text: string): void => { process.stdout.write(text); };
-
-function option(args: string[], flag: string): string | null {
-  const at = args.indexOf(flag);
-  return at === -1 ? null : args[at + 1] ?? null;
-}
 
 async function ask(question: string): Promise<boolean> {
   process.stdout.write(`${question} [y/N] `);
@@ -69,14 +67,40 @@ function misuse(reason: string, usage: string): number {
   return 2;
 }
 
+const stdin = (): Promise<string> => Bun.stdin.text();
+const BUBBLE_EXISTS = 3;
+
+async function runPrint(command: string, args: string[]): Promise<number> {
+  const wrong = (reason: string): number => misuse(`${command} ${reason}`, HEADLESS_USAGE);
+  const prompt = await textOrStdin(args, HEADLESS_FLAGS, "task", "a task", stdin);
+  if (!prompt.ok) return wrong(prompt.error);
+  const conversation = option(args, "--conversation"), bubble = option(args, "--bubble"), tools = option(args, "--tools"), bundle = option(args, "--bundle");
+  if (conversation !== null && bubble !== null) return wrong("--bubble is for a new chat; leave it out with --conversation");
+  if (tools !== null && bundle !== null) return wrong("--tools cannot be combined with --bundle");
+  const lock = tools === null ? ok(null) : parseToolLock(tools);
+  if (!lock.ok) return wrong(`--tools: ${lock.error}`);
+  return runHeadless({ prompt: prompt.data, json: args.includes("--json"), model: option(args, "--model"), cwd: option(args, "--cwd") ?? process.cwd(),
+    conversation, bundle: bundle ?? "orchestrator", yes: args.includes("--yes"), bubble, images: optionList(args, "--image"), effort: option(args, "--effort"), lock: lock.data, out, resolve: null });
+}
+
+async function runBubbleCreate(args: string[]): Promise<number> {
+  const [name] = args;
+  if (name === undefined || args.length !== 1) return misuse("bubble create needs one name (quote a name with spaces)", BUBBLE_CREATE_USAGE);
+  const made = await createNamedBubble(name);
+  if (!made.ok) return refuse(made.error);
+  for (const id of made.data.ids) out(`${id}\n`);
+  if (made.data.created) return 0;
+  err(`orca: a bubble named ${name} already exists\n`);
+  return BUBBLE_EXISTS;
+}
+
 export async function main(argv: string[]): Promise<number> {
   const [command, ...args] = argv;
   if (command === "-p" || command === "--print") {
-    const prompt = textArgument(args, HEADLESS_FLAGS, "task", "a task");
-    if (!prompt.ok) return misuse(`${command} ${prompt.error}`, HEADLESS_USAGE);
-    return runHeadless({ prompt: prompt.data, json: args.includes("--json"), model: option(args, "--model"), cwd: option(args, "--cwd") ?? process.cwd(),
-      conversation: option(args, "--conversation"), bundle: option(args, "--bundle") ?? "orchestrator", yes: args.includes("--yes"), out, resolve: null });
+    return runPrint(command, args);
   }
+  if (command === "ask") return runAsk(args, { out, err, stdin, resolve: null });
+  if (command === "notebook") return runNotebook(args, out, err);
   if (command === "agent") {
     const get = (flag: string): string => option(args, flag) ?? "";
     return agentProcess({ conversation: get("--conversation"), agent: get("--agent"), run: get("--run"), bundle: get("--bundle"), branch: get("--branch"), cwd: get("--cwd"), fresh: args.includes("--fresh") });
@@ -125,6 +149,7 @@ export async function main(argv: string[]): Promise<number> {
     out(renderMerge(merged.data, dryRun));
     return 0;
   }
+  if (command === "bubble" && args[0] === "create" && option(args, "--dir") === null) return runBubbleCreate(args.slice(1));
   if (command === "bubble" && syncsBubble(args)) return runBubbleSync(args, out, err, () => conversationArg(args));
   if (command === "bubble" && args[0] === "rename" && option(args, "--dir") === null) {
     const which = args[1], name = args[2];
@@ -136,7 +161,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (command === "bubble") {
     const which = args[0], dir = option(args, "--dir");
-    if (which === undefined || which.startsWith("--") || dir === null) return misuse("bubble needs a bubble name or id, then --dir <folder>", `orca bubble <name|id> --dir <folder>\n  ${BUBBLE_MERGE_USAGE}\n  ${BUBBLE_RENAME_USAGE}\n  orca bubble remove <name|id> [--here]\n  orca bubble join <name|id> [--conversation id]`);
+    if (which === undefined || which.startsWith("--") || dir === null) return misuse("bubble needs a bubble name or id, then --dir <folder>", `orca bubble <name|id> --dir <folder>\n  ${BUBBLE_CREATE_USAGE}\n  ${BUBBLE_MERGE_USAGE}\n  ${BUBBLE_RENAME_USAGE}\n  orca bubble remove <name|id> [--here]\n  orca bubble join <name|id> [--conversation id]`);
     const matches = (await listBubbles()).filter(b => b.id === which || b.name === which);
     if (matches.length !== 1) return refuse(matches.length === 0 ? `no bubble ${which}` : `${matches.length} bubbles are named ${which}; use its id`);
     const target = matches[0];

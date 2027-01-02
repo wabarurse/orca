@@ -2,7 +2,7 @@ import { antigravityModels } from "../api/antigravity-models";
 import { checkAntigravityProfile, readAntigravityProfiles } from "../api/auth/antigravity-profiles";
 import type { Provider } from "../api";
 import { accountPatch, configuredProfile, readApiKey, type Account, type ProviderName } from "../api/auth";
-import { builtInModels, isNative, UNROUTED, modelCapabilities, modelContextLimit, modelNameProblem, offersModel, providerFor, someOf } from "../api/model";
+import { builtInModels, isNative, knownEfforts, UNROUTED, modelCapabilities, modelContextLimit, modelNameProblem, offersModel, providerFor, someOf } from "../api/model";
 import { defaults, errorMessage, loadConfig, ok, fail, paths, saveConfig, type Result } from "../config";
 import { busy } from "./daemon/client";
 import { readConversation, saveConversation, type Conversation } from "./conversations";
@@ -211,6 +211,18 @@ export async function setModel(conversation: Conversation, model: string): Promi
   const next = { ...conversation, model, effort, fast };
   await saveConversation(next);
   return ok(next);
+}
+
+export async function effortProblem(conversation: string, model: string, effort: string): Promise<string | null> {
+  const scripted = (process.env.ORCA_SCRIPTED ?? "").length > 0;
+  if (!scripted && !knownEfforts(model).some(e => e === effort)) {
+    const { provider: loaded } = await modelProvider(conversation, model);
+    if (!loaded.ok) return loaded.error;
+    await learnCatalog(model, loaded.data, true);
+  }
+  const efforts = modelCapabilities(model).effort;
+  if (efforts.some(e => e === effort)) return null;
+  return efforts.length === 0 ? `${model} has no effort setting` : `effort ${effort} is unsupported for ${model}; choose ${efforts.join(", ")}`;
 }
 
 export async function setEffort(conversation: Conversation, level: string): Promise<Result<Conversation>> {

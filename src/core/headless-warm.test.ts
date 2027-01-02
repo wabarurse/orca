@@ -6,7 +6,7 @@ import { readBubble } from "./bubbles";
 import { listConversations } from "./conversations";
 import { socketPathFile } from "./host/where";
 
-const options = (model: string): HeadlessOptions => ({ prompt: "hi", json: false, model, cwd: "/tmp", conversation: null, bundle: "orchestrator", yes: false, out: () => {}, resolve: null });
+const options = (model: string): HeadlessOptions => ({ prompt: "hi", json: false, model, cwd: "/tmp", conversation: null, bundle: "orchestrator", yes: false, bubble: null, images: [], effort: null, lock: null, out: () => {}, resolve: null });
 
 describe("headless start-up", () => {
   tempHome("headless-warm");

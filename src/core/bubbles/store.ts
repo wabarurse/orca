@@ -186,6 +186,17 @@ export async function ensureBubble(conversation: string): Promise<Result<Bubble>
   });
 }
 
+export async function newBubble(name: string): Promise<{ created: boolean; ids: string[] }> {
+  if (name === MISC) return { created: false, ids: [(await miscBubble()).id] };
+  return withStorageLock(join(paths.runtime, "bubble-locks", "create"), async () => {
+    const existing = (await listBubbles()).filter(b => b.name === name || b.id === name).map(b => b.id);
+    if (existing.length > 0) return { created: false, ids: existing };
+    const id = `bubble-${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`;
+    await writeBubble({ id, name, directory: null, createdAt: new Date().toISOString(), plugins: { on: [], off: [] }, mergedInto: null });
+    return { created: true, ids: [id] };
+  });
+}
+
 export async function createBubble(conversation: string, name: string): Promise<Result<Bubble>> {
   const trimmed = name.replace(/\s+/g, " ").trim();
   if (trimmed.length === 0 || trimmed.length > 60) return fail("a bubble name is 1 to 60 characters");

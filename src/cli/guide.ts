@@ -1,5 +1,7 @@
 import { COMMANDS, commandUsage, pluginCommands, type PluginCommand } from "../core/commands";
+import { ASK_USAGE } from "./ask";
 import { MCP_USAGE } from "./mcp";
+import { NOTEBOOK_USAGE } from "./notebook";
 import { PLUGIN_USAGE } from "./plugin";
 import { SYNC_USAGE } from "./sync";
 import { PROMPT_USAGE } from "./prompt";
@@ -11,13 +13,19 @@ const CHAT_COMMANDS = COMMANDS.filter(c => c.run !== null).map(c => line(command
 export const BUBBLE_MERGE_USAGE = "orca bubble merge <from> <into> [--dry-run] [--force]";
 export const BUBBLE_RENAME_USAGE = "orca bubble rename <name|id> <new name>";
 
-export const HEADLESS_USAGE = "orca -p \"task\" [--json] [--model m] [--cwd folder] [--conversation id] [--bundle name] [--yes]";
+export const BUBBLE_CREATE_USAGE = "orca bubble create <name>";
+
+export const HEADLESS_USAGE = "orca -p \"task\"|- [--json] [--model m] [--effort level] [--image file]... [--cwd folder] [--conversation id | --bubble id|name] [--tools list | --bundle name] [--yes]";
 
 export const OPEN_USAGE = "orca open <conversation id>";
 
 export const USAGE = `orca [start] [folder]            open the TUI for a folder's conversation
   ${OPEN_USAGE}      open the TUI on that conversation (the TUI's Ctrl+K, then Ctrl+O)
   ${HEADLESS_USAGE}
+                                       run one task without the TUI; - reads it from stdin; --tools memory,notebook,mcp:<server>/<tool>+<tool> allows only those tools for this run and loads no plugins (pass it again with --conversation)
+  ${ASK_USAGE}
+                                       one bare model request: no tools, chat or plugins
+  ${NOTEBOOK_USAGE}  save a file as a page; prints its id
   orca msg "text" [--conversation id]  send input to a conversation's orchestrator
   orca list                            conversations
   orca spans [conversation] [--json]   where the wall-clock time went
@@ -25,6 +33,7 @@ export const USAGE = `orca [start] [folder]            open the TUI for a folder
   orca delete --conversation id        stop its agents and remove it
   orca bubbles [--all]                 bubbles and each one's home folder; --all also lists those merged into another
   orca bubble <name|id> --dir <folder>  set a bubble's home folder (chats there see it first)
+  ${BUBBLE_CREATE_USAGE}          make an empty bubble; prints its id (exit 3 and the id when the name exists)
   ${BUBBLE_MERGE_USAGE}  merge memory, notebook, behavior, chats, plugins; keep <from> as a backup
   ${BUBBLE_RENAME_USAGE}  rename a bubble (no other bubble may have the name)
   orca bubble remove <name|id> [--here]  delete a bubble no chat uses from this device (a copy stays in sync/backups/bubbles); the next sync also deletes it on the other devices (--here: only this one)
@@ -64,7 +73,7 @@ const GUIDANCE = `How to use it as an agent:
   plugin config without --set/--unset, mcp, mcp test, clean --preview, and model, effort, fast, accounts, mux or
   notifications without an argument (they list the choices, the current one marked *).
 - Change state; only when the user asks: model/effort/fast/accounts/mux/notifications with an argument, compact, stop,
-  clear-chat, msg, rename, traces migrate, bubble, bubble rename, bubble merge, bubble join, sync, sync off/on, sync plugins off/on, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
+  clear-chat, msg, rename, traces migrate, notebook put, bubble, bubble create, bubble rename, bubble merge, bubble join, sync, sync off/on, sync plugins off/on, trust/untrust, plugin enable/disable/inherit/update/new, plugin config
   --set/--unset, mcp login/logout, prompt add. A running TUI shows a changed model, effort or account within a few seconds.
 - Never without an explicit request, and never on your own conversation: delete, bubble remove, sync setup/logout, sync apps revoke, daemon stop, kill, clean (without --preview),
   pull, login, logout (orca reload is the exception above: use it, not daemon stop, to load plugins). They end agents, remove data, replace the binary or change sign-in.
@@ -75,8 +84,8 @@ const GUIDANCE = `How to use it as an agent:
 - Other model providers (OpenRouter, Ollama, OpenAI-compatible servers) are plugins: orca plugin list shows which are
   on; orca login <provider> [name] [--key] [--url <address>] signs in to one from inside a chat, and its models carry
   its prefix (ollama:<model>, external:<id>) or are vendor/model ids (OpenRouter).
-- Do not start the TUI (orca or orca start): it needs the user's terminal. orca -p runs a headless task and may
-  spend model usage; use it only when asked.
+- Do not start the TUI (orca or orca start): it needs the user's terminal. orca -p runs a headless task and
+  orca ask one bare model request; both spend model usage, so use them only when asked.
 - The system prompt: orca's built-in prompt (the environment only), then the user's ~/.orca/system-prompt.md, then
   the bubble's behavior lines, then plugin prompt lines. When the user asks you to keep a preference for every agent, run
   orca prompt add "<line>"; agents use it from their next request. Rules for one bubble go in behavior lines instead.

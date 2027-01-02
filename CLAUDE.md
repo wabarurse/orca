@@ -323,6 +323,18 @@ What the core is:
   (`pluginArguments` in `src/cli/plugin.ts` for every `orca plugin` subcommand, `misuse` in `src/cli/main.ts`).
   `orca msg` and `orca -p` take their text as the one argument that is neither a flag nor a flag's value, in any
   order; none, several, an unknown `--` flag or a flag without its value is misuse (`src/cli/text-argument.ts`).
+  A single-use flag given twice is misuse too, and `-` as the text of `-p` and `orca ask` reads it from stdin.
+- For an outside service (tests: `src/cli/one-shot.test.ts`): `orca ask` (`src/core/ask.ts`) is one model request with
+  no chat, tools or plugin host, so models served by a provider plugin are refused. `-p --bubble|--image|--effort`
+  check their input before the chat exists or remove it again; with `--json` a new chat's id is on the first line, and
+  a run that never started ends with one `end` event. `orca bubble create` exits 3 when the name exists.
+- `-p --tools <list>` is a security boundary for untrusted input (`src/core/tools/lock.ts`). `assembleLocked` builds
+  the run from the core's own tools only and takes nothing from plugins (tools, hooks, including their `tool.before`
+  blocks, prompt lines, skills, memory); the host starts only when the model itself comes from a provider plugin.
+  Names it narrows: `mcp:<server>/<a>+<b>` (other servers get one refusal that names none), `notebook` (no `path`
+  without `read`), `inbox` (only `user`). `subagent`, bare `mcp`, `--bundle` and Gemini chats are refused. The list
+  belongs to the run, not the chat: a later run or the TUI on that chat has every tool again. `bash` in the list
+  allows everything. A new core tool that reads files, runs code or starts agents needs its limit here.
   `orca plugin` commands with a scope take `--bubble [id]`, `--global` or `--conversation <id>` (that chat's bubble;
   a change is refused when the chat has none or is being deleted).
 - A TUI shows one conversation (an orc) per terminal tab; there is no in-app tab bar. Ctrl+K opens the orcs palette

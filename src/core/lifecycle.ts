@@ -1,4 +1,4 @@
-import { findBubble, isMisc, listBubbles, readBubble, renameBubble, type Bubble } from "./bubbles";
+import { findBubble, isMisc, listBubbles, newBubble, readBubble, renameBubble, type Bubble } from "./bubbles";
 import { conversationRemains, deleteConversation, markDeleting, readConversation, saveConversation, type Conversation } from "./conversations";
 import { stopDaemon } from "./daemon/client";
 import { z } from "zod";
@@ -51,6 +51,12 @@ export async function renameNamedBubble(which: string, requested: string): Promi
   if (taken !== undefined) return fail(`another bubble is already named ${name} (${taken.id})`);
   const renamed = await renameBubble(found.data.id, name);
   return renamed.ok ? ok({ from: found.data.name, bubble: renamed.data }) : renamed;
+}
+
+export async function createNamedBubble(requested: string): Promise<Result<{ created: boolean; ids: string[] }>> {
+  const name = requested.replace(/\s+/g, " ").trim();
+  const problem = nameProblem(name);
+  return problem === null ? ok(await newBubble(name)) : fail(problem);
 }
 
 async function unfinished(conversation: string, error: string): Promise<Result<null>> {

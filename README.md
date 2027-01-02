@@ -67,3 +67,12 @@ the first time, it shows a login screen: claude, chatgpt, or other ways. works o
 to add another account later, type `/login` in the chat.
 
 from there, just ask orca for whatever, including how to use or change orca itself.
+
+### Use it from your own scripts
+
+```sh
+orca ask "what's in this picture?" --image page.png
+orca -p "sort my notes" --bubble school --tools memory,notebook --json
+```
+
+`orca ask` is just one model call, no tools, no chat. `orca -p` is a real chat, and `--tools` means it can only use what you list. `-` instead of the text reads it from stdin.

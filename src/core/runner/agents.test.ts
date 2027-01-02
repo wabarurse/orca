@@ -191,7 +191,7 @@ describe("headless runs", () => {
     const chat = await createConversation(home.path(), "unresolved");
     const error = "unknown model \"list\" saved for this chat: it is a command word, not a model id.";
     let lines = "";
-    const code = await runHeadless({ prompt: "hello", json: true, model: null, cwd: home.path(), conversation: chat.id, bundle: "orchestrator", yes: false,
+    const code = await runHeadless({ prompt: "hello", json: true, model: null, cwd: home.path(), conversation: chat.id, bundle: "orchestrator", yes: false, bubble: null, images: [], effort: null, lock: null,
       out: t => { lines += t; }, resolve: async () => fail(error) });
     expect(code).toBe(1);
     const Event = z.looseObject({ kind: z.string(), status: z.string().nullable().default(null), error: z.string().nullable().default(null) });
@@ -200,7 +200,7 @@ describe("headless runs", () => {
     expect(await pending(chat.id, "orchestrator")).toEqual([]);
 
     let refusal = "";
-    const refused = await runHeadless({ prompt: "hello", json: false, model: "--help", cwd: home.path(), conversation: chat.id, bundle: "orchestrator", yes: false,
+    const refused = await runHeadless({ prompt: "hello", json: false, model: "--help", cwd: home.path(), conversation: chat.id, bundle: "orchestrator", yes: false, bubble: null, images: [], effort: null, lock: null,
       out: t => { refusal += t; }, resolve: null });
     expect(refused).toBe(2);
     expect(refusal).toBe("--model \"--help\" is not a model: it is an option, not a model id\n");
@@ -210,14 +210,14 @@ describe("headless runs", () => {
   test("-p prints the final answer; --json streams every event and ends with the answer", async () => {
     let printed = "";
     const plain = fakeProvider([[text("42")]]);
-    const code = await runHeadless({ prompt: "what is 6*7", json: false, model: null, cwd: home.path(), conversation: null, bundle: "orchestrator", yes: false,
+    const code = await runHeadless({ prompt: "what is 6*7", json: false, model: null, cwd: home.path(), conversation: null, bundle: "orchestrator", yes: false, bubble: null, images: [], effort: null, lock: null,
       out: t => { printed += t; }, resolve: async () => ok({ model: "claude-sonnet-5-5", provider: plain, settings: null, contextLimit: null }) });
     expect(code).toBe(0);
     expect(printed).toBe("42\n");
 
     let lines = "";
     const json = fakeProvider([[text("checking"), toolUse("t1", "bash", { command: "echo hi" })], [text("done: hi")]]);
-    await runHeadless({ prompt: "run echo", json: true, model: null, cwd: home.path(), conversation: null, bundle: "orchestrator", yes: false,
+    await runHeadless({ prompt: "run echo", json: true, model: null, cwd: home.path(), conversation: null, bundle: "orchestrator", yes: false, bubble: null, images: [], effort: null, lock: null,
       out: t => { lines += t; }, resolve: async () => ok({ model: "claude-sonnet-5-5", provider: json, settings: null, contextLimit: null }) });
     const Event = z.looseObject({ kind: z.string(), conversation: z.string(), text: z.string().optional(), outcome: z.object({ text: z.string() }).optional(),
       span: z.object({ id: z.string(), kind: z.string(), label: z.string(), agent: z.string(), startedAt: z.string(), durationMs: z.number().optional() }).optional() });
@@ -244,7 +244,7 @@ describe("headless runs", () => {
   test("a worker bundle runs headless too, with write tools", async () => {
     let printed = "";
     const provider = fakeProvider([[text("ok")]]);
-    await runHeadless({ prompt: "x", json: false, model: null, cwd: home.path(), conversation: null, bundle: "worker", yes: false,
+    await runHeadless({ prompt: "x", json: false, model: null, cwd: home.path(), conversation: null, bundle: "worker", yes: false, bubble: null, images: [], effort: null, lock: null,
       out: t => { printed += t; }, resolve: async () => ok({ model: "claude-sonnet-5-5", provider, settings: null, contextLimit: null }) });
     expect(printed).toBe("ok\n");
     expect(provider.calls[0]?.tools).toContain("write");
@@ -256,7 +256,7 @@ describe("headless runs", () => {
     await mkdir(join(paths.data(conversation.id), "global"), { recursive: true });
     let lines = "";
     const provider = fakeProvider([[toolUse("t1", "bash", { command: "printf %s \"$ORCA_DATA\"" })], [text("done")]]);
-    const code = await runHeadless({ prompt: "where", json: true, model: null, cwd: home.path(), conversation: conversation.id, bundle: "orchestrator", yes: false,
+    const code = await runHeadless({ prompt: "where", json: true, model: null, cwd: home.path(), conversation: conversation.id, bundle: "orchestrator", yes: false, bubble: null, images: [], effort: null, lock: null,
       out: t => { lines += t; }, resolve: async () => ok({ model: "claude-sonnet-5-5", provider, settings: null, contextLimit: null }) });
     expect(code).toBe(0);
     const Event = z.looseObject({ kind: z.string(), text: z.string().optional(), outcome: z.object({ text: z.string() }).optional() });
@@ -489,7 +489,7 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"native-id","statu
 
   async function headless(prompt: string, model: string | null = null, bundle = "orchestrator") {
     let out = "";
-    const code = await runHeadless({ prompt, model, bundle, json: true, cwd: home.path(), conversation: chat.id, yes: false, out: s => { out += s; },
+    const code = await runHeadless({ prompt, model, bundle, json: true, cwd: home.path(), conversation: chat.id, yes: false, bubble: null, images: [], effort: null, lock: null, out: s => { out += s; },
       resolve: () => { throw new Error("called the API provider"); } });
     return { code, out };
   }
@@ -566,7 +566,7 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"native-id","statu
       await writeFile(join(chat.directory, "agy"), `#!/usr/bin/env bun\nimport ${JSON.stringify(fixture)};\n`);
       let events = "";
       const code = await runHeadless({ prompt: "try the commands", model: null, bundle: "orchestrator", json: true, cwd: chat.directory,
-        conversation: chat.id, yes: false, out: line => { events += line; }, resolve: () => { throw new Error("called the API provider"); } });
+        conversation: chat.id, yes: false, bubble: null, images: [], effort: null, lock: null, out: line => { events += line; }, resolve: () => { throw new Error("called the API provider"); } });
       expect(code, events).toBe(0);
       const end = z.object({ kind: z.literal("end"), status: z.literal("done"), text: z.string() }).parse(JSON.parse(events.trimEnd().split("\n").at(-1) ?? ""));
       const result = z.object({ tools: z.array(z.string()), blocked: z.object({ isError: z.literal(true), content: z.array(z.object({ text: z.string() })) }),

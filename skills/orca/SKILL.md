@@ -24,6 +24,7 @@ Common tasks and their command. Run it with bash as written; nothing else to loo
 | Leftover storage | `orca clean --preview` |
 | Sync bubbles with the server (when asked) | `orca sync` (`--yes` only to approve pulled plugins); `orca sync off <bubble>`, `orca bubble join <name|id>` |
 | Message another chat (when asked) | `orca msg "text" --conversation <id>` |
+| From a script (when asked) | `orca ask "text"`, `orca -p "task" --tools <list>` |
 | Anything else, or a command's exact flags | `orca skill`: the full guide of the installed version (if it fails: `orca help`, `orca plugin help`) |
 
 Rules:
@@ -32,7 +33,7 @@ Rules:
   another one, on every command with a conversation or bubble scope; for `orca plugin` commands it means that
   conversation's bubble. `--bubble <id>` names a bubble; `--global` only when the user asks for a global change.
   `orca plugin update`, `new` and `check` take no scope (an installed plugin is one copy for every bubble).
-- A rejected flag or argument exits 2 and says why on stderr, before the usage. Read it; do not guess.
+- A rejected flag or argument exits 2 and says why on stderr, before the usage.
 - `--yes` only for an install or update the user requested; then verify with `orca plugin list --json`.
 - After changing an installed plugin use `update`, not `enable`, then `orca reload`. It is allowed on your own
   conversation: it restarts the chat's plugin host at once, even during your turn; the daemon, transcript, queued
@@ -60,8 +61,7 @@ Rules:
 - Sync: `orca sync` pushes and pulls every bubble and `~/.orca/system-prompt.md` with the user's sync server; pulled
   plugin code is installed only after the user confirms (nothing is fetched before that). Run `orca sync`, `orca sync
   off|on <bubble|user>`, `orca sync plugins off|on <name>` or `orca bubble join <name|id>` (link a chat to a pulled
-  bubble) only when the user asks; never `orca sync setup` or `logout`. Server docs: `server/README.md` in the orca
-  repo.
+  bubble) only when the user asks; never `orca sync setup` or `logout`.
 - Your system prompt is orca's built-in prompt, then the user's `~/.orca/system-prompt.md` (never overwritten; `orca
   prompt path`), then the bubble's behavior lines (rules for this bubble only), then plugin prompt lines. Agents use
   an `orca prompt add` line from their next request.

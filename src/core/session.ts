@@ -12,8 +12,9 @@ import { composeSystem, prepareUserPrompt } from "./system-prompt";
 import { abortable, createAgent, type Resolved, type RunResult } from "./loop/agent";
 import { RollingCompactor } from "./loop/rolling";
 import { compactionTrigger } from "./compaction-trigger";
-import { assemble, type Assembled } from "./plugins/assemble";
+import { assemble, assembleLocked, type Assembled } from "./plugins/assemble";
 import { memoryText } from "./host/remote";
+import type { ToolLock } from "./tools/lock";
 import type { Runtime } from "./tools/registry";
 import { openTranscript, type Transcript } from "./transcript";
 import { trustState } from "./trust";
@@ -40,7 +41,10 @@ export type SessionInput = {
   keep: { transcript: Transcript; rolling: RollingCompactor | null } | null;
   resolve: (() => Promise<Result<Resolved>>) | null;
   trace: TraceParent | null;
+  lock: ToolLock | null;
 };
+
+export const GEMINI_LOCK = "a Google subscription chat runs its own tools, so a tool list cannot be enforced on it; choose an Orca-managed account";
 
 export type Session = { assembled: Assembled; transcript: Transcript; run: () => Promise<RunResult>; rolling: RollingCompactor | null };
 
@@ -107,15 +111,21 @@ async function announce(input: SessionInput, assembled: Assembled, transcript: T
   input.emit({ kind: "start", agent: input.agent, role, model });
 }
 
+function allowedSections(lock: ToolLock | null, sections: Record<string, string>): Record<string, string> {
+  if (lock === null || lock.tools.includes("skill")) return sections;
+  return Object.fromEntries(Object.entries(sections).filter(([name]) => name !== "skills"));
+}
+
 async function assembleSession(input: SessionInput, spans: Spans): Promise<Result<Session>> {
   const meta = await readConversation(input.conversation);
   if (meta === null) return fail(`no conversation ${input.conversation}`);
+  if (input.lock !== null && meta.antigravity !== null) return fail(GEMINI_LOCK);
   const cwd = input.cwd ?? meta.directory;
   const trusted = await trustState(meta.directory) === "trusted";
   const resolve = input.resolve ?? (() => resolveModel(input.conversation, input.model, input.effort));
   const resolveNow = (): Promise<Result<Resolved>> => abortable(resolve(), input.signal).catch((error: unknown): Result<Resolved> => fail(errorMessage(error)));
   const resolving = meta.antigravity === null ? resolveNow() : null;
-  const shaped = await assemble({ conversation: input.conversation, agent: input.agent, bundle: input.bundle, branch: input.branch, cwd, directory: meta.directory, trusted });
+  const shaped = input.lock !== null ? assembleLocked(input.lock, input.bundle) : await assemble({ conversation: input.conversation, agent: input.agent, bundle: input.bundle, branch: input.branch, cwd, directory: meta.directory, trusted });
   if (!shaped.ok) return shaped;
   const assembled = shaped.data;
   const notices = [...await prepareUserPrompt(), ...assembled.problems.map(problem => `plugin ${problem.name}: ${problem.problem}`)];
@@ -149,7 +159,7 @@ async function assembleSession(input: SessionInput, spans: Spans): Promise<Resul
     conversation: input.conversation, agent: input.agent, role: assembled.bundle.role, branch: input.branch, cwd, data, trusted,
     pluginSkills: skills, transcript, tools: assembled.tools, system: () => composeSystem(input.conversation, assembled.parts),
     resolve,
-    context: query => referenceSections({ conversation: input.conversation, role: assembled.bundle.role, cwd, trusted, pluginSkills: skills, query }),
+    context: async query => allowedSections(input.lock, await referenceSections({ conversation: input.conversation, role: assembled.bundle.role, cwd, trusted, pluginSkills: skills, query })),
     hooks: assembled.hooks, guard: assembled.guard, runtime: input.runtime, emit: input.emit, signal: input.signal, concurrency: config.toolConcurrency,
     rolling, requireInput: input.requireInput, compactRequested: input.compactRequested, spans, bubble: meta.bubble, trace: input.trace,
   });

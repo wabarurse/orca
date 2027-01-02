@@ -1,9 +1,10 @@
 import { join } from "node:path";
-import type { LoopHooks } from "../loop/hooks";
+import { emptyHooks, type LoopHooks } from "../loop/hooks";
 import { rolePrompt } from "../prompt";
 import type { SystemParts } from "../system-prompt";
 import type { GuardRule } from "../tools/bash/guard";
 import { CORE_TOOLS, type Tool } from "../tools/registry";
+import { lockedTools, type ToolLock } from "../tools/lock";
 import { coreTools } from "../tools/mount";
 import type { Role } from "../types";
 import { enabledOf, hostRegistry, remoteContext, remoteHooks, remoteTool } from "../host/remote";
@@ -30,6 +31,12 @@ export type Assembled = {
 };
 
 export type AssembleInput = { conversation: string; agent: string; bundle: string; branch: string | null; cwd: string; directory: string; trusted: boolean };
+
+export function assembleLocked(lock: ToolLock, name: string): Result<Assembled> {
+  const bundle = BUILTIN_BUNDLES.find(b => b.name === name);
+  if (bundle?.role !== "orchestrator") return fail(`a run with a tool list is an orchestrator run, not ${name}`);
+  return ok({ bundle, plugins: [], tools: lockedTools(lock), system: bundle.prompt, parts: { prompt: bundle.prompt, plugins: "" }, hooks: emptyHooks(), guard: [], skills: [], problems: [] });
+}
 
 const empty = (value: unknown): boolean => value === null || (Array.isArray(value) ? value.length === 0 : typeof value === "object" && Object.keys(value).length === 0);
 

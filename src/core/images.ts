@@ -1,13 +1,39 @@
 import type { ImageBlockParam, MessageParam, TextBlockParam } from "@anthropic-ai/sdk/resources/messages";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { mapImages, sniffImage, validateImage, type ImageMime } from "../api";
-import { fail, ok, paths, type Result } from "../config";
+import { mapImages, MAX_IMAGE_BYTES, sniffImage, validateImage, type ImageMime } from "../api";
+import { errorMessage, fail, ok, paths, type Result } from "../config";
 
 const ID = /^img-[a-f0-9]{16}$/;
 const EXT: Record<ImageMime, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
 export const MAX_REQUEST_IMAGES = 20;
+export type ImageSource = { bytes: Uint8Array; mime: ImageMime };
 
+async function imageBytes(path: string): Promise<Result<Uint8Array>> {
+  const file = Bun.file(path);
+  try {
+    if (!(await file.stat()).isFile()) return fail("not a file");
+    if (file.size > MAX_IMAGE_BYTES) return fail("image must be at most 64 mib");
+    return ok(await file.bytes());
+  } catch (error) { return fail(errorMessage(error)); }
+}
+
+export async function readImages(files: string[]): Promise<Result<ImageSource[]>> {
+  if (files.length > MAX_REQUEST_IMAGES) return fail(`${files.length} images given; at most ${MAX_REQUEST_IMAGES}`);
+  const images: ImageSource[] = [];
+  for (const path of files) {
+    const bytes = await imageBytes(path);
+    if (!bytes.ok) return fail(`image ${path}: ${bytes.error}`);
+    const mime = sniffImage(bytes.data);
+    if (mime === undefined) return fail(`image ${path}: not a png, jpeg, gif or webp image`);
+    const valid = validateImage(bytes.data, mime);
+    if (!valid.ok) return fail(`image ${path}: ${valid.error}`);
+    images.push({ bytes: bytes.data, mime });
+  }
+  return ok(images);
+}
+
+export const inlineImage = ({ bytes, mime }: ImageSource): ImageBlockParam => ({ type: "image", source: { type: "base64", media_type: mime, data: Buffer.from(bytes).toString("base64") } });
 
 export async function saveImage(conversation: string, bytes: Uint8Array): Promise<Result<string>> {
   const mime = sniffImage(bytes);

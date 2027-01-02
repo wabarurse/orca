@@ -36,6 +36,11 @@ export async function findBubble(which: string): Promise<Result<Bubble>> {
   return found === undefined ? fail(`no bubble ${which}`) : ok(found);
 }
 
+export async function usableBubble(which: string): Promise<Result<Bubble>> {
+  const found = await findBubble(which);
+  return found.ok && await readDeletion(found.data.id) !== null ? fail(`${found.data.name} is being deleted`) : found;
+}
+
 function rewrite(text: string, renames: ReadonlyMap<string, string>): string {
   return renames.size === 0 ? text : text.replace(/\bpage-[a-f0-9]{8}\b/g, id => renames.get(id) ?? id);
 }
